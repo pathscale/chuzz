@@ -419,13 +419,19 @@ pub fn to_json(value: &HostValue) -> Result<serde_json::Value, HostError> {
         HostValue::Utf16(value) => String::from_utf16(value)
             .map(Into::into)
             .map_err(|_| HostError::new("TypeError", "metadata contains an unpaired surrogate")),
+        // JSON semantics, which is what pages expect of an options object: an undefined element is null and an
+        // undefined property is left out. three.js passes `{ powerPreference: undefined }` to requestAdapter.
         HostValue::Array(values) => values
             .iter()
-            .map(to_json)
+            .map(|value| match value {
+                HostValue::Undefined => Ok(serde_json::Value::Null),
+                value => to_json(value),
+            })
             .collect::<Result<Vec<_>, _>>()
             .map(serde_json::Value::Array),
         HostValue::Record(values) => values
             .iter()
+            .filter(|(_, value)| !matches!(value, HostValue::Undefined))
             .map(|(key, value)| Ok((key.clone(), to_json(value)?)))
             .collect::<Result<serde_json::Map<_, _>, _>>()
             .map(serde_json::Value::Object),
@@ -449,5 +455,25 @@ pub fn number_arg(args: &[HostValue], index: usize) -> Result<f64, HostError> {
     match args.get(index) {
         Some(HostValue::Number(value)) => Ok(*value),
         _ => Err(HostError::new("TypeError", "expected a number argument")),
+    }
+}
+
+#[cfg(test)]
+mod to_json_tests {
+    use super::*;
+
+    #[test]
+    fn undefined_follows_json_semantics() {
+        let options = HostValue::Record(
+            [
+                ("powerPreference".to_owned(), HostValue::Undefined),
+                ("label".to_owned(), HostValue::String("a".into())),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        assert_eq!(to_json(&options).unwrap(), serde_json::json!({ "label": "a" }));
+        let list = HostValue::Array(vec![HostValue::Undefined, HostValue::Number(2.0)]);
+        assert_eq!(to_json(&list).unwrap(), serde_json::json!([null, 2]));
     }
 }
