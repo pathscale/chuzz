@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>WebGPU scene library paths</title>
+<style>body { background: #182335; color: white; } canvas { display: block; width: 128px; height: 128px; }</style>
+<!--
+  The calls a scene library (three.js r170 WebGPURenderer) makes, in its order:
+  its canvas comes from createElementNS, geometry is uploaded through
+  mappedAtCreation buffers filled via getMappedRange, pipelines are compiled
+  with createRenderPipelineAsync, and passes set a viewport and scissor and use
+  a depth attachment. The page must keep running its own tasks while the
+  pipeline compiles. Every step reports into #steps; READY appears only after
+  the frame was drawn and read back with the expected pixels.
+-->
+<button id="run">Run scene paths</button>
+<p id="result" role="status">Waiting</p>
+<ul id="steps"></ul>
+<div id="parsed-host"></div>
+<script type="module">
+  const result = document.getElementById('result');
+  const steps = document.getElementById('steps');
+  const step = text => { const item = document.createElement('li'); item.textContent = text; steps.appendChild(item); };
+  const expect = (condition, message) => { if (!condition) { throw new Error(message); } };
+  document.getElementById('run').onclick = async () => {
+    try {
+      // Every creation path yields a canvas with getContext.
+      const namespaced = document.createElementNS('http://www.w3.org/1999/xhtml', 'canvas');
+      expect(typeof namespaced.getContext === 'function', 'createElementNS canvas has no getContext');
+      const host = document.getElementById('parsed-host');
+      host.innerHTML = '<canvas width="8" height="8"></canvas>';
+      expect(typeof host.firstChild.getContext === 'function', 'innerHTML canvas has no getContext');
+      expect(typeof HTMLCanvasElement.prototype.getContext === 'function', 'HTMLCanvasElement.prototype.getContext is missing');
+      expect(typeof document.createElement('div').getContext === 'undefined', 'a div gained getContext');
+      step('getContext on createElementNS, innerHTML and prototype');
+
+      namespaced.id = 'scene';
+      namespaced.width = 64; namespaced.height = 64;
+      document.body.appendChild(namespaced);
+      const adapter = await navigator.gpu.requestAdapter();
+      const device = await adapter.requestDevice();
+      const errors = [];
+      device.addEventListener('uncapturederror', event => errors.push(event.error.message));
+      const context = namespaced.getContext('webgpu');
+      expect(context && typeof context.configure === 'function', 'createElementNS canvas has no WebGPU context');
+      const format = navigator.gpu.getPreferredCanvasFormat();
+      context.configure({ device, format, alphaMode: 'opaque', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+      step('WebGPU context on the createElementNS canvas');
+
+      // Geometry the way three uploads it.
+      const positions = new Float32Array([-1, -1, 0.5, 3, -1, 0.5, -1, 3, 0.5]);
+      const vertices = device.createBuffer({ label: 'position', size: positions.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_SRC, mappedAtCreation: true });
+      expect(vertices.mapState === 'mapped', 'mappedAtCreation buffer is not mapped');
+      new positions.constructor(vertices.getMappedRange()).set(positions);
+      vertices.unmap();
+      expect(vertices.mapState === 'unmapped', 'unmap left the buffer mapped');
+      const echo = device.createBuffer({ size: positions.byteLength, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      const copy = device.createCommandEncoder();
+      copy.copyBufferToBuffer(vertices, 0, echo, 0, positions.byteLength);
+      device.queue.submit([copy.finish()]);
+      await echo.mapAsync(GPUMapMode.READ);
+      const echoed = Array.from(new Float32Array(echo.getMappedRange()));
+      echo.unmap();
+      expect(echoed.join(',') === Array.from(positions).join(','), 'mapped upload read back as ' + echoed.join(','));
+      step('mappedAtCreation upload reads back through copyBufferToBuffer');
+
+      // A 4 MiB buffer, the largest the script engine allocates, must reach the
+      // GPU whole: its bytes plus the call framing fit one host transfer.
+      const large = new Float32Array(1024 * 1024).fill(7);
+      large.set([1, 2, 3, 4], large.length - 4);
+      const tail = async (buffer) => {
+        const probe = device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+        const encoder = device.createCommandEncoder();
+        encoder.copyBufferToBuffer(buffer, large.byteLength - 16, probe, 0, 16);
+        device.queue.submit([encoder.finish()]);
+        await probe.mapAsync(GPUMapMode.READ);
+        const values = Array.from(new Float32Array(probe.getMappedRange()));
+        probe.unmap();
+        return values.join(',');
+      };
+      const expectedTail = Array.from(large.subarray(large.length - 4)).join(',');
+      const mappedLarge = device.createBuffer({ size: large.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_SRC, mappedAtCreation: true });
+      new Float32Array(mappedLarge.getMappedRange()).set(large);
+      mappedLarge.unmap();
+      expect(await tail(mappedLarge) === expectedTail, 'a 4 MiB mappedAtCreation upload lost its tail');
+      const writtenLarge = device.createBuffer({ size: large.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+      device.queue.writeBuffer(writtenLarge, 0, large);
+      expect(await tail(writtenLarge) === expectedTail, 'a 4 MiB writeBuffer lost its tail');
+      step('4 MiB uploads arrive whole');
+
+      // Async compile: the call only queues the compile on the GPU worker and
+      // returns a Promise at once; the pipeline arrives in a later task.
+      const module = device.createShaderModule({ code: `
+        @vertex fn vs(@location(0) position: vec3f) -> @builtin(position) vec4f { return vec4f(position, 1.0); }
+        @fragment fn fs() -> @location(0) vec4f { return vec4f(0.0, 1.0, 0.0, 1.0); }
+      ` });
+      let settled = false;
+      const pending = device.createRenderPipelineAsync({
+        layout: 'auto',
+        vertex: { module, entryPoint: 'vs', buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }] },
+        fragment: { module, entryPoint: 'fs', targets: [{ format }] },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+        depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+        multisample: { count: 1 }
+      });
+      expect(pending instanceof Promise, 'createRenderPipelineAsync did not return a Promise');
+      pending.then(() => { settled = true; }, () => { settled = true; });
+      await Promise.resolve();
+      expect(!settled, 'createRenderPipelineAsync settled inside the calling task');
+      const pipeline = await pending;
+      expect(pipeline && typeof pipeline.getBindGroupLayout === 'function', 'async pipeline is not a GPURenderPipeline');
+      step('createRenderPipelineAsync resolved in a later task');
+
+      const depth = device.createTexture({ size: [64, 64], format: 'depth24plus', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+      const target = device.createTexture({ size: [64, 64], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+      const readback = device.createBuffer({ size: 256 * 64, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      const encoder = device.createCommandEncoder();
+      for (const view of [target.createView(), context.getCurrentTexture().createView()]) {
+        const pass = encoder.beginRenderPass({
+          colorAttachments: [{ view, clearValue: { r: 0, g: 0, b: 1, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
+          depthStencilAttachment: { view: depth.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' }
+        });
+        pass.setViewport(0, 0, 64, 64, 0, 1);
+        pass.setScissorRect(0, 0, 32, 64);
+        pass.setPipeline(pipeline);
+        pass.setVertexBuffer(0, vertices);
+        pass.draw(3);
+        pass.end();
+      }
+      encoder.copyTextureToBuffer({ texture: target }, { buffer: readback, bytesPerRow: 256 }, [64, 64]);
+      device.queue.submit([encoder.finish()]);
+      await readback.mapAsync(GPUMapMode.READ);
+      const pixels = new Uint8Array(readback.getMappedRange());
+      const left = Array.from(pixels.subarray(16 * 256 + 8 * 4, 16 * 256 + 8 * 4 + 4));
+      const right = Array.from(pixels.subarray(16 * 256 + 48 * 4, 16 * 256 + 48 * 4 + 4));
+      readback.unmap();
+      expect(left[1] === 255 && left[2] === 0, 'drawn pixel inside the scissor is ' + left.join(','));
+      expect(right[1] === 0 && right[2] === 255, 'pixel outside the scissor is ' + right.join(','));
+      step('viewport, scissor and depth pass drew the expected pixels');
+
+      await device.queue.onSubmittedWorkDone();
+      expect(errors.length === 0, 'WebGPU errors: ' + errors.join('; '));
+      result.textContent = 'READY: scene library paths';
+    } catch (error) {
+      result.textContent = 'FAIL: ' + error.message;
+    }
+  };
+</script>
+</html>

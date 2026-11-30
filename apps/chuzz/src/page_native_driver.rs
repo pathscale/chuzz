@@ -171,6 +171,10 @@ fn install_native_canvas_handles(document: &mut EkojitDocument) -> Result<(), St
       hasAssigned = true;
       if (typeof g.__chuzzCanvasResize === 'function') { g.__chuzzCanvasResize(canvas); }
     }
+    // A canvas reached first through the prototype (parsed markup, innerHTML, cloneNode)
+    // may already carry a size the page assigned as a plain property. Keep it.
+    var prior = null;
+    try { prior = Object.getOwnPropertyDescriptor(canvas, name); } catch (_) {}
     try {
       Object.defineProperty(canvas, name, {
         configurable: true,
@@ -181,6 +185,7 @@ fn install_native_canvas_handles(document: &mut EkojitDocument) -> Result<(), St
     } catch (_) {
       try { canvas[name] = current(); } catch (_) {}
     }
+    if (prior && 'value' in prior && prior.value !== undefined && prior.value !== null) { set(prior.value); }
   }
   function attach(canvas) {
     if (!canvas || String(canvas.tagName || canvas.nodeName || '').toLowerCase() !== 'canvas') { return canvas; }
@@ -210,9 +215,12 @@ fn install_native_canvas_handles(document: &mut EkojitDocument) -> Result<(), St
       };
     }
     var canvasPrototype = g.HTMLCanvasElement && g.HTMLCanvasElement.prototype;
+    // The prototype's lazy getContext only attaches and forwards here, so it is never the
+    // native answer: taking it would recurse.
+    var ownGetContext = typeof canvas.getContext === 'function' && !canvas.getContext.__chuzzCanvasLazy
+      ? canvas.getContext : null;
     var nativeGetContext = canvas.__chuzzCanvasNativeGetContext ||
-      (canvasPrototype && canvasPrototype.__chuzzNativeGetContext) ||
-      (typeof canvas.getContext === 'function' ? canvas.getContext : null);
+      (canvasPrototype && canvasPrototype.__chuzzNativeGetContext) || ownGetContext;
     function trackWebGpuContext(context) {
       if (!context || context.__chuzzPageFrameTracking) { return context; }
       context.__chuzzPageFrameTracking = true;
@@ -269,21 +277,35 @@ fn install_native_canvas_handles(document: &mut EkojitDocument) -> Result<(), St
   }
   function installLazyPrototypeAccessors() {
     var prototype = g.HTMLCanvasElement && g.HTMLCanvasElement.prototype;
-    // Native host interfaces can expose methods on instances instead of the
-    // prototype. Those instances are attached below and by createElement.
-    if (!prototype || typeof prototype.getContext !== 'function' || prototype.__chuzzCanvasLazyAccessorsInstalled) { return; }
-    var nativeGetContext = prototype.getContext;
-    if (typeof nativeGetContext === 'function') {
-      prototype.__chuzzNativeGetContext = nativeGetContext;
-      var lazyGetContext = function () {
-        attach(this);
-        var own = Object.getOwnPropertyDescriptor(this, 'getContext');
-        var target = own && typeof own.value === 'function' && own.value !== lazyGetContext
-          ? own.value : nativeGetContext;
-        return target.apply(this, arguments);
-      };
+    // Every canvas reaches HTMLCanvasElement.prototype, however it was made:
+    // createElement, createElementNS (three.js), parsed markup, innerHTML or
+    // cloneNode. The prototype method attaches the canvas on first use and forwards
+    // to its own getContext, so no creation path is left without one.
+    if (!prototype || prototype.__chuzzCanvasLazyAccessorsInstalled) { return; }
+    var nativeGetContext = typeof prototype.getContext === 'function' ? prototype.getContext : null;
+    if (nativeGetContext) { prototype.__chuzzNativeGetContext = nativeGetContext; }
+    var lazyGetContext = function () {
+      attach(this);
+      var own = Object.getOwnPropertyDescriptor(this, 'getContext');
+      var target = own && typeof own.value === 'function' && own.value !== lazyGetContext
+        ? own.value : nativeGetContext;
+      return target ? target.apply(this, arguments) : null;
+    };
+    lazyGetContext.__chuzzCanvasLazy = true;
+    try {
+      Object.defineProperty(prototype, 'getContext', { configurable: true, writable: true, enumerable: true, value: lazyGetContext });
+    } catch (_) {
       prototype.getContext = lazyGetContext;
     }
+    var lazyToDataURL = function (type) {
+      attach(this);
+      var own = Object.getOwnPropertyDescriptor(this, 'toDataURL');
+      if (!own || typeof own.value !== 'function' || own.value === lazyToDataURL) { throw new TypeError('toDataURL needs a canvas element'); }
+      return own.value.call(this, type);
+    };
+    try {
+      Object.defineProperty(prototype, 'toDataURL', { configurable: true, writable: true, enumerable: true, value: lazyToDataURL });
+    } catch (_) {}
     var names = ['width', 'height'];
     for (var i = 0; i < names.length; i++) {
       var name = names[i], descriptor = Object.getOwnPropertyDescriptor(prototype, name);
@@ -316,6 +338,21 @@ fn install_native_canvas_handles(document: &mut EkojitDocument) -> Result<(), St
       var element = createElement.apply(this, arguments);
       return String(name).toLowerCase() === 'canvas' ? attach(element) : element;
     };
+  }
+  if (typeof doc.createElementNS === 'function') {
+    var createElementNS = doc.createElementNS;
+    // Defined, not assigned: Ekojit's document turns a plain assignment of a
+    // name it does not handle itself into a global, leaving the method as it was.
+    var wrappedCreateElementNS = function (namespace, name) {
+      var element = createElementNS.apply(this, arguments);
+      return String(namespace) === 'http://www.w3.org/1999/xhtml' && String(name).toLowerCase() === 'canvas'
+        ? attach(element) : element;
+    };
+    try {
+      Object.defineProperty(doc, 'createElementNS', { configurable: true, writable: true, enumerable: true, value: wrappedCreateElementNS });
+    } catch (_) {
+      doc.createElementNS = wrappedCreateElementNS;
+    }
   }
   doc.__chuzzCanvasHandlesInstalled = true;
 })(globalThis);"#;

@@ -1,0 +1,14 @@
+[
+    (
+        id: "scene-paths-ready", group: "webgpu", what: "createElementNS canvas, mappedAtCreation upload, async pipeline, viewport and scissor pass all work as a scene library uses them",
+        click: Some("#run"), subject: "READY: scene library paths", expect: PaintsNamed, outcome_timeout_ms: 30000,
+    ),
+    (
+        id: "scene-paths-no-errors", group: "webgpu", what: "the scene library paths raise no WebGPU errors",
+        subject: "gpu", expect: GpuNoErrors, outcome_timeout_ms: 5000,
+    ),
+    (
+        id: "scene-paths-presented", group: "webgpu", what: "the createElementNS canvas presents the drawn frame",
+        subject: "canvas:#scene", expect: GpuTextureInk, outcome_timeout_ms: 5000,
+    ),
+]

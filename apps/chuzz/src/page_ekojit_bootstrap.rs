@@ -222,16 +222,6 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
       if (copy.mappedAtCreation === undefined) { copy.mappedAtCreation = false; }
       return copy;
     }
-    function normalizeLabelDescriptor(descriptor) {
-      var copy = descriptorCopy(descriptor);
-      if (copy.label === undefined) { copy.label = ''; }
-      return copy;
-    }
-    function normalizeEncoderDescriptor(descriptor) {
-      var copy = descriptorCopy(descriptor);
-      if (copy.label === undefined) { copy.label = ''; }
-      return copy;
-    }
     function gpuOrigin(value, dimensions) {
       if (value === undefined) { return dimensions === 2 ? [0, 0] : [0, 0, 0]; }
       if (value && typeof value === 'object' && !Array.isArray(value)) {
@@ -241,83 +231,198 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
       }
       return value;
     }
-    function normalizeTextureCopy(copy) {
-      var normalized = descriptorCopy(copy);
-      if (normalized.mipLevel === undefined) { normalized.mipLevel = 0; }
-      normalized.origin = gpuOrigin(normalized.origin, 3);
-      if (normalized.aspect === undefined) { normalized.aspect = 'all'; }
-      return normalized;
+    // Descriptors are rebuilt field by field: the host decodes each one with
+    // deny_unknown_fields and required members, so a page's spare keys or
+    // omitted defaults must never reach it.
+    function gpuHandle(value, kind) {
+      if (!value || value.__gpuHandle == null) { throw new TypeError(kind + ' is required'); }
+      return value.__gpuHandle;
     }
-    function normalizeBufferCopy(copy) {
-      var normalized = descriptorCopy(copy);
-      if (normalized.offset === undefined) { normalized.offset = 0; }
-      return normalized;
+    function optionalHandle(value, kind) { return value == null ? null : gpuHandle(value, kind); }
+    function optionalText(value) { return value == null ? null : String(value); }
+    function textOr(value, fallback) { return value === undefined ? fallback : String(value); }
+    function numberOr(value, fallback) { return value === undefined || value === null ? fallback : Number(value); }
+    function maskOr(value) { return value === undefined || value === null ? 4294967295 : Number(value) >>> 0; }
+    function gpuList(value) { return value == null ? [] : Array.prototype.slice.call(value); }
+    function gpuColor(value) {
+      if (value === undefined || value === null) { return [0, 0, 0, 0]; }
+      if (Array.isArray(value) || (typeof value === 'object' && typeof value.length === 'number')) {
+        var list = gpuList(value).map(Number);
+        if (list.length !== 4) { throw new TypeError('GPUColor requires four components'); }
+        return list;
+      }
+      return [Number(value.r), Number(value.g), Number(value.b), Number(value.a)];
     }
-    function normalizePipelineStage(stage, vertex) {
-      if (stage == null) { return stage; }
-      var copy = descriptorCopy(stage);
-      if (copy.constants == null) { copy.constants = {}; }
-      if (vertex && copy.buffers == null) { copy.buffers = []; }
-      if (!vertex && copy.targets == null) { copy.targets = []; }
-      if (!vertex) {
-        copy.targets = copy.targets.map(function (target) {
-          if (target == null) { return null; }
-          var normalized = descriptorCopy(target);
-          if (normalized.writeMask == null) { normalized.writeMask = GPUColorWrite.ALL; }
-          return normalized;
+    function blendComponent(value) {
+      value = value || {};
+      return { operation: textOr(value.operation, 'add'), srcFactor: textOr(value.srcFactor, 'one'), dstFactor: textOr(value.dstFactor, 'zero') };
+    }
+    function stencilFace(value) {
+      value = value || {};
+      return { compare: textOr(value.compare, 'always'), failOp: textOr(value.failOp, 'keep'), depthFailOp: textOr(value.depthFailOp, 'keep'), passOp: textOr(value.passOp, 'keep') };
+    }
+    function shaderStage(stage, kind) {
+      if (!stage) { throw new TypeError('GPU ' + kind + ' state is required'); }
+      var constants = {};
+      if (stage.constants) {
+        Object.keys(stage.constants).forEach(function (name) {
+          if (stage.constants[name] !== undefined) { constants[name] = Number(stage.constants[name]); }
         });
       }
-      return copy;
+      var result = { module: gpuHandle(stage.module, 'GPUShaderModule'), entryPoint: optionalText(stage.entryPoint), constants: constants };
+      if (kind === 'vertex') {
+        result.buffers = gpuList(stage.buffers).map(function (layout) {
+          if (layout == null) { return { arrayStride: 0, stepMode: 'vertex', attributes: [] }; }
+          return {
+            arrayStride: Number(layout.arrayStride),
+            stepMode: textOr(layout.stepMode, 'vertex'),
+            attributes: gpuList(layout.attributes).map(function (attribute) {
+              return { format: String(attribute.format), offset: numberOr(attribute.offset, 0), shaderLocation: Number(attribute.shaderLocation) };
+            })
+          };
+        });
+      }
+      if (kind === 'fragment') {
+        result.targets = gpuList(stage.targets).map(function (target) {
+          if (target == null) { return null; }
+          return {
+            format: String(target.format),
+            blend: target.blend ? { color: blendComponent(target.blend.color), alpha: blendComponent(target.blend.alpha) } : null,
+            writeMask: target.writeMask == null ? 15 : Number(target.writeMask)
+          };
+        });
+      }
+      return result;
     }
-    function normalizeRenderPipelineDescriptor(descriptor) {
-      var copy = descriptorCopy(descriptor);
-      if (copy.label === undefined) { copy.label = ''; }
-      if (copy.layout === 'auto') { copy.layout = null; }
-      copy.vertex = normalizePipelineStage(copy.vertex, true);
-      copy.fragment = normalizePipelineStage(copy.fragment, false);
-      var primitive = descriptorCopy(copy.primitive);
-      if (primitive.frontFace == null) { primitive.frontFace = 'ccw'; }
-      if (primitive.cullMode == null) { primitive.cullMode = null; }
-      if (primitive.stripIndexFormat == null) { primitive.stripIndexFormat = null; }
-      if (primitive.unclippedDepth == null) { primitive.unclippedDepth = false; }
-      copy.primitive = primitive;
-      var multisample = descriptorCopy(copy.multisample);
-      if (multisample.count == null) { multisample.count = 1; }
-      if (multisample.mask == null) { multisample.mask = 4294967295; }
-      if (multisample.alphaToCoverageEnabled == null) { multisample.alphaToCoverageEnabled = false; }
-      copy.multisample = multisample;
-      return copy;
+    function pipelineLayout(layout) { return layout == null || layout === 'auto' ? null : gpuHandle(layout, 'GPUPipelineLayout'); }
+    function renderPipelineDescriptor(descriptor) {
+      descriptor = descriptor || {};
+      var primitive = descriptor.primitive || {}, samples = descriptor.multisample || {}, depth = descriptor.depthStencil;
+      return {
+        label: textOr(descriptor.label, ''),
+        layout: pipelineLayout(descriptor.layout),
+        vertex: shaderStage(descriptor.vertex, 'vertex'),
+        fragment: descriptor.fragment == null ? null : shaderStage(descriptor.fragment, 'fragment'),
+        primitive: {
+          topology: textOr(primitive.topology, 'triangle-list'),
+          stripIndexFormat: optionalText(primitive.stripIndexFormat),
+          frontFace: textOr(primitive.frontFace, 'ccw'),
+          cullMode: primitive.cullMode == null || primitive.cullMode === 'none' ? null : String(primitive.cullMode),
+          unclippedDepth: !!primitive.unclippedDepth
+        },
+        depthStencil: depth == null ? null : {
+          format: String(depth.format),
+          depthWriteEnabled: depth.depthWriteEnabled == null ? null : !!depth.depthWriteEnabled,
+          depthCompare: optionalText(depth.depthCompare),
+          stencilFront: stencilFace(depth.stencilFront),
+          stencilBack: stencilFace(depth.stencilBack),
+          stencilReadMask: maskOr(depth.stencilReadMask),
+          stencilWriteMask: maskOr(depth.stencilWriteMask),
+          depthBias: numberOr(depth.depthBias, 0),
+          depthBiasSlopeScale: numberOr(depth.depthBiasSlopeScale, 0),
+          depthBiasClamp: numberOr(depth.depthBiasClamp, 0)
+        },
+        multisample: { count: numberOr(samples.count, 1), mask: maskOr(samples.mask), alphaToCoverageEnabled: !!samples.alphaToCoverageEnabled }
+      };
     }
-    function normalizeBindGroupDescriptor(descriptor) {
-      var copy = descriptorCopy(descriptor);
-      if (copy.label == null) { copy.label = ''; }
-      copy.entries = (copy.entries || []).map(function (entry) {
-        var normalized = descriptorCopy(entry), resource = entry && entry.resource;
-        if (resource && resource.buffer && resource.buffer.__gpuHandle != null) {
-          var bufferBinding = { kind: 'buffer', handle: resource.buffer.__gpuHandle, offset: resource.offset || 0 };
-          if (resource.size != null) { bufferBinding.size = resource.size; }
-          normalized.resource = bufferBinding;
-        } else if (resource && resource.__gpuHandle != null) {
-          var kind = resource.__gpuKind === 'GPUTextureView' ? 'view' : resource.__gpuKind === 'GPUSampler' ? 'sampler' : 'buffer';
-          normalized.resource = { kind: kind, handle: resource.__gpuHandle };
-          if (kind === 'buffer') { normalized.resource.offset = 0; }
-        }
-        return normalized;
-      });
-      return copy;
+    function computePipelineDescriptor(descriptor) {
+      descriptor = descriptor || {};
+      return { label: textOr(descriptor.label, ''), layout: pipelineLayout(descriptor.layout), compute: shaderStage(descriptor.compute, 'compute') };
     }
-    function normalizeRenderPassDescriptor(descriptor) {
-      var copy = descriptorCopy(descriptor);
-      if (copy.label == null) { copy.label = ''; }
-      copy.colorAttachments = (copy.colorAttachments || []).map(function (attachment) {
-        if (attachment == null) { return null; }
-        var normalized = descriptorCopy(attachment), clear = normalized.clearValue;
-        if (clear && typeof clear === 'object' && !Array.isArray(clear)) {
-          normalized.clearValue = [clear.r, clear.g, clear.b, clear.a];
-        }
-        return normalized;
-      });
-      return copy;
+    function bindGroupLayoutDescriptor(descriptor) {
+      descriptor = descriptor || {};
+      return {
+        label: textOr(descriptor.label, ''),
+        entries: gpuList(descriptor.entries).map(function (entry) {
+          var result = { binding: Number(entry.binding), visibility: Number(entry.visibility) };
+          if (entry.buffer) { result.buffer = { type: textOr(entry.buffer.type, 'uniform'), hasDynamicOffset: !!entry.buffer.hasDynamicOffset, minBindingSize: numberOr(entry.buffer.minBindingSize, 0) }; }
+          if (entry.sampler) { result.sampler = { type: textOr(entry.sampler.type, 'filtering') }; }
+          if (entry.texture) { result.texture = { sampleType: textOr(entry.texture.sampleType, 'float'), viewDimension: textOr(entry.texture.viewDimension, '2d'), multisampled: !!entry.texture.multisampled }; }
+          if (entry.storageTexture) { result.storageTexture = { access: textOr(entry.storageTexture.access, 'write-only'), format: String(entry.storageTexture.format), viewDimension: textOr(entry.storageTexture.viewDimension, '2d') }; }
+          if (entry.externalTexture) { throw new TypeError('GPUBindGroupLayoutEntry.externalTexture is not implemented in chuzz'); }
+          return result;
+        })
+      };
+    }
+    function pipelineLayoutDescriptor(descriptor) {
+      descriptor = descriptor || {};
+      return { label: textOr(descriptor.label, ''), bindGroupLayouts: gpuList(descriptor.bindGroupLayouts).map(function (layout) { return optionalHandle(layout, 'GPUBindGroupLayout'); }) };
+    }
+    function bindGroupDescriptor(descriptor) {
+      descriptor = descriptor || {};
+      return {
+        label: textOr(descriptor.label, ''),
+        layout: gpuHandle(descriptor.layout, 'GPUBindGroupLayout'),
+        entries: gpuList(descriptor.entries).map(function (entry) {
+          var resource = entry.resource, binding;
+          if (resource && resource.__gpuKind === 'GPUSampler') { binding = { kind: 'sampler', handle: resource.__gpuHandle }; }
+          else if (resource && resource.__gpuKind === 'GPUTextureView') { binding = { kind: 'view', handle: resource.__gpuHandle }; }
+          else if (resource && resource.__gpuKind === 'GPUBuffer') { binding = { kind: 'buffer', handle: resource.__gpuHandle, offset: 0, size: null }; }
+          else if (resource && resource.buffer) { binding = { kind: 'buffer', handle: gpuHandle(resource.buffer, 'GPUBuffer'), offset: numberOr(resource.offset, 0), size: resource.size == null ? null : Number(resource.size) }; }
+          else { throw new TypeError('unsupported GPUBindGroupEntry.resource'); }
+          return { binding: Number(entry.binding), resource: binding };
+        })
+      };
+    }
+    function shaderDescriptor(descriptor) {
+      descriptor = descriptor || {};
+      if (descriptor.code === undefined) { throw new TypeError('GPUShaderModuleDescriptor.code is required'); }
+      return { label: textOr(descriptor.label, ''), code: String(descriptor.code) };
+    }
+    function textureDescriptor(descriptor) {
+      var normalized = normalizeTextureDescriptor(descriptor || {});
+      return {
+        label: textOr(normalized.label, ''), size: normalized.size, mipLevelCount: numberOr(normalized.mipLevelCount, 1),
+        sampleCount: numberOr(normalized.sampleCount, 1), dimension: textOr(normalized.dimension, '2d'),
+        format: String(normalized.format), usage: Number(normalized.usage), viewFormats: gpuList(normalized.viewFormats).map(String)
+      };
+    }
+    function pickDefined(source, names) {
+      var result = {};
+      if (source) { names.forEach(function (name) { if (source[name] !== undefined && source[name] !== null) { result[name] = source[name]; } }); }
+      return result;
+    }
+    function viewDescriptor(descriptor) {
+      return pickDefined(descriptor, ['label', 'format', 'dimension', 'aspect', 'baseMipLevel', 'mipLevelCount', 'baseArrayLayer', 'arrayLayerCount']);
+    }
+    function samplerDescriptor(descriptor) {
+      return pickDefined(descriptor, ['label', 'addressModeU', 'addressModeV', 'addressModeW', 'magFilter', 'minFilter', 'mipmapFilter', 'lodMinClamp', 'lodMaxClamp', 'compare', 'maxAnisotropy']);
+    }
+    function textureCopy(copy) {
+      copy = copy || {};
+      return { texture: gpuHandle(copy.texture, 'GPUTexture'), mipLevel: numberOr(copy.mipLevel, 0), origin: gpuOrigin(copy.origin, 3), aspect: textOr(copy.aspect, 'all') };
+    }
+    function bufferCopy(copy) {
+      copy = copy || {};
+      return { buffer: gpuHandle(copy.buffer, 'GPUBuffer'), offset: numberOr(copy.offset, 0), bytesPerRow: copy.bytesPerRow == null ? null : Number(copy.bytesPerRow), rowsPerImage: copy.rowsPerImage == null ? null : Number(copy.rowsPerImage) };
+    }
+    function renderPassDescriptor(descriptor) {
+      descriptor = descriptor || {};
+      var depth = descriptor.depthStencilAttachment;
+      return {
+        label: textOr(descriptor.label, ''),
+        colorAttachments: gpuList(descriptor.colorAttachments).map(function (attachment) {
+          if (attachment == null) { return null; }
+          return {
+            view: gpuHandle(attachment.view, 'GPUTextureView'),
+            resolveTarget: optionalHandle(attachment.resolveTarget, 'GPUTextureView'),
+            depthSlice: attachment.depthSlice == null ? null : Number(attachment.depthSlice),
+            clearValue: gpuColor(attachment.clearValue),
+            loadOp: String(attachment.loadOp), storeOp: String(attachment.storeOp)
+          };
+        }),
+        depthStencilAttachment: depth == null ? null : {
+          view: gpuHandle(depth.view, 'GPUTextureView'),
+          depthClearValue: numberOr(depth.depthClearValue, 0),
+          depthLoadOp: optionalText(depth.depthLoadOp), depthStoreOp: optionalText(depth.depthStoreOp),
+          depthReadOnly: !!depth.depthReadOnly,
+          stencilClearValue: numberOr(depth.stencilClearValue, 0),
+          stencilLoadOp: optionalText(depth.stencilLoadOp), stencilStoreOp: optionalText(depth.stencilStoreOp),
+          stencilReadOnly: !!depth.stencilReadOnly
+        },
+        occlusionQuerySet: optionalHandle(descriptor.occlusionQuerySet, 'GPUQuerySet'),
+        commands: []
+      };
     }
     function gpuSerialize(value) {
       if (value == null || typeof value !== 'object') { return value; }
@@ -340,24 +445,50 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
       if (typeof Symbol === 'function' && Symbol.iterator) { result[Symbol.iterator] = function () { return list[Symbol.iterator](); }; }
       return result;
     }
+    // Pipeline creation never waits on the page: the host compiles on the
+    // WebGPU worker. The async forms resolve when that compile has finished.
+    function asyncPipeline(device, kind, op, build) {
+      var descriptor, id;
+      try { descriptor = build(); id = gpuHandles++; }
+      catch (error) { return Promise.reject(error); }
+      return gpuCommand(device.__gpuHandle, op, id, descriptor, false).then(function () {
+        return wrapResource(device, kind, id, descriptor);
+      }, function (error) {
+        var failure = new Error(error && error.message || 'pipeline creation failed');
+        failure.name = 'GPUPipelineError';
+        failure.reason = /validation/i.test(String(error && error.message)) ? 'validation' : 'internal';
+        throw failure;
+      });
+    }
     function createDevice(adapter, options) {
       return gpuSend({ webgpu: 'requestDevice', adapter: adapter.__gpuHandle, options: options || {} }).then(function (reply) {
         var id = reply.handle; var device = gpuObject('GPUDevice', id, id, {}); gpuDevices[id] = device;
         device.features = features(reply.features || []); device.limits = reply.limits || {}; device.queue = makeQueue(device);
+        device.adapterInfo = adapter.info || {};
         device._listeners = { deviceLost: [], uncapturederror: [] };
         device.lost = new Promise(function (resolve) { device._lostResolve = resolve; });
         device.addEventListener = function (type, callback) { if (device._listeners[type]) { device._listeners[type].push(callback); } };
         device.removeEventListener = function (type, callback) { if (device._listeners[type]) { device._listeners[type] = device._listeners[type].filter(function (item) { return item !== callback; }); } };
         device.dispatchEvent = function (event) { var callbacks = (device._listeners[event.type] || []).slice(); event.target = device; callbacks.forEach(function (callback) { callback.call(device, event); }); var handler = device['on' + event.type]; if (typeof handler === 'function') { handler.call(device, event); } return !event.defaultPrevented; };
         device.createBuffer = function (desc) { return makeResource(device, 'GPUBuffer', 'createBuffer', normalizeBufferDescriptor(desc)); };
-        device.createTexture = function (desc) { return makeResource(device, 'GPUTexture', 'createTexture', normalizeTextureDescriptor(desc)); };
-        device.createShaderModule = function (desc) { return makeResource(device, 'GPUShaderModule', 'createShaderModule', normalizeLabelDescriptor(desc)); };
-        device.createSampler = function (desc) { return makeResource(device, 'GPUSampler', 'createSampler', desc); };
-        device.createBindGroupLayout = function (desc) { return makeResource(device, 'GPUBindGroupLayout', 'createBindGroupLayout', normalizeLabelDescriptor(desc)); };
-        device.createPipelineLayout = function (desc) { return makeResource(device, 'GPUPipelineLayout', 'createPipelineLayout', normalizeLabelDescriptor(desc)); };
-        device.createBindGroup = function (desc) { return makeResource(device, 'GPUBindGroup', 'createBindGroup', normalizeBindGroupDescriptor(desc)); };
-        device.createRenderPipeline = function (desc) { return makeResource(device, 'GPURenderPipeline', 'createRenderPipeline', normalizeRenderPipelineDescriptor(desc)); };
+        device.createTexture = function (desc) { return makeResource(device, 'GPUTexture', 'createTexture', textureDescriptor(desc)); };
+        device.createShaderModule = function (desc) { return makeResource(device, 'GPUShaderModule', 'createShaderModule', shaderDescriptor(desc)); };
+        device.createSampler = function (desc) { return makeResource(device, 'GPUSampler', 'createSampler', samplerDescriptor(desc)); };
+        device.createBindGroupLayout = function (desc) { return makeResource(device, 'GPUBindGroupLayout', 'createBindGroupLayout', bindGroupLayoutDescriptor(desc)); };
+        device.createPipelineLayout = function (desc) { return makeResource(device, 'GPUPipelineLayout', 'createPipelineLayout', pipelineLayoutDescriptor(desc)); };
+        device.createBindGroup = function (desc) { return makeResource(device, 'GPUBindGroup', 'createBindGroup', bindGroupDescriptor(desc)); };
+        device.createRenderPipeline = function (desc) { return makeResource(device, 'GPURenderPipeline', 'createRenderPipeline', renderPipelineDescriptor(desc)); };
+        device.createComputePipeline = function (desc) { return makeResource(device, 'GPUComputePipeline', 'createComputePipeline', computePipelineDescriptor(desc)); };
+        device.createRenderPipelineAsync = function (desc) { return asyncPipeline(device, 'GPURenderPipeline', 'createRenderPipelineAsync', function () { return renderPipelineDescriptor(desc); }); };
+        device.createComputePipelineAsync = function (desc) { return asyncPipeline(device, 'GPUComputePipeline', 'createComputePipelineAsync', function () { return computePipelineDescriptor(desc); }); };
+        device.createQuerySet = function (desc) {
+          desc = desc || {};
+          var querySet = makeResource(device, 'GPUQuerySet', 'createQuerySet', { label: textOr(desc.label, ''), type: String(desc.type), count: Number(desc.count) });
+          querySet.type = String(desc.type); querySet.count = Number(desc.count);
+          return querySet;
+        };
         device.createCommandEncoder = function (desc) { return makeEncoder(device, desc || {}); };
+        device.createRenderBundleEncoder = function (desc) { return makeBundleEncoder(device, desc || {}); };
         device.pushErrorScope = function (filter) { gpuCommand(id, 'pushErrorScope', 0, { filter: filter }, true); };
         device.popErrorScope = function () { return gpuCommand(id, 'popErrorScope', 0, {}, false); };
         device.destroy = function () { gpuCommand(id, 'destroy', 0, {}, true); };
@@ -367,63 +498,143 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
     function makeResource(device, kind, op, descriptor) {
       var id = gpuHandles++;
       gpuCommand(device.__gpuHandle, op, id, descriptor || {}, true);
+      return wrapResource(device, kind, id, descriptor);
+    }
+    function wrapResource(device, kind, id, descriptor) {
       var resource = gpuObject(kind, device.__gpuHandle, id, {});
       resource.label = descriptor && descriptor.label || '';
-      resource.destroy = function () { gpuCommand(device.__gpuHandle, kind === 'GPUBuffer' ? 'destroyBuffer' : kind === 'GPUTexture' ? 'destroyTexture' : 'destroyResource', id, {}, true); };
-      if (kind === 'GPUBuffer') {
-        resource.size = descriptor.size; resource.usage = descriptor.usage; resource.mapState = 'unmapped';
-        resource._mappedRange = null;
-        resource.mapAsync = function (mode, offset, size) {
-          if (resource.mapState !== 'unmapped') { return Promise.reject(new TypeError('GPUBuffer is already mapped')); }
-          resource.mapState = 'pending';
-          return gpuCommand(device.__gpuHandle, 'mapRead', id, { mode: mode, offset: offset || 0, size: size == null ? descriptor.size : size }, false).then(function (bytes) {
-            if (typeof bytes === 'number' && typeof __chuzzGpuTakeBytes === 'function') { bytes = __chuzzGpuTakeBytes(bytes); }
-            resource._mappedRange = bytes; resource.mapState = 'mapped'; return undefined;
-          }, function (error) { resource.mapState = 'unmapped'; throw error; });
-        };
-        resource.getMappedRange = function (offset, size) {
-          if (resource.mapState !== 'mapped' || resource._mappedRange == null) { throw new TypeError('GPUBuffer is not mapped'); }
-          var bytes = __chuzzCopyBytes(resource._mappedRange), start = offset || 0, end = size == null ? bytes.length : start + size;
-          if (start < 0 || end < start || end > bytes.length) { throw new RangeError('mapped range is out of bounds'); }
-          return bytes.slice(start, end);
-        };
-        resource.unmap = function () { gpuCommand(device.__gpuHandle, 'unmap', id, {}, true); resource._mappedRange = null; resource.mapState = 'unmapped'; };
-      }
+      resource.destroy = function () { gpuCommand(device.__gpuHandle, kind === 'GPUBuffer' ? 'destroyBuffer' : kind === 'GPUTexture' ? 'destroyTexture' : kind === 'GPUQuerySet' ? 'destroyQuerySet' : 'destroyResource', id, {}, true); };
+      if (kind === 'GPUBuffer') { installBufferMapping(device, resource, id, descriptor); }
       if (kind === 'GPUTexture') {
-        resource.createView = function (view) { var viewId = gpuHandles++; gpuCommand(device.__gpuHandle, 'createView', viewId, { texture: id, descriptor: view || {} }, true); return gpuObject('GPUTextureView', device.__gpuHandle, viewId, {}); };
+        resource.width = descriptor.size[0]; resource.height = descriptor.size[1]; resource.depthOrArrayLayers = descriptor.size[2];
+        resource.format = descriptor.format; resource.usage = descriptor.usage; resource.dimension = descriptor.dimension;
+        resource.mipLevelCount = descriptor.mipLevelCount; resource.sampleCount = descriptor.sampleCount;
+        resource.createView = function (view) { var viewId = gpuHandles++; gpuCommand(device.__gpuHandle, 'createView', viewId, { texture: id, descriptor: viewDescriptor(view) }, true); return gpuObject('GPUTextureView', device.__gpuHandle, viewId, {}); };
       }
-      if (kind === 'GPURenderPipeline') { resource.getBindGroupLayout = function (index) { var layout = gpuHandles++; gpuCommand(device.__gpuHandle, 'getBindGroupLayout', layout, { pipeline: id, kind: 'render', index: index }, true); return gpuObject('GPUBindGroupLayout', device.__gpuHandle, layout, {}); }; }
+      if (kind === 'GPUShaderModule') {
+        resource.getCompilationInfo = function () { return gpuCommand(device.__gpuHandle, 'getCompilationInfo', id, {}, false).then(function (info) { return { messages: info && info.messages || [] }; }); };
+      }
+      if (kind === 'GPURenderPipeline' || kind === 'GPUComputePipeline') {
+        resource.getBindGroupLayout = function (index) {
+          var layout = gpuHandles++;
+          gpuCommand(device.__gpuHandle, 'getBindGroupLayout', layout, { pipeline: id, kind: kind === 'GPURenderPipeline' ? 'render' : 'compute', index: Number(index) }, true);
+          return gpuObject('GPUBindGroupLayout', device.__gpuHandle, layout, {});
+        };
+      }
       return resource;
+    }
+    // A mapping is an ArrayBuffer the page writes into directly, as
+    // getMappedRange returns in browsers. Writable ranges travel to the host
+    // with unmap; read mappings are a copy of what the host read back.
+    function installBufferMapping(device, resource, id, descriptor) {
+      var mapping = null, generation = 0;
+      resource.size = descriptor.size; resource.usage = descriptor.usage;
+      resource.mapState = 'unmapped';
+      if (descriptor.mappedAtCreation) {
+        mapping = { buffer: new ArrayBuffer(descriptor.size), offset: 0, writable: true, ranges: [] };
+        resource.mapState = 'mapped';
+      }
+      resource.mapAsync = function (mode, offset, size) {
+        if (resource.mapState !== 'unmapped') { return Promise.reject(new TypeError('GPUBuffer is already mapped or mapping')); }
+        if (!(Number(mode) & 1)) { return Promise.reject(new TypeError('GPUBuffer.mapAsync WRITE is not implemented in chuzz')); }
+        var start = offset == null ? 0 : Number(offset);
+        var length = size == null ? descriptor.size - start : Number(size);
+        var ticket = ++generation;
+        resource.mapState = 'pending';
+        return gpuCommand(device.__gpuHandle, 'mapRead', id, { offset: start, size: length }, false).then(function (bytes) {
+          if (typeof bytes === 'number' && typeof __chuzzGpuTakeBytes === 'function') { bytes = __chuzzGpuTakeBytes(bytes); }
+          if (ticket !== generation) {
+            gpuSend({ webgpu: 'command', device: device.__gpuHandle, command: { op: 'unmap', handle: id, args: { ranges: [] } } }, true, []);
+            throw new Error('GPUBuffer mapping was aborted by unmap');
+          }
+          var copy = __chuzzCopyBytes(bytes), backing = new ArrayBuffer(copy.length);
+          new Uint8Array(backing).set(copy);
+          mapping = { buffer: backing, offset: start, writable: false, ranges: [] };
+          resource.mapState = 'mapped';
+          return undefined;
+        }, function (error) { if (ticket === generation) { resource.mapState = 'unmapped'; } throw error; });
+      };
+      resource.getMappedRange = function (offset, size) {
+        if (resource.mapState !== 'mapped' || mapping == null) { throw new TypeError('GPUBuffer is not mapped'); }
+        var end = mapping.offset + mapping.buffer.byteLength;
+        var start = offset == null ? mapping.offset : Number(offset);
+        var length = size == null ? end - start : Number(size);
+        if (!(start >= mapping.offset) || !(length >= 0) || start + length > end || start % 8 || length % 4) { throw new RangeError('GPUBuffer.getMappedRange range is out of bounds or misaligned'); }
+        if (mapping.ranges.some(function (range) { return start < range.offset + range.buffer.byteLength && range.offset < start + length; })) {
+          throw new TypeError('GPUBuffer.getMappedRange overlaps a range already handed out');
+        }
+        var local = start - mapping.offset;
+        var view = local === 0 && length === mapping.buffer.byteLength ? mapping.buffer : mapping.buffer.slice(local, local + length);
+        mapping.ranges.push({ offset: start, buffer: view });
+        return view;
+      };
+      resource.unmap = function () {
+        if (resource.mapState === 'pending') { generation++; resource.mapState = 'unmapped'; return; }
+        if (mapping == null) { return; }
+        var ranges = [], uploads = [];
+        try {
+          if (mapping.writable) {
+            mapping.ranges.forEach(function (range) {
+              if (range.buffer.byteLength === 0) { return; }
+              var token = putRange({ buffer: range.buffer, offset: 0 }, 0, range.buffer.byteLength);
+              uploads.push(token);
+              ranges.push({ offset: range.offset, data: token });
+            });
+          }
+        } finally {
+          mapping = null;
+          resource.mapState = 'unmapped';
+        }
+        gpuSend({ webgpu: 'command', device: device.__gpuHandle, command: { op: 'unmap', handle: id, args: { ranges: ranges } } }, true, uploads);
+      };
+    }
+    // Upload straight from the caller's bytes: the host copies the selected
+    // range synchronously, so no intermediate copies are needed here.
+    function byteSource(data) {
+      if (data == null) { throw new TypeError('GPU data is required'); }
+      if (typeof data.byteLength === 'number' && data.buffer === undefined) { return { buffer: data, offset: 0, length: data.byteLength, element: 1 }; }
+      if (data.buffer && typeof data.byteOffset === 'number') {
+        var element = data.constructor && data.constructor.name === 'DataView' ? 1 : (data.BYTES_PER_ELEMENT || 1);
+        return { buffer: data.buffer, offset: data.byteOffset, length: data.byteLength, element: element };
+      }
+      var bytes = __chuzzCopyBytes(data);
+      return { buffer: bytes.buffer, offset: bytes.byteOffset, length: bytes.byteLength, element: 1 };
+    }
+    function putRange(source, start, length) {
+      // A view: the engine copies exactly its bytes across the boundary, with
+      // no intermediate copy in the page heap and never the whole backing buffer.
+      return __chuzzGpuPutBytes(new Uint8Array(source.buffer, source.offset + start, length), 0, length);
     }
     function makeQueue(device) {
       var queue = {};
       queue.writeBuffer = function (buffer, offset, data, dataOffset, size) {
-        var bytes = __chuzzCopyBytes(data);
-        var elementSize = data && data.constructor && data.constructor.name === 'DataView' ? 1 : (data && data.BYTES_PER_ELEMENT) || 1;
-        var start = (dataOffset || 0) * elementSize, length = size == null ? bytes.length - start : size * elementSize;
-        if (start < 0 || length < 0 || start + length > bytes.length || start % 4 || length % 4) { throw new RangeError('GPUQueue.writeBuffer data range must be in bounds and 4-byte aligned'); }
-        var copy = new Uint8Array(bytes.length); copy.set(bytes);
-        var upload = gpuUpload(copy, start, length);
-        gpuSend({ webgpu: 'command', device: device.__gpuHandle, command: { op: 'writeBuffer', handle: buffer.__gpuHandle, args: { offset: offset, data: upload } } }, true, [upload]);
+        var source = byteSource(data);
+        var start = (dataOffset || 0) * source.element, length = size == null ? source.length - start : size * source.element;
+        if (start < 0 || length < 0 || start + length > source.length || start % 4 || length % 4) { throw new RangeError('GPUQueue.writeBuffer data range must be in bounds and 4-byte aligned'); }
+        var upload = putRange(source, start, length);
+        gpuSend({ webgpu: 'command', device: device.__gpuHandle, command: { op: 'writeBuffer', handle: buffer.__gpuHandle, args: { offset: Number(offset || 0), data: upload } } }, true, [upload]);
       };
       queue.writeTexture = function (destination, data, layout, size) {
-        var bytes = __chuzzCopyBytes(data);
-        var copy = new Uint8Array(bytes.length); copy.set(bytes);
-        var upload = gpuUpload(copy, 0, copy.length);
-        var target = normalizeTextureCopy(destination);
-        var options = { texture: target.texture.__gpuHandle, mipLevel: target.mipLevel, origin: target.origin, aspect: target.aspect, data: upload, offset: layout && layout.offset != null ? layout.offset : 0, bytesPerRow: layout && layout.bytesPerRow, rowsPerImage: layout && layout.rowsPerImage, size: gpuExtent(size) };
-        gpuSend({ webgpu: 'command', device: device.__gpuHandle, command: { op: 'writeTexture', handle: 0, args: gpuSerialize(options) } }, true, [upload]);
+        var source = byteSource(data);
+        var target = textureCopy(destination);
+        var extent = gpuExtent(size);
+        var offset = layout && layout.offset != null ? Number(layout.offset) : 0;
+        var bytesPerRow = layout && layout.bytesPerRow != null ? Number(layout.bytesPerRow) : null;
+        var rowsPerImage = layout && layout.rowsPerImage != null ? Number(layout.rowsPerImage) : null;
+        var upload = putRange(source, offset, source.length - offset);
+        var options = { texture: target.texture, mipLevel: target.mipLevel, origin: target.origin, aspect: target.aspect, data: upload, offset: 0, bytesPerRow: bytesPerRow, rowsPerImage: rowsPerImage, size: extent };
+        gpuSend({ webgpu: 'command', device: device.__gpuHandle, command: { op: 'writeTexture', handle: 0, args: options } }, true, [upload]);
       };
       queue.copyExternalImageToTexture = function (source, destination, size) {
         if (!source || !destination || !destination.texture || !size) { throw new TypeError('invalid external image copy arguments'); }
         var image = source.source || source;
         if (!image.__gpuImageSource) { throw new TypeError('external image source is not a native ImageBitmap'); }
-        var target = normalizeTextureCopy(destination);
+        var target = textureCopy(destination);
         var args = {
           source: image.__gpuImageSource,
           sourceOrigin: gpuOrigin(source.origin, 2),
           flipY: !!source.flipY,
-          texture: target.texture.__gpuHandle,
+          texture: target.texture,
           mipLevel: target.mipLevel,
           origin: target.origin,
           aspect: target.aspect,
@@ -434,7 +645,7 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
         gpuCommand(device.__gpuHandle, 'copyExternalImageToTexture', 0, args, true);
       };
       queue.submit = function (commands) {
-        gpuCommand(device.__gpuHandle, 'submit', 0, commands.map(function (command) { return command.__gpuHandle; }), true);
+        gpuCommand(device.__gpuHandle, 'submit', 0, gpuList(commands).map(function (command) { return command.__gpuHandle; }), true);
         gpuCanvasContexts.forEach(function (context) {
           if (context.__chuzzDevice === device && context.__chuzzCurrentTexture) {
             gpuCommand(device.__gpuHandle, 'present', context.__chuzzCurrentTexture.__gpuHandle, { canvas: context.__chuzzCanvasHandle, generation: context.__chuzzGeneration }, true);
@@ -442,32 +653,110 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
           }
         });
       };
-      queue.onSubmittedWorkDone = function () { return gpuCommand(device.__gpuHandle, 'onSubmittedWorkDone', 0, {}, false); };
+      queue.onSubmittedWorkDone = function () { return gpuCommand(device.__gpuHandle, 'onSubmittedWorkDone', 0, {}, false).then(function () { return undefined; }); };
       return queue;
     }
+    function noDebug(target) {
+      target.insertDebugMarker = function () {}; target.pushDebugGroup = function () {}; target.popDebugGroup = function () {};
+    }
+    // Commands shared by render passes and render bundles, recorded into `commands`.
+    function installDrawCommands(target, record) {
+      target.setPipeline = function (pipeline) { record('pipeline', gpuHandle(pipeline, 'GPURenderPipeline')); };
+      target.setBindGroup = function (index, group, offsets, start, length) {
+        var list = gpuList(offsets);
+        if (start !== undefined) { list = list.slice(Number(start), Number(start) + (length === undefined ? list.length - Number(start) : Number(length))); }
+        record('bindGroup', { index: Number(index), group: optionalHandle(group, 'GPUBindGroup'), offsets: list.map(Number) });
+      };
+      target.setVertexBuffer = function (slot, buffer, offset, size) {
+        if (buffer == null) { throw new TypeError('setVertexBuffer(null) is not implemented in chuzz'); }
+        record('vertexBuffer', { slot: Number(slot), buffer: gpuHandle(buffer, 'GPUBuffer'), offset: numberOr(offset, 0), size: size == null ? null : Number(size) });
+      };
+      target.setIndexBuffer = function (buffer, format, offset, size) {
+        record('indexBuffer', { buffer: gpuHandle(buffer, 'GPUBuffer'), format: String(format), offset: numberOr(offset, 0), size: size == null ? null : Number(size) });
+      };
+      target.draw = function (count, instances, first, firstInstance) {
+        record('draw', { count: Number(count), instances: numberOr(instances, 1), first: numberOr(first, 0), firstInstance: numberOr(firstInstance, 0) });
+      };
+      target.drawIndexed = function (count, instances, first, baseVertex, firstInstance) {
+        record('drawIndexed', { count: Number(count), instances: numberOr(instances, 1), first: numberOr(first, 0), baseVertex: numberOr(baseVertex, 0), firstInstance: numberOr(firstInstance, 0) });
+      };
+      target.drawIndirect = function (buffer, offset) { record('drawIndirect', { buffer: gpuHandle(buffer, 'GPUBuffer'), offset: Number(offset || 0), indexed: false }); };
+      target.drawIndexedIndirect = function (buffer, offset) { record('drawIndirect', { buffer: gpuHandle(buffer, 'GPUBuffer'), offset: Number(offset || 0), indexed: true }); };
+      noDebug(target);
+    }
     function makeEncoder(device, descriptor) {
-      var id = gpuHandles++, encoder = gpuObject('GPUCommandEncoder', device.__gpuHandle, id, {}), finished = false, operations = [];
-      gpuCommand(device.__gpuHandle, 'createCommandEncoder', id, normalizeEncoderDescriptor(descriptor), true);
-      function encode(op, args) { if (finished) { throw new TypeError('command encoder is finished'); } operations.push({ op: op, args: gpuSerialize(args || {}) }); }
+      var id = gpuHandles++, encoder = gpuObject('GPUCommandEncoder', device.__gpuHandle, id, {}), finished = false, operations = [], open = null;
+      gpuCommand(device.__gpuHandle, 'createCommandEncoder', id, { label: textOr(descriptor.label, '') }, true);
+      function encode(op, args) {
+        if (finished) { throw new TypeError('command encoder is finished'); }
+        if (open) { throw new TypeError('a pass is still open on this command encoder'); }
+        operations.push({ op: op, args: args });
+      }
+      function beginPass(kind, args) {
+        encode(kind, args);
+        var pass = gpuObject(kind === 'render' ? 'GPURenderPassEncoder' : 'GPUComputePassEncoder', device.__gpuHandle, gpuHandles++, {}), ended = false;
+        open = pass;
+        function record(op, values) { if (ended) { throw new TypeError('pass has ended'); } args.commands.push({ op: op, args: values }); }
+        pass.end = function () { if (ended) { throw new TypeError('pass has ended'); } ended = true; open = null; };
+        return { pass: pass, record: record };
+      }
       encoder.beginRenderPass = function (desc) {
-        var render = gpuSerialize(normalizeRenderPassDescriptor(desc || {})); render.commands = []; var ended = false;
-        operations.push({ op: 'render', args: render });
-        var pass = gpuObject('GPURenderPassEncoder', device.__gpuHandle, gpuHandles++, {});
-        function passCommand(op, values) { if (ended) { throw new TypeError("render pass has ended"); } render.commands.push({ op: op, args: gpuSerialize(values) }); }
-        pass.setPipeline = function (pipeline) { passCommand('pipeline', pipeline); };
-        pass.setBindGroup = function (index, group, offsets) { passCommand('bindGroup', { index: index, group: group, offsets: offsets || [] }); };
-        pass.setVertexBuffer = function (slot, buffer, offset, size) { passCommand('vertexBuffer', { slot: slot, buffer: buffer, offset: offset || 0, size: size }); };
-        pass.setIndexBuffer = function (buffer, format, offset, size) { passCommand('indexBuffer', { buffer: buffer, format: format, offset: offset || 0, size: size }); };
-        pass.draw = function (vertexCount, instanceCount, firstVertex, firstInstance) { passCommand('draw', { count: vertexCount, instances: instanceCount == null ? 1 : instanceCount, first: firstVertex || 0, firstInstance: firstInstance || 0 }); };
-        pass.drawIndexed = function (indexCount, instanceCount, firstIndex, baseVertex, firstInstance) { passCommand('drawIndexed', { count: indexCount, instances: instanceCount == null ? 1 : instanceCount, first: firstIndex || 0, baseVertex: baseVertex || 0, firstInstance: firstInstance || 0 }); };
-        pass.end = function () { if (ended) { throw new TypeError("render pass has ended"); } ended = true; };
+        var begun = beginPass('render', renderPassDescriptor(desc)), pass = begun.pass, record = begun.record;
+        installDrawCommands(pass, record);
+        pass.setViewport = function (x, y, width, height, minDepth, maxDepth) { record('viewport', [Number(x), Number(y), Number(width), Number(height), Number(minDepth), Number(maxDepth)]); };
+        pass.setScissorRect = function (x, y, width, height) { record('scissor', [Number(x) >>> 0, Number(y) >>> 0, Number(width) >>> 0, Number(height) >>> 0]); };
+        pass.setBlendConstant = function (color) { record('blendConstant', gpuColor(color)); };
+        pass.setStencilReference = function (reference) { record('stencilReference', Number(reference) >>> 0); };
+        pass.beginOcclusionQuery = function (index) { record('beginOcclusionQuery', Number(index)); };
+        pass.endOcclusionQuery = function () { record('endOcclusionQuery', null); };
+        pass.executeBundles = function (bundles) { record('executeBundles', gpuList(bundles).map(function (bundle) { return gpuHandle(bundle, 'GPURenderBundle'); })); };
         return pass;
       };
-      encoder.copyBufferToTexture = function (source, destination, size) { encode('copyBufferToTexture', { source: normalizeBufferCopy(source), destination: normalizeTextureCopy(destination), size: gpuExtent(size) }); };
-      encoder.copyTextureToBuffer = function (source, destination, size) { encode('copyTextureToBuffer', { source: normalizeTextureCopy(source), destination: normalizeBufferCopy(destination), size: gpuExtent(size) }); };
-      encoder.copyTextureToTexture = function (source, destination, size) { encode('copyTextureToTexture', { source: normalizeTextureCopy(source), destination: normalizeTextureCopy(destination), size: gpuExtent(size) }); };
-      encoder.clearBuffer = function (buffer, offset, size) { encode('clearBuffer', { buffer: buffer, offset: offset || 0, size: size }); };
-      encoder.finish = function () { finished = true; var commandId = gpuHandles++; gpuCommand(device.__gpuHandle, 'finish', commandId, { encoder: id, label: descriptor.label || '', operations: operations }, true); return gpuObject('GPUCommandBuffer', device.__gpuHandle, commandId, {}); };
+      encoder.beginComputePass = function (desc) {
+        var begun = beginPass('compute', { label: textOr(desc && desc.label, ''), commands: [] }), pass = begun.pass, record = begun.record;
+        pass.setPipeline = function (pipeline) { record('pipeline', gpuHandle(pipeline, 'GPUComputePipeline')); };
+        pass.setBindGroup = function (index, group, offsets) { record('bindGroup', { index: Number(index), group: optionalHandle(group, 'GPUBindGroup'), offsets: gpuList(offsets).map(Number) }); };
+        pass.dispatchWorkgroups = function (x, y, z) { record('dispatch', [Number(x), numberOr(y, 1), numberOr(z, 1)]); };
+        pass.dispatchWorkgroupsIndirect = function (buffer, offset) { record('dispatchIndirect', { buffer: gpuHandle(buffer, 'GPUBuffer'), offset: Number(offset || 0) }); };
+        noDebug(pass);
+        return pass;
+      };
+      encoder.copyBufferToBuffer = function (source, sourceOffset, destination, destinationOffset, size) {
+        encode('copyBufferToBuffer', { source: gpuHandle(source, 'GPUBuffer'), sourceOffset: Number(sourceOffset || 0), destination: gpuHandle(destination, 'GPUBuffer'), destinationOffset: Number(destinationOffset || 0), size: size == null ? source.size - Number(sourceOffset || 0) : Number(size) });
+      };
+      encoder.copyBufferToTexture = function (source, destination, size) { encode('copyBufferToTexture', { source: bufferCopy(source), destination: textureCopy(destination), size: gpuExtent(size) }); };
+      encoder.copyTextureToBuffer = function (source, destination, size) { encode('copyTextureToBuffer', { source: textureCopy(source), destination: bufferCopy(destination), size: gpuExtent(size) }); };
+      encoder.copyTextureToTexture = function (source, destination, size) { encode('copyTextureToTexture', { source: textureCopy(source), destination: textureCopy(destination), size: gpuExtent(size) }); };
+      encoder.clearBuffer = function (buffer, offset, size) { encode('clearBuffer', { buffer: gpuHandle(buffer, 'GPUBuffer'), offset: Number(offset || 0), size: size == null ? null : Number(size) }); };
+      encoder.resolveQuerySet = function (querySet, first, count, destination, offset) { encode('resolveQuerySet', { query: gpuHandle(querySet, 'GPUQuerySet'), first: Number(first), count: Number(count), destination: gpuHandle(destination, 'GPUBuffer'), offset: Number(offset || 0) }); };
+      noDebug(encoder);
+      encoder.finish = function (desc) {
+        if (finished) { throw new TypeError('command encoder is finished'); }
+        if (open) { throw new TypeError('a pass is still open on this command encoder'); }
+        finished = true; var commandId = gpuHandles++;
+        gpuCommand(device.__gpuHandle, 'finish', commandId, { encoder: id, label: textOr(desc && desc.label, textOr(descriptor.label, '')), operations: operations }, true);
+        return gpuObject('GPUCommandBuffer', device.__gpuHandle, commandId, {});
+      };
+      return encoder;
+    }
+    function makeBundleEncoder(device, descriptor) {
+      var id = gpuHandles++, commands = [], finished = false;
+      gpuCommand(device.__gpuHandle, 'createRenderBundleEncoder', id, {
+        label: textOr(descriptor.label, ''),
+        colorFormats: gpuList(descriptor.colorFormats).map(function (format) { return format == null ? null : String(format); }),
+        depthStencilFormat: optionalText(descriptor.depthStencilFormat),
+        sampleCount: numberOr(descriptor.sampleCount, 1),
+        depthReadOnly: !!descriptor.depthReadOnly,
+        stencilReadOnly: !!descriptor.stencilReadOnly
+      }, true);
+      var encoder = gpuObject('GPURenderBundleEncoder', device.__gpuHandle, id, {});
+      installDrawCommands(encoder, function (op, values) { if (finished) { throw new TypeError('render bundle encoder is finished'); } commands.push({ op: op, args: values }); });
+      encoder.finish = function (desc) {
+        if (finished) { throw new TypeError('render bundle encoder is finished'); }
+        finished = true; var bundleId = gpuHandles++;
+        gpuCommand(device.__gpuHandle, 'finishRenderBundle', bundleId, { encoder: id, label: textOr(desc && desc.label, ''), commands: commands }, true);
+        return gpuObject('GPURenderBundle', device.__gpuHandle, bundleId, {});
+      };
       return encoder;
     }
     var gpuCanvasContexts = [];
@@ -525,7 +814,7 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
         var dimensions = canvasBufferSize(canvas, context), textureId = gpuHandles++, width = dimensions[0], height = dimensions[1];
         if (!Number.isFinite(width) || !Number.isFinite(height) || width < 0 || height < 0) { throw new TypeError('invalid canvas drawing buffer size'); }
         var texture = gpuObject('GPUTexture', device.__gpuHandle, textureId, {}); texture.width = width; texture.height = height; texture.format = config.format; texture.usage = config.usage;
-        texture.createView = function (descriptor) { var viewId = gpuHandles++; gpuCommand(device.__gpuHandle, 'createView', viewId, { texture: textureId, descriptor: descriptor || {} }, true); return gpuObject('GPUTextureView', device.__gpuHandle, viewId, {}); };
+        texture.createView = function (descriptor) { var viewId = gpuHandles++; gpuCommand(device.__gpuHandle, 'createView', viewId, { texture: textureId, descriptor: viewDescriptor(descriptor) }, true); return gpuObject('GPUTextureView', device.__gpuHandle, viewId, {}); };
         texture.destroy = function () {};
         gpuCommand(device.__gpuHandle, 'currentTexture', textureId, { canvas: context.__chuzzCanvasHandle, generation: context.__chuzzGeneration, width: width, height: height }, true);
         context.__chuzzCurrentTexture = texture;
