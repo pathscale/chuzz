@@ -206,11 +206,6 @@ fn strip_unused_frameworks() {
 
 fn main() {
     let _caps = caps::start(&[]);
-    // Pages run on the main thread. Unminified dev bundles (10 MB+, e.g. a site on its local dev server) recurse
-    // deeper than macOS's default 8 MiB main stack while compiling; give the main thread 256 MiB of reserve.
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        println!("cargo:rustc-link-arg-bins=-Wl,-stack_size,0x10000000");
-    }
     for name in [
         "APP_CAP_PROFILE",
         "APP_CAP_MAX_RSS",
