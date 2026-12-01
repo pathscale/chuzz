@@ -499,7 +499,7 @@ impl DeviceConnection {
             | "writeTexture"
             | "copyExternalImageToTexture"
             | "onSubmittedWorkDone" => "GPUQueue",
-            "finish" => "GPUCommandEncoder",
+            "finish" | "stage" | "stageCommands" => "GPUCommandEncoder",
             "finishRenderBundle" => "GPURenderBundleEncoder",
             "configure" | "unconfigure" | "currentTexture" | "present" => "GPUCanvasContext",
             _ => "GPUDevice",

@@ -261,6 +261,8 @@ impl DeviceConnection {
             "createCommandEncoder"
             | "createRenderBundleEncoder"
             | "finishRenderBundle"
+            | "stage"
+            | "stageCommands"
             | "finish"
             | "submit"
             | "onSubmittedWorkDone" => self.execute_encoding(&op, handle, args).await,

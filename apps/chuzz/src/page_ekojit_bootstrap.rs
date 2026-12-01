@@ -155,7 +155,7 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
       request.id = id;
       if (request.webgpu === 'command') { request.fire = !!fire; }
       var promise = fire ? null : new Promise(function (resolve, reject) { gpuPending.set(id, { resolve: resolve, reject: reject }); });
-      try { __chuzzGpuSend(request, uploads || []); } catch (error) { if (promise) { var pending = gpuPending.get(id); gpuPending.delete(id); pending.reject(error); } throw error; }
+      try { __chuzzGpuSend(request, uploads || []); } catch (error) { if (error && /limit/.test(error.message)) { error = new Error(error.message + ' (webgpu ' + request.webgpu + (request.command ? ' ' + request.command.op : '') + ')'); } if (promise) { var pending = gpuPending.get(id); gpuPending.delete(id); pending.reject(error); } throw error; }
       return promise;
     }
     __chuzzGpuSubscribe(function (kind, id, value) {
@@ -428,7 +428,8 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
       if (value == null || typeof value !== 'object') { return value; }
       if (value.__gpuHandle != null) { return value.__gpuHandle; }
       if (Array.isArray(value)) { return value.map(gpuSerialize); }
-      if (__chuzzIsByteBuffer(value)) { return __chuzzBytesArray(value); }
+      // Decide in the page: the intrinsic would first copy the whole argument graph into host data.
+      if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) { return __chuzzBytesArray(value); }
       var result = {};
       Object.keys(value).forEach(function (key) { if (key.indexOf('__gpu') !== 0 && value[key] !== undefined) { result[key] = gpuSerialize(value[key]); } });
       return result;
@@ -685,19 +686,35 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
       noDebug(target);
     }
     function makeEncoder(device, descriptor) {
-      var id = gpuHandles++, encoder = gpuObject('GPUCommandEncoder', device.__gpuHandle, id, {}), finished = false, operations = [], open = null;
+      var id = gpuHandles++, encoder = gpuObject('GPUCommandEncoder', device.__gpuHandle, id, {}), finished = false, operations = [], open = null, stagedPass = null;
+      // A long frame goes to the host in bounded messages: operations and pass commands are staged every
+      // STAGE_BATCH entries, and finish carries only the rest.
+      var STAGE_BATCH = 48;
+      function stageOperations() {
+        if (operations.length) { gpuCommand(device.__gpuHandle, 'stage', 0, { encoder: id, operations: operations }, true); operations = []; }
+      }
+      function stagePass(args) {
+        if (stagedPass === args) { gpuCommand(device.__gpuHandle, 'stageCommands', 0, { encoder: id, commands: args.commands }, true); }
+        else { stageOperations(); stagedPass = args; }
+        args.commands = [];
+      }
       gpuCommand(device.__gpuHandle, 'createCommandEncoder', id, { label: textOr(descriptor.label, '') }, true);
       function encode(op, args) {
         if (finished) { throw new TypeError('command encoder is finished'); }
         if (open) { throw new TypeError('a pass is still open on this command encoder'); }
+        if (operations.length >= STAGE_BATCH) { stageOperations(); }
         operations.push({ op: op, args: args });
       }
       function beginPass(kind, args) {
         encode(kind, args);
         var pass = gpuObject(kind === 'render' ? 'GPURenderPassEncoder' : 'GPUComputePassEncoder', device.__gpuHandle, gpuHandles++, {}), ended = false;
         open = pass;
-        function record(op, values) { if (ended) { throw new TypeError('pass has ended'); } args.commands.push({ op: op, args: values }); }
-        pass.end = function () { if (ended) { throw new TypeError('pass has ended'); } ended = true; open = null; };
+        function record(op, values) { if (ended) { throw new TypeError('pass has ended'); } args.commands.push({ op: op, args: values }); if (args.commands.length >= STAGE_BATCH) { stagePass(args); } }
+        pass.end = function () {
+          if (ended) { throw new TypeError('pass has ended'); }
+          ended = true; open = null;
+          if (stagedPass === args) { if (args.commands.length) { gpuCommand(device.__gpuHandle, 'stageCommands', 0, { encoder: id, commands: args.commands }, true); } stagedPass = null; }
+        };
         return { pass: pass, record: record };
       }
       encoder.beginRenderPass = function (desc) {

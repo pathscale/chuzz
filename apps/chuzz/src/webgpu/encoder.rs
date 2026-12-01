@@ -11,6 +11,9 @@ const COMMAND_LIMIT: usize = 65536;
 #[derive(Default)]
 pub(super) struct Objects {
     encoders: HashMap<u64, wgpu::CommandEncoder>,
+    /// Operations a page sent ahead of finish ("stage"/"stageCommands"), so a long frame's commands arrive in
+    /// bounded messages instead of one argument graph.
+    staged: HashMap<u64, Vec<Operation>>,
     commands: HashMap<u64, wgpu::CommandBuffer>,
     // Native bundle encoders borrow resources and are not Send. Keep only
     // their owned descriptors between IPC calls, then replay at finish.
@@ -36,6 +39,20 @@ impl Objects {
 #[serde(deny_unknown_fields)]
 struct EncoderOptions {
     label: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stage {
+    encoder: u64,
+    operations: Vec<Operation>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StageCommands {
+    encoder: u64,
+    commands: Vec<PassCommand>,
 }
 
 #[derive(serde::Deserialize)]
@@ -580,9 +597,41 @@ impl DeviceConnection {
                     },
                 );
             }
+            "stage" => {
+                let stage: Stage = decode(args)?;
+                if !resources.encoding.encoders.contains_key(&stage.encoder) {
+                    return Err(GpuError::validation("invalid or finished GPUCommandEncoder"));
+                }
+                let staged = resources.encoding.staged.entry(stage.encoder).or_default();
+                if staged.len() + stage.operations.len() > COMMAND_LIMIT {
+                    return Err(GpuError::validation("WebGPU command limit reached in chuzz"));
+                }
+                staged.extend(stage.operations);
+            }
+            "stageCommands" => {
+                let stage: StageCommands = decode(args)?;
+                match resources
+                    .encoding
+                    .staged
+                    .get_mut(&stage.encoder)
+                    .and_then(|staged| staged.last_mut())
+                {
+                    Some(Operation::Render { commands, .. } | Operation::Compute { commands, .. }) => {
+                        if commands.len() + stage.commands.len() > COMMAND_LIMIT {
+                            return Err(GpuError::validation("WebGPU command limit reached in chuzz"));
+                        }
+                        commands.extend(stage.commands);
+                    }
+                    _ => return Err(GpuError::validation("no staged pass on this GPUCommandEncoder")),
+                }
+            }
             "finish" => {
-                let finish: Finish = decode(args)?;
+                let mut finish: Finish = decode(args)?;
                 resources.reserve(handle, 0)?;
+                if let Some(mut staged) = resources.encoding.staged.remove(&finish.encoder) {
+                    staged.append(&mut finish.operations);
+                    finish.operations = staged;
+                }
                 let count = finish
                     .operations
                     .iter()
