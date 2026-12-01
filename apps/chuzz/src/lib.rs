@@ -110,6 +110,8 @@ mod page_ekojit_compat;
 #[cfg(feature = "javascript")]
 mod page_ekojit_network;
 #[cfg(feature = "javascript")]
+mod page_ekojit_workers;
+#[cfg(feature = "javascript")]
 mod page_native_driver;
 #[cfg(feature = "javascript")]
 pub mod page_script_host;

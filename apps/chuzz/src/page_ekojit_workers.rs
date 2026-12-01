@@ -1,0 +1,725 @@
+//! Dedicated workers (HTML "Workers" section) on ekojit.
+//!
+//! `new Worker(url, { type })` runs the script in its own ekojit realm on a thread of the shared
+//! `chuzz-worker` nagoya runtime. Messages cross as `ekojit::native::SerializedMessage`
+//! (StructuredSerializeWithTransfer in the sending realm, StructuredDeserialize in the receiving
+//! one): transferred ArrayBuffers move their bytes and are detached in the sender.
+//!
+//! The worker thread parks on its inbox condition variable with the realm's next timer deadline
+//! as the timeout; posting a message, terminate() and the realm's own wakers notify it. The page
+//! side is woken through the waker its realm poll hook last saw.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::task::{Context, Wake, Waker};
+use std::time::{Duration, Instant};
+
+use blitz_dom::DocumentConfig;
+use blitz_script_ekojit::embedder::{HostHandle, HostValue, RealmHost};
+use blitz_script_ekojit::{EkojitDocument, NativePageDefect, PageSource};
+use blitz_traits::net::{Request, Url};
+use ekojit::native::{NativeFailure, SerializedMessage};
+
+use crate::document_loader::NetProvider;
+
+const PAGE_KEY: &str = "chuzz.page.workers";
+const SCOPE_KEY: &str = "chuzz.worker.scope";
+/// Concurrent worker threads. A worker beyond this starts when another one ends.
+const WORKER_THREADS: usize = 8;
+const WORKER_STACK_BYTES: usize = 64 * 1024 * 1024;
+const MAX_WORKERS: usize = 64;
+const SCRIPT_DEADLINE: Duration = Duration::from_secs(30);
+/// Each worker message is its own task: one per poll, so the realm runs its microtask checkpoint
+/// between two messages (a listener added by a promise reaction sees the next message).
+const MAX_EVENTS_PER_POLL: usize = 1;
+
+fn runtime() -> &'static nagoya::runtime::Runtime {
+    static RUNTIME: OnceLock<nagoya::runtime::Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        nagoya::runtime::Runtime::builder()
+            .workers(WORKER_THREADS)
+            .label("chuzz-worker")
+            .stack_size(WORKER_STACK_BYTES)
+            .build()
+    })
+}
+
+fn refused(message: &str) -> NativeFailure {
+    NativeFailure::Refused(format!("CHUZZ_WORKER: {message}"))
+}
+
+fn utf16(text: &str) -> HostValue {
+    HostValue::Utf16(text.encode_utf16().collect())
+}
+
+fn text_of(value: &HostValue) -> String {
+    match value {
+        HostValue::Utf16(units) => String::from_utf16_lossy(units),
+        HostValue::Number(number) => number.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Events a worker sends to the page that owns its Worker object.
+enum ToPage {
+    Message(SerializedMessage),
+    MessageError,
+    Error { message: String, filename: String, line: u32, column: u32 },
+    Console { level: String, message: String },
+}
+
+/// The page's inbound queue, shared with every worker thread of that page.
+struct PageInbox {
+    events: Mutex<VecDeque<(u64, ToPage)>>,
+    waker: Mutex<Option<Waker>>,
+}
+
+impl PageInbox {
+    fn push(&self, id: u64, event: ToPage) {
+        if let Ok(mut events) = self.events.lock() {
+            events.push_back((id, event));
+        }
+        if let Some(waker) = self.waker.lock().ok().and_then(|waker| waker.clone()) {
+            waker.wake();
+        }
+    }
+}
+
+/// A worker's inbox: messages from the page, the terminate flag and the realm's own wake-ups.
+#[derive(Default)]
+struct WorkerInbox {
+    messages: VecDeque<SerializedMessage>,
+    terminated: bool,
+    woken: bool,
+}
+
+#[derive(Default)]
+struct WorkerSignal {
+    inbox: Mutex<WorkerInbox>,
+    ready: Condvar,
+}
+
+impl WorkerSignal {
+    fn post(&self, message: SerializedMessage) {
+        if let Ok(mut inbox) = self.inbox.lock() {
+            if inbox.terminated {
+                return;
+            }
+            inbox.messages.push_back(message);
+        }
+        self.ready.notify_one();
+    }
+
+    fn terminate(&self) {
+        if let Ok(mut inbox) = self.inbox.lock() {
+            inbox.terminated = true;
+            inbox.messages.clear();
+        }
+        self.ready.notify_one();
+    }
+
+    fn terminated(&self) -> bool {
+        self.inbox.lock().map_or(true, |inbox| inbox.terminated)
+    }
+
+    /// Parks until a message, terminate() or a realm wake arrives, or `deadline` passes.
+    fn wait(&self, deadline: Option<Instant>) -> (Vec<SerializedMessage>, bool) {
+        let Ok(mut inbox) = self.inbox.lock() else {
+            return (Vec::new(), true);
+        };
+        while inbox.messages.is_empty() && !inbox.terminated && !inbox.woken {
+            match deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let Ok((next, _)) = self.ready.wait_timeout(inbox, deadline - now) else {
+                        return (Vec::new(), true);
+                    };
+                    inbox = next;
+                }
+                None => {
+                    let Ok(next) = self.ready.wait(inbox) else {
+                        return (Vec::new(), true);
+                    };
+                    inbox = next;
+                }
+            }
+        }
+        inbox.woken = false;
+        (inbox.messages.drain(..).collect(), inbox.terminated)
+    }
+}
+
+impl Wake for WorkerSignal {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if let Ok(mut inbox) = self.inbox.lock() {
+            inbox.woken = true;
+        }
+        self.ready.notify_one();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Page side
+
+struct PageWorkers {
+    net: Arc<NetProvider>,
+    inbox: Arc<PageInbox>,
+    workers: RefCell<HashMap<u64, Arc<WorkerSignal>>>,
+    next_id: Cell<u64>,
+    pump: RefCell<Option<HostHandle>>,
+}
+
+impl Drop for PageWorkers {
+    fn drop(&mut self) {
+        for signal in self.workers.borrow().values() {
+            signal.terminate();
+        }
+    }
+}
+
+const PAGE_SOURCE: &str = r#"(function (g) {
+  'use strict';
+  var create = __chuzzWorkerCreate, post = __chuzzWorkerPost, end = __chuzzWorkerTerminate;
+  var live = Object.create(null);
+  function domError(name, message) {
+    if (typeof DOMException === 'function') return new DOMException(message, name);
+    var error = new Error(message); error.name = name; return error;
+  }
+  function listen(target, type, callback) {
+    if (typeof callback !== 'function' && !(callback && typeof callback.handleEvent === 'function')) return;
+    var list = target._listeners[type] || (target._listeners[type] = []);
+    if (list.indexOf(callback) < 0) list.push(callback);
+  }
+  function fire(target, event) {
+    var handler = target['on' + event.type], list = (target._listeners[event.type] || []).slice();
+    if (typeof handler === 'function') list.unshift(handler);
+    list.forEach(function (callback) {
+      try { if (typeof callback === 'function') callback.call(target, event); else callback.handleEvent(event); }
+      catch (error) { Promise.resolve().then(function () { throw error; }); }
+    });
+  }
+  function Worker(url, options) {
+    if (!new.target) throw new TypeError("Failed to construct 'Worker': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+    options = options == null ? {} : options;
+    var type = options.type === undefined ? 'classic' : String(options.type);
+    if (type !== 'classic' && type !== 'module') throw new TypeError("Failed to construct 'Worker': The provided value '" + type + "' is not a valid enum value of type WorkerType.");
+    var href;
+    try { href = new URL(String(url), g.location.href).href; }
+    catch (_) { throw domError('SyntaxError', "Failed to construct 'Worker': The URL '" + String(url) + "' is invalid."); }
+    if (!/^data:/.test(href) && new URL(href).origin !== g.location.origin) {
+      throw domError('SecurityError', "Failed to construct 'Worker': Script at '" + href + "' cannot be accessed from origin '" + g.location.origin + "'.");
+    }
+    this._listeners = Object.create(null);
+    this.onmessage = null; this.onmessageerror = null; this.onerror = null;
+    this._id = create(href, type, options.name === undefined ? '' : String(options.name));
+    live[this._id] = this;
+  }
+  Worker.prototype.postMessage = function (message, transfer) {
+    var list = transfer;
+    if (list !== undefined && list !== null && !Array.isArray(list)) {
+      if (typeof list === 'object' && !(Symbol.iterator in list)) list = list.transfer;
+      if (list !== undefined && list !== null) list = Array.from(list);
+    }
+    var outcome = post(this._id, message, list === undefined ? null : list);
+    if (outcome !== true) throw domError('DataCloneError', "Failed to execute 'postMessage' on 'Worker': " + outcome);
+  };
+  Worker.prototype.terminate = function () {
+    if (live[this._id]) { delete live[this._id]; end(this._id); }
+  };
+  Worker.prototype.addEventListener = function (type, callback) { listen(this, String(type), callback); };
+  Worker.prototype.removeEventListener = function (type, callback) {
+    var list = this._listeners[String(type)]; if (!list) return;
+    var index = list.indexOf(callback); if (index >= 0) list.splice(index, 1);
+  };
+  Worker.prototype.dispatchEvent = function (event) { fire(this, event); return !event.defaultPrevented; };
+  function deliver(id, kind, data, message, filename, line, column) {
+    var worker = live[id];
+    if (kind === 'console') { var log = console[message] || console.log; log.call(console, data); return; }
+    if (!worker) return;
+    if (kind === 'message') {
+      fire(worker, { type: 'message', data: data, origin: '', lastEventId: '', source: null, ports: [], target: worker, currentTarget: worker });
+    } else if (kind === 'messageerror') {
+      fire(worker, { type: 'messageerror', data: null, origin: '', lastEventId: '', source: null, ports: [], target: worker, currentTarget: worker });
+    } else if (kind === 'error') {
+      var event = { type: 'error', message: message, filename: filename, lineno: line, colno: column, error: null,
+        target: worker, currentTarget: worker, cancelable: true, defaultPrevented: false,
+        preventDefault: function () { this.defaultPrevented = true; } };
+      fire(worker, event);
+      if (!event.defaultPrevented) console.error('Uncaught (in worker) ' + message);
+    }
+  }
+  __chuzzWorkerRegisterPump(deliver);
+  g.Worker = Worker;
+})(globalThis);"#;
+
+/// Install `Worker` on a page realm. The page's network provider serves the worker scripts.
+pub(super) fn install_page(document: &mut EkojitDocument, net: Arc<NetProvider>) -> Result<(), String> {
+    let state = Rc::new(PageWorkers {
+        net,
+        inbox: Arc::new(PageInbox { events: Mutex::new(VecDeque::new()), waker: Mutex::new(None) }),
+        workers: RefCell::new(HashMap::new()),
+        next_id: Cell::new(1),
+        pump: RefCell::new(None),
+    });
+    document
+        .with_realm_host(|realm| {
+            realm.set_state(PAGE_KEY, state)?;
+            realm.register_intrinsic("__chuzzWorkerCreate", 3, page_create)?;
+            realm.register_raw_intrinsic("__chuzzWorkerPost", 3, page_post)?;
+            realm.register_intrinsic("__chuzzWorkerTerminate", 1, page_terminate)?;
+            realm.register_intrinsic("__chuzzWorkerRegisterPump", 1, page_register_pump)?;
+            Ok(())
+        })
+        .map_err(|error| format!("worker installation failed: {error:?}"))?;
+    document
+        .eval_source(Arc::new(PageSource { text: Arc::from(PAGE_SOURCE), url: Arc::from("chuzz:webapi-worker") }))
+        .map(|_| ())
+        .map_err(|error| format!("worker installation failed: {error}"))
+}
+
+fn page_state(realm: &RealmHost<'_>) -> Result<Rc<PageWorkers>, NativeFailure> {
+    realm.state(PAGE_KEY).ok_or_else(|| refused("page worker state is unavailable"))
+}
+
+fn page_create(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<HostValue, NativeFailure> {
+    let state = page_state(realm)?;
+    let href = args.first().map(text_of).unwrap_or_default();
+    let url = Url::parse(&href).map_err(|_| refused("invalid worker URL"))?;
+    let module = args.get(1).map(text_of).as_deref() == Some("module");
+    let name = args.get(2).map(text_of).unwrap_or_default();
+    state.workers.borrow_mut().retain(|_, signal| !signal.terminated());
+    if state.workers.borrow().len() >= MAX_WORKERS {
+        return Err(refused("worker limit"));
+    }
+    let id = state.next_id.get();
+    state.next_id.set(id + 1);
+    let signal = Arc::new(WorkerSignal::default());
+    state.workers.borrow_mut().insert(id, Arc::clone(&signal));
+    let start = WorkerStart { id, url, module, name, net: Arc::clone(&state.net), page: Arc::clone(&state.inbox), signal };
+    drop(runtime().spawn(async move { run_worker(start) }));
+    Ok(HostValue::Number(id as f64))
+}
+
+fn page_post(realm: &mut RealmHost<'_>, _: &[HostValue]) -> Result<HostValue, NativeFailure> {
+    let state = page_state(realm)?;
+    let HostValue::Number(id) = realm.raw_argument(0)? else {
+        return Err(refused("worker id required"));
+    };
+    let message = match realm.serialize_raw_message(1, Some(2)) {
+        Ok(message) => message,
+        Err(NativeFailure::Refused(code)) if code.contains("DATA_CLONE") => {
+            return Ok(utf16("The object could not be cloned."));
+        }
+        Err(failure) => return Err(failure),
+    };
+    // A terminated worker drops messages silently (the message is still serialized: transfers detach).
+    if let Some(signal) = state.workers.borrow().get(&(id as u64)) {
+        signal.post(message);
+    }
+    Ok(HostValue::Boolean(true))
+}
+
+fn page_terminate(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<HostValue, NativeFailure> {
+    let state = page_state(realm)?;
+    if let Some(HostValue::Number(id)) = args.first()
+        && let Some(signal) = state.workers.borrow_mut().remove(&(*id as u64))
+    {
+        signal.terminate();
+    }
+    Ok(HostValue::Undefined)
+}
+
+fn page_register_pump(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<HostValue, NativeFailure> {
+    let state = page_state(realm)?;
+    let callback = realm.retain_callback(args.first().ok_or_else(|| refused("pump required"))?)?;
+    *state.pump.borrow_mut() = Some(callback);
+    Ok(HostValue::Undefined)
+}
+
+/// Page realm poll: remember the waker and deliver queued worker events. Returns whether any ran.
+pub(super) fn poll_page(realm: &mut RealmHost<'_>, waker: Option<&Waker>) -> Result<bool, NativeFailure> {
+    let Some(state) = realm.state::<PageWorkers>(PAGE_KEY) else {
+        return Ok(false);
+    };
+    if let Some(waker) = waker
+        && let Ok(mut slot) = state.inbox.waker.lock()
+        && !slot.as_ref().is_some_and(|old| old.will_wake(waker))
+    {
+        *slot = Some(waker.clone());
+    }
+    let Some(pump) = state.pump.borrow().clone() else {
+        return Ok(false);
+    };
+    let mut delivered = 0;
+    while delivered < MAX_EVENTS_PER_POLL {
+        let next = state.inbox.events.lock().ok().and_then(|mut events| events.pop_front());
+        let Some((id, event)) = next else { break };
+        delivered += 1;
+        let live = state.workers.borrow().contains_key(&id);
+        let args = match event {
+            ToPage::Console { level, message } => {
+                vec![HostValue::Number(id as f64), utf16("console"), utf16(&message), utf16(&level)]
+            }
+            _ if !live => continue,
+            ToPage::Message(message) => match realm.deserialize_message(message) {
+                Ok(data) => vec![HostValue::Number(id as f64), utf16("message"), data],
+                Err(_) => vec![HostValue::Number(id as f64), utf16("messageerror")],
+            },
+            ToPage::MessageError => vec![HostValue::Number(id as f64), utf16("messageerror")],
+            ToPage::Error { message, filename, line, column } => vec![
+                HostValue::Number(id as f64),
+                utf16("error"),
+                HostValue::Null,
+                utf16(&message),
+                utf16(&filename),
+                HostValue::Number(f64::from(line)),
+                HostValue::Number(f64::from(column)),
+            ],
+        };
+        realm.dispatch_callback(&pump, &args)?;
+    }
+    if delivered == MAX_EVENTS_PER_POLL
+        && let Some(waker) = waker
+    {
+        waker.wake_by_ref();
+    }
+    Ok(delivered > 0)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Worker side
+
+struct WorkerStart {
+    id: u64,
+    url: Url,
+    module: bool,
+    name: String,
+    net: Arc<NetProvider>,
+    page: Arc<PageInbox>,
+    signal: Arc<WorkerSignal>,
+}
+
+struct WorkerScope {
+    id: u64,
+    url: Url,
+    net: Arc<NetProvider>,
+    page: Arc<PageInbox>,
+    signal: Arc<WorkerSignal>,
+    closing: AtomicBool,
+    started: Instant,
+    pump: RefCell<Option<HostHandle>>,
+}
+
+const SCOPE_SOURCE: &str = r#"(function (g, href, name, classic) {
+  'use strict';
+  var post = __chuzzWorkerScopePost, close = __chuzzWorkerScopeClose, load = __chuzzWorkerImport, now = __chuzzWorkerNow;
+  var listeners = Object.create(null), scope = {};
+  var location = new URL(href);
+  function listen(type, callback) {
+    if (typeof callback !== 'function' && !(callback && typeof callback.handleEvent === 'function')) return;
+    var list = listeners[type] || (listeners[type] = []);
+    if (list.indexOf(callback) < 0) list.push(callback);
+  }
+  function fire(event) {
+    var handler = scope['on' + event.type], list = (listeners[event.type] || []).slice();
+    // A bare `onmessage = ...` in worker code assigns the global binding, not a scope property.
+    if (typeof handler !== 'function') {
+      try { handler = (0, eval)("typeof on" + event.type + " === 'function' ? on" + event.type + " : null"); } catch (_) { handler = null; }
+    }
+    if (typeof handler === 'function') list.unshift(handler);
+    var failure = null;
+    list.forEach(function (callback) {
+      try { if (typeof callback === 'function') callback.call(scope, event); else callback.handleEvent(event); }
+      catch (error) { if (failure === null) failure = error; }
+    });
+    if (failure !== null) throw failure;
+  }
+  scope.postMessage = function (message, transfer) {
+    var list = transfer;
+    if (list !== undefined && list !== null && !Array.isArray(list)) {
+      if (typeof list === 'object' && !(Symbol.iterator in list)) list = list.transfer;
+      if (list !== undefined && list !== null) list = Array.from(list);
+    }
+    var outcome = post(message, list === undefined ? null : list);
+    if (outcome !== true) {
+      var error = typeof DOMException === 'function' ? new DOMException(outcome, 'DataCloneError') : new Error(outcome);
+      if (!(error instanceof Error) || error.name !== 'DataCloneError') error.name = 'DataCloneError';
+      throw error;
+    }
+  };
+  scope.close = function () { close(); };
+  scope.addEventListener = function (type, callback) { listen(String(type), callback); };
+  scope.removeEventListener = function (type, callback) {
+    var list = listeners[String(type)]; if (!list) return;
+    var index = list.indexOf(callback); if (index >= 0) list.splice(index, 1);
+  };
+  scope.dispatchEvent = function (event) { fire(event); return !event.defaultPrevented; };
+  scope.onmessage = null; scope.onmessageerror = null; scope.onerror = null;
+  scope.name = name;
+  scope.location = { href: location.href, origin: location.origin, protocol: location.protocol, host: location.host,
+    hostname: location.hostname, port: location.port, pathname: location.pathname, search: location.search,
+    hash: location.hash, toString: function () { return location.href; } };
+  scope.navigator = { hardwareConcurrency: g.navigator && g.navigator.hardwareConcurrency || 1,
+    userAgent: g.navigator && g.navigator.userAgent || '', language: 'en-US', languages: ['en-US'], onLine: true };
+  var origin = now();
+  scope.performance = { timeOrigin: origin, now: function () { return now() - origin; } };
+  if (classic) {
+    scope.importScripts = function () {
+      for (var i = 0; i < arguments.length; i++) {
+        var url = new URL(String(arguments[i]), location.href).href;
+        var source = load(url);
+        if (typeof source !== 'string') {
+          var error = typeof DOMException === 'function' ? new DOMException("Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '" + url + "' failed to load.", 'NetworkError') : new Error('importScripts failed: ' + url);
+          throw error;
+        }
+        (0, eval)(source + '\n//# sourceURL=' + url);
+      }
+    };
+  }
+  ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'queueMicrotask', 'structuredClone', 'console',
+   'Promise', 'URL', 'URLSearchParams', 'TextEncoder', 'TextDecoder', 'crypto', 'atob', 'btoa', 'fetch',
+   'AbortController', 'AbortSignal', 'Event', 'EventTarget', 'DOMException', 'Blob', 'Response', 'Request', 'Headers'
+  ].forEach(function (key) {
+    try { var value = g[key]; if (value !== undefined) scope[key] = value; } catch (_) {}
+  });
+  return scope;
+})"#;
+
+const MESSAGE_PUMP: &str = r#"(function (scope, report) {
+  return function (kind, data) {
+    var event = { type: kind, data: kind === 'message' ? data : null, origin: '', lastEventId: '', source: null, ports: [],
+      target: scope, currentTarget: scope };
+    try { scope.dispatchEvent(event); }
+    catch (error) {
+      // Report the exception: an ErrorEvent at the worker global scope, then (not canceled) at the Worker.
+      var message = 'Uncaught ' + (error instanceof Error ? error.name + ': ' + error.message : String(error));
+      var failure = { type: 'error', message: message, filename: '', lineno: 0, colno: 0, error: error, cancelable: true,
+        defaultPrevented: false, preventDefault: function () { this.defaultPrevented = true; }, target: scope, currentTarget: scope };
+      try { scope.dispatchEvent(failure); } catch (_) {}
+      if (!failure.defaultPrevented) report(message);
+    }
+  };
+})"#;
+
+fn scope_state(realm: &RealmHost<'_>) -> Result<Rc<WorkerScope>, NativeFailure> {
+    realm.state(SCOPE_KEY).ok_or_else(|| refused("worker scope state is unavailable"))
+}
+
+fn scope_post(realm: &mut RealmHost<'_>, _: &[HostValue]) -> Result<HostValue, NativeFailure> {
+    let scope = scope_state(realm)?;
+    let message = match realm.serialize_raw_message(0, Some(1)) {
+        Ok(message) => message,
+        Err(NativeFailure::Refused(code)) if code.contains("DATA_CLONE") => {
+            return Ok(utf16("The object could not be cloned."));
+        }
+        Err(failure) => return Err(failure),
+    };
+    if !scope.closing.load(Ordering::Relaxed) {
+        scope.page.push(scope.id, ToPage::Message(message));
+    }
+    Ok(HostValue::Boolean(true))
+}
+
+fn scope_close(realm: &mut RealmHost<'_>, _: &[HostValue]) -> Result<HostValue, NativeFailure> {
+    scope_state(realm)?.closing.store(true, Ordering::Relaxed);
+    Ok(HostValue::Undefined)
+}
+
+fn scope_now(realm: &mut RealmHost<'_>, _: &[HostValue]) -> Result<HostValue, NativeFailure> {
+    let scope = scope_state(realm)?;
+    Ok(HostValue::Number(scope.started.elapsed().as_secs_f64() * 1000.0))
+}
+
+fn scope_register_pump(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<HostValue, NativeFailure> {
+    let scope = scope_state(realm)?;
+    let callback = realm.retain_callback(args.first().ok_or_else(|| refused("pump required"))?)?;
+    *scope.pump.borrow_mut() = Some(callback);
+    Ok(HostValue::Undefined)
+}
+
+fn scope_error(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<HostValue, NativeFailure> {
+    let scope = scope_state(realm)?;
+    let message = args.first().map(text_of).unwrap_or_default();
+    scope.page.push(scope.id, ToPage::Error { message, filename: scope.url.to_string(), line: 0, column: 0 });
+    Ok(HostValue::Undefined)
+}
+
+fn scope_import(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<HostValue, NativeFailure> {
+    let scope = scope_state(realm)?;
+    let href = args.first().map(text_of).unwrap_or_default();
+    let Ok(url) = Url::parse(&href) else {
+        return Ok(HostValue::Null);
+    };
+    // importScripts is synchronous: the worker thread waits for the bounded fetch.
+    Ok(fetch_text(&scope.net, &url).map_or(HostValue::Null, |text| utf16(&text)))
+}
+
+fn fetch_text(net: &Arc<NetProvider>, url: &Url) -> Result<String, String> {
+    let net = Arc::clone(net);
+    let request = Request::get(url.clone());
+    match nagoya::block_on(async move { nagoya::timeout(SCRIPT_DEADLINE, net.fetch_async(request)).await }) {
+        Ok(Ok((_, bytes))) => Ok(crate::decode::decode_body(&bytes)),
+        Ok(Err(error)) => Err(format!("{error:?}")),
+        Err(_) => Err(String::from("timed out")),
+    }
+}
+
+fn run_worker(start: WorkerStart) {
+    let WorkerStart { id, url, module, name, net, page, signal } = start;
+    let report = |message: String| {
+        page.push(id, ToPage::Error { message, filename: url.to_string(), line: 0, column: 0 });
+    };
+    let html = if module {
+        format!("<!doctype html><script type=\"module\" src=\"{}\"></script>", url.as_str().replace('"', "%22"))
+    } else {
+        String::from("<!doctype html>")
+    };
+    let config = DocumentConfig { base_url: Some(url.to_string()), ..Default::default() };
+    let mut document = match EkojitDocument::from_html(Arc::from(html), config, NativePageDefect::None) {
+        Ok(document) => document,
+        Err(error) => return report(format!("worker realm failed to start: {error}")),
+    };
+    let scope = Rc::new(WorkerScope {
+        id,
+        url: url.clone(),
+        net: Arc::clone(&net),
+        page: Arc::clone(&page),
+        signal: Arc::clone(&signal),
+        closing: AtomicBool::new(false),
+        started: Instant::now(),
+        pump: RefCell::new(None),
+    });
+    let installed = document.with_realm_host(|realm| {
+        realm.set_state(SCOPE_KEY, Rc::clone(&scope))?;
+        realm.register_raw_intrinsic("__chuzzWorkerScopePost", 2, scope_post)?;
+        realm.register_intrinsic("__chuzzWorkerScopeClose", 0, scope_close)?;
+        realm.register_intrinsic("__chuzzWorkerImport", 1, scope_import)?;
+        realm.register_intrinsic("__chuzzWorkerNow", 0, scope_now)?;
+        realm.register_intrinsic("__chuzzWorkerRegisterPump", 1, scope_register_pump)?;
+        realm.register_intrinsic("__chuzzWorkerScopeError", 1, scope_error)?;
+        Ok(())
+    });
+    if let Err(error) = installed {
+        return report(format!("worker realm failed to start: {error:?}"));
+    }
+    // The worker global scope replaces the document globals: self and globalThis are the scope,
+    // and a worker has no document or window.
+    let quoted = |text: &str| serde_json::to_string(text).unwrap_or_else(|_| String::from("\"\""));
+    let bootstrap = format!(
+        "var __chuzzScope = {SCOPE_SOURCE}(globalThis, {}, {}, {});\n\
+         __chuzzWorkerRegisterPump({MESSAGE_PUMP}(__chuzzScope, __chuzzWorkerScopeError));\n\
+         globalThis.__chuzzWorkerScopeInstall = __chuzzScope;",
+        quoted(url.as_str()),
+        quoted(&name),
+        !module
+    );
+    if let Err(error) = document.eval_source(Arc::new(PageSource { text: Arc::from(bootstrap), url: Arc::from("chuzz:worker-scope") })) {
+        return report(format!("worker scope failed to start: {error}"));
+    }
+    let scoped = document.with_realm_host(|realm| {
+        realm.install_global_scope(
+            "__chuzzWorkerScopeInstall",
+            &["postMessage", "close", "addEventListener", "removeEventListener", "dispatchEvent", "name",
+              "location", "navigator", "performance"],
+            &["document", "window", "__chuzzWorkerScopeInstall"],
+        )?;
+        if !module {
+            realm.install_global_scope("__chuzzScope", &["importScripts"], &[])?;
+        }
+        Ok(())
+    });
+    if let Err(error) = scoped {
+        return report(format!("worker scope failed to start: {error:?}"));
+    }
+    let mut error_cursor = document.runtime_errors().last().map_or(0, |entry| entry.sequence);
+    let mut console_cursor = document.console_entries().last().map_or(0, |entry| entry.sequence);
+    if module {
+        document.set_script_fetcher(crate::script_fetch::PageScripts::new(HashMap::new(), Arc::clone(&net), SCRIPT_DEADLINE));
+        if let Err(error) = document.execute_scripts() {
+            report(format!("{error}"));
+        }
+    } else {
+        match fetch_text(&net, &url) {
+            Ok(text) => {
+                if let Err(error) = document.eval_source(Arc::new(PageSource { text: Arc::from(text), url: Arc::from(url.as_str()) })) {
+                    report(format!("{error}"));
+                    error_cursor = document.runtime_errors().last().map_or(error_cursor, |entry| entry.sequence);
+                }
+            }
+            Err(error) => {
+                // A failed worker script fetch fires a plain error event at the Worker object.
+                report(format!("Failed to load worker script {url}: {error}"));
+                return;
+            }
+        }
+    }
+    let waker = Waker::from(Arc::clone(&signal));
+    let mut queued = VecDeque::new();
+    loop {
+        forward_diagnostics(&document, &page, id, &url, &mut error_cursor, &mut console_cursor);
+        if scope.closing.load(Ordering::Relaxed) {
+            break;
+        }
+        let deadline = document.next_timer_delay().map(|delay| Instant::now() + delay);
+        let busy = document.has_pending_jobs() || !queued.is_empty();
+        let (messages, terminated) = signal.wait(if busy { Some(Instant::now()) } else { deadline });
+        if terminated {
+            break;
+        }
+        queued.extend(messages);
+        // One message task per turn; microtasks and timers run before the next one.
+        if let Some(message) = queued.pop_front() {
+            let pump = scope.pump.borrow().clone();
+            let Some(pump) = pump else { continue };
+            let delivered = document.with_realm_host(|realm| {
+                let args = match realm.deserialize_message(message) {
+                    Ok(data) => [utf16("message"), data],
+                    Err(_) => [utf16("messageerror"), HostValue::Null],
+                };
+                realm.dispatch_callback(&pump, &args).map(|_| ())
+            });
+            if let Err(failure) = delivered {
+                document.report_runtime_error(format!("{failure:?}"));
+            }
+            forward_diagnostics(&document, &page, id, &url, &mut error_cursor, &mut console_cursor);
+            if signal.terminated() {
+                break;
+            }
+        }
+        // Microtasks, due timers and host completions of the worker realm.
+        blitz_dom::Document::poll(&mut document, Some(Context::from_waker(&waker)));
+    }
+    signal.terminate();
+}
+
+fn forward_diagnostics(
+    document: &EkojitDocument,
+    page: &PageInbox,
+    id: u64,
+    url: &Url,
+    error_cursor: &mut u64,
+    console_cursor: &mut u64,
+) {
+    for entry in document.console_entries() {
+        if entry.sequence > *console_cursor {
+            *console_cursor = entry.sequence;
+            page.push(id, ToPage::Console { level: entry.level.clone(), message: entry.message.clone() });
+        }
+    }
+    for entry in document.runtime_errors() {
+        if entry.sequence > *error_cursor {
+            *error_cursor = entry.sequence;
+            page.push(id, ToPage::Error { message: entry.message.clone(), filename: url.to_string(), line: 0, column: 0 });
+        }
+    }
+}

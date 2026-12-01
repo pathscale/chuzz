@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use blitz_script_ekojit::embedder::{
     HostHandle as EkojitHandle, HostValue as EkojitValue, RealmHost,
@@ -193,7 +194,15 @@ pub fn install(
             Ok(())
         })
         .map_err(native_error)?;
-    channels::install(document)
+    channels::install(document)?;
+    let net = state.host.borrow().net_provider().map(Arc::clone);
+    match net {
+        // CHUZZ_NO_WORKERS=1 leaves Worker undefined (pages take their workerless paths), for A/B runs.
+        Ok(_) if std::env::var_os("CHUZZ_NO_WORKERS").is_some_and(|value| value == "1") => Ok(()),
+        Ok(net) => crate::page_ekojit_workers::install_page(document, net),
+        // Without a page network provider there is nothing to load a worker script from.
+        Err(_) => Ok(()),
+    }
 }
 
 fn intrinsic_trampoline(
@@ -229,6 +238,7 @@ fn poll_hook(
 ) -> Result<bool, NativeFailure> {
     let state = bridge_state(realm)?;
     let mut changed = state.host.borrow_mut().poll(waker).map_err(host_error)?;
+    changed |= crate::page_ekojit_workers::poll_page(realm, waker)?;
 
     // Native host polling has returned and released its borrow. The retained
     // guest pump drains bounded native queues through the same platform host.
