@@ -128,6 +128,32 @@ a paint fault. `CHUZZ_CAPTURE_SCALE` sets the device pixel ratio, defaulting to 
 window runs at 2 on a retina display, so a capture at 1 cannot reproduce a whole class of
 paint fault.
 
+### Performance profile: `CHUZZ_PROFILE`
+
+`CHUZZ_PROFILE=<path.json>` makes `chuzz-headless` write one wall-clock trace of the
+whole stack in Chrome trace event format (open it in Perfetto or chrome://tracing).
+Time 0 is the page's `performance.now()` origin. The file is streamed, so a killed
+process still leaves a loadable trace. It records:
+
+- load phases (instants), and each event-loop task as a `task` span: `script <url>`,
+  `timer`, `microtasks`, `event <name>`, `lifecycle <name>`, `rAF+layout observers`,
+  `host poll (fetch/gpu replies/callbacks)`; gaps between them are idle time
+- ekojit: guest stacks sampled every 1 ms of guest wall time (`sample` instants with
+  frame ids, leaf first, and a flame chart on the "guest stack" track; names are
+  `function source:line@byte`), `gc` spans (args: bytes, allocations since the
+  previous collection), `compile` spans (async/generator lowering, parse+codegen)
+- host calls: DOM methods (`host`, b=1) and persistent-host intrinsics (`host`, b=2),
+  with argument and result conversion as separate `host.convert` spans
+- WebGPU: `gpuSend <op>` per command on the page thread, shader and pipeline
+  creation (`gpu.compile`) and `queue.submit` on the WebGPU worker
+- `performance.mark` / `performance.measure` from the page (`mark`)
+
+With the variable unset nothing is recorded or allocated; each hook is one relaxed
+atomic load. Older, narrower switches still exist: `EKOJIT_PROFILE` (budget-check
+weighted guest samples, `EKOJIT_PROFILE_WINDOW` for windowed reports),
+`EKOJIT_TRACE_GC`, `EKOJIT_TRACE_TERMINATION` and `CHUZZ_TRACE` (timestamped
+loop and socket lines).
+
 `scripts/render-check.sh` runs a corpus of pages through this and writes a PNG, a tree
 dump and a log per page.
 

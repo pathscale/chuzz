@@ -1080,7 +1080,9 @@ const SCHEDULING: &str = r#"(function (g) {
   }
   if (typeof g.performance === 'undefined') {
     var entries = [];
+    var profileMark = typeof __chuzzProfileMark === 'function' ? __chuzzProfileMark : null;
     function add(entry) {
+      if (profileMark) { profileMark(entry.name, entry.startTime, entry.startTime + entry.duration); }
       if (entries.length >= 256) { throw new DOMException('Performance entry limit', 'QuotaExceededError'); }
       entries.push(entry); return entry;
     }

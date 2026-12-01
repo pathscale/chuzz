@@ -407,9 +407,17 @@ fn send(host: &mut dyn ChuzzScriptHost, args: &[HostValue]) -> Result<HostValue,
     if too_many {
         return Err(type_error("too many byte handles"));
     }
+    let started = crate::profile::now();
     let command = json_value(command)?;
     let message = serde_json::to_string(&command).map_err(|error| type_error(error.to_string()))?;
     let handled = native_bridge(host)?.handle(&message);
+    if crate::profile::enabled() {
+        // CHUZZ_PROFILE: one span per gpuSend, named by its op; a = message bytes, b = upload count.
+        let kind = command.get("webgpu").and_then(serde_json::Value::as_str).unwrap_or("?");
+        let op = command.pointer("/command/op").and_then(serde_json::Value::as_str);
+        let name = op.map_or_else(|| format!("gpuSend {kind}"), |op| format!("gpuSend {op}"));
+        crate::profile::span(crate::profile::Kind::Gpu, &name, started, message.len() as u64, uploads.len() as u64);
+    }
     if !handled {
         return Err(type_error("invalid WebGPU command"));
     }

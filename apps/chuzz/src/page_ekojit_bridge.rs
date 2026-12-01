@@ -164,6 +164,8 @@ pub fn install(
     host: Rc<RefCell<ChuzzPageRuntimeHost>>,
 ) -> Result<(), String> {
     let state = Rc::new(BridgeState::new(host));
+    // CHUZZ_PROFILE: trace time 0 is this page's performance.now() origin.
+    crate::profile::set_origin(state.started);
     let bindings = state.host.borrow().intrinsic_bindings();
     document
         .with_realm_host(|realm| {
@@ -174,6 +176,9 @@ pub fn install(
             realm.register_intrinsic("__chuzzFormatDecimal", 2, format_decimal)?;
             realm.register_intrinsic("__chuzzMonotonicNow", 0, monotonic_now)?;
             realm.register_intrinsic("__chuzzTimeOrigin", 0, time_origin)?;
+            if crate::profile::enabled() {
+                realm.register_intrinsic("__chuzzProfileMark", 3, profile_mark)?;
+            }
             realm.register_intrinsic("__chuzzRuntimeDiagnostics", 0, runtime_diagnostics)?;
             realm.register_intrinsic("__chuzzBrowserEnvironment", 0, browser_environment)?;
             realm.register_intrinsic("__chuzzDecodeUtf8", 1, decode_utf8)?;
@@ -757,6 +762,24 @@ fn monotonic_now(
         bridge_state(realm)?.started.elapsed().as_secs_f64() * 1000.0,
     ))
 }
+/// `__chuzzProfileMark(name, startMs, endMs)`: performance.mark (start == end)
+/// or performance.measure into the CHUZZ_PROFILE trace. Installed only then.
+fn profile_mark(
+    _realm: &mut RealmHost<'_>,
+    args: &[EkojitValue],
+) -> Result<EkojitValue, NativeFailure> {
+    let number = |index: usize| match args.get(index) {
+        Some(EkojitValue::Number(value)) => *value,
+        _ => 0.0,
+    };
+    let name = match args.first() {
+        Some(EkojitValue::Utf16(text)) => String::from_utf16_lossy(text),
+        _ => String::from("mark"),
+    };
+    crate::profile::span_ms(crate::profile::Kind::Mark, &name, number(1), number(2));
+    Ok(EkojitValue::Undefined)
+}
+
 fn time_origin(
     realm: &mut RealmHost<'_>,
     _args: &[EkojitValue],

@@ -84,6 +84,7 @@ fn reactor_defect(name: &str) -> bool {
 }
 
 fn trace(message: &str) {
+    crate::profile::instant(crate::profile::Kind::Load, message);
     eprintln!("chuzz-headless: {message}");
 }
 
@@ -1447,6 +1448,7 @@ fn fail_qa_inspect_storage(error: &str) -> ! {
 
 /// Load `target` and serve it over the inspection socket until killed.
 pub fn serve(target: &str) -> Result<(), String> {
+    crate::profile::instant(crate::profile::Kind::Load, "serve start");
     crate::sandbox::ensure()?;
     let storage = read_qa_inspect_storage();
     serve_page(target, storage.as_ref())

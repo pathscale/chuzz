@@ -21,6 +21,8 @@ mod app_caps;
 
 fn main() {
     chuzz::wasm_retired::reject_flags();
+    // CHUZZ_PROFILE opens its file here, before the sandbox forbids creating one.
+    chuzz::profile::start_from_env();
     chuzz::platform_hardening::startup();
     chuzz::sandbox::startup();
     let _caps = app_caps::start(&[]);

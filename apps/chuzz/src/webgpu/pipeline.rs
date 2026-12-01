@@ -413,6 +413,21 @@ impl DeviceConnection {
         handle: u64,
         args: Value,
     ) -> Result<Value, GpuError> {
+        // CHUZZ_PROFILE: shader and pipeline creation spans on the WebGPU worker thread.
+        let started = crate::profile::now();
+        let result = self.execute_pipeline_op(op, handle, args).await;
+        if crate::profile::enabled() {
+            crate::profile::span(crate::profile::Kind::GpuCompile, op, started, handle, 0);
+        }
+        result
+    }
+
+    async fn execute_pipeline_op(
+        &self,
+        op: &str,
+        handle: u64,
+        args: Value,
+    ) -> Result<Value, GpuError> {
         match op {
             "createShaderModule" => self.create_shader(handle, args).await,
             "getCompilationInfo" => self.compilation_info(handle).await,

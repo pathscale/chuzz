@@ -466,7 +466,11 @@ impl DeviceConnection {
         if op == "onSubmittedWorkDone" {
             return self.submitted_work_done().await;
         }
+        let started = crate::profile::now();
         let result = checked(&self.device, || self.encoding_sync(op, handle, args)).await;
+        if op == "submit" && crate::profile::enabled() {
+            crate::profile::span(crate::profile::Kind::Gpu, "queue.submit (worker)", started, handle, 0);
+        }
         if self.inspection_active() && op == "submit" {
             let writes = lock(&self.inspection)
                 .buffer_tracking

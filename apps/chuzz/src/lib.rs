@@ -130,6 +130,7 @@ pub mod page_server;
 #[cfg(feature = "pdf")]
 pub mod pdf;
 pub mod platform_hardening;
+pub mod profile;
 pub mod sandbox;
 pub mod script_fetch;
 #[cfg(feature = "javascript")]
