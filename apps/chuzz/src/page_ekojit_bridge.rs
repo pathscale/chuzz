@@ -220,7 +220,7 @@ fn intrinsic_trampoline(
             .map_err(|error| refused(&format!("platform result encoding failed: {error}")))?;
         return Ok(EkojitValue::Utf16(wire.encode_utf16().collect()));
     }
-    to_ekojit(&state, &result)
+    to_ekojit(realm, &state, &result)
 }
 
 fn poll_hook(
@@ -241,7 +241,7 @@ fn poll_hook(
         let args = invocation
             .args
             .iter()
-            .map(|value| to_ekojit(&state, value))
+            .map(|value| to_ekojit(realm, &state, value))
             .collect::<Result<Vec<_>, _>>()?;
         realm.dispatch_callback(&invocation.callback, &args)?;
         changed = true;
@@ -310,6 +310,9 @@ fn to_chuzz(
             HostValue::Record(result)
         }
         EkojitValue::Handle(handle) => {
+            if let Some(object) = realm.opaque_object::<HostObject>(handle)? {
+                return Ok(HostValue::Object((*object).clone()));
+            }
             // A callable guest function becomes a Chuzz retained callback. The
             // callback only queues native data; it never enters Ekojit.
             match realm.retain_callback(value) {
@@ -380,7 +383,11 @@ fn to_chuzz(
     })
 }
 
-fn to_ekojit(state: &Rc<BridgeState>, value: &HostValue) -> Result<EkojitValue, NativeFailure> {
+fn to_ekojit(
+    realm: &mut RealmHost<'_>,
+    state: &Rc<BridgeState>,
+    value: &HostValue,
+) -> Result<EkojitValue, NativeFailure> {
     Ok(match value {
         HostValue::Undefined => EkojitValue::Undefined,
         HostValue::Null => EkojitValue::Null,
@@ -397,13 +404,15 @@ fn to_ekojit(state: &Rc<BridgeState>, value: &HostValue) -> Result<EkojitValue, 
         HostValue::Array(values) => EkojitValue::Array(
             values
                 .iter()
-                .map(|value| to_ekojit(state, value))
+                .map(|value| to_ekojit(realm, state, value))
                 .collect::<Result<_, _>>()?,
         ),
         HostValue::Record(fields) => EkojitValue::Record(
             fields
                 .iter()
-                .map(|(key, value)| Ok((key.encode_utf16().collect(), to_ekojit(state, value)?)))
+                .map(|(key, value)| {
+                    Ok((key.encode_utf16().collect(), to_ekojit(realm, state, value)?))
+                })
                 .collect::<Result<_, NativeFailure>>()?,
         ),
         HostValue::Object(object) => {
@@ -417,7 +426,7 @@ fn to_ekojit(state: &Rc<BridgeState>, value: &HostValue) -> Result<EkojitValue, 
             } else if let Some(opaque) = object.downcast_ref::<OpaqueGuestHandle>() {
                 EkojitValue::Handle(opaque.0.clone())
             } else {
-                return Err(refused("opaque host object cannot cross into Ekojit"));
+                EkojitValue::Handle(realm.create_opaque_object(Rc::new(object.clone()))?)
             }
         }
     })
