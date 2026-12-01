@@ -197,8 +197,9 @@ pub fn install(
     channels::install(document)?;
     let net = state.host.borrow().net_provider().map(Arc::clone);
     match net {
-        // CHUZZ_NO_WORKERS=1 leaves Worker undefined (pages take their workerless paths), for A/B runs.
-        Ok(_) if std::env::var_os("CHUZZ_NO_WORKERS").is_some_and(|value| value == "1") => Ok(()),
+        // Worker is opt-in (CHUZZ_WORKERS=1) until the /planets bake path is fixed: a worker reply there fails the
+        // page callback import with "data byte limit" and stalls the bake (workers2 lane report).
+        Ok(_) if !std::env::var_os("CHUZZ_WORKERS").is_some_and(|value| value == "1") => Ok(()),
         Ok(net) => crate::page_ekojit_workers::install_page(document, net),
         // Without a page network provider there is nothing to load a worker script from.
         Err(_) => Ok(()),
