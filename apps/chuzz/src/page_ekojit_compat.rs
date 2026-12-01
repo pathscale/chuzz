@@ -1066,6 +1066,18 @@ const SCHEDULING: &str = r#"(function (g) {
       if (state) { state.active = false; clearTimeout(state.timer); intervals[id] = null; }
     };
   }
+  if (typeof g.requestAnimationFrame === 'function' && typeof __chuzzMonotonicNow === 'function') {
+    // rAF timestamps are performance.now() values taken at the start of the frame, the same for every callback of
+    // that frame; the host scheduler passes a frame counter time instead.
+    var nativeFrame = g.requestAnimationFrame, frameTick = null, frameNow = 0;
+    g.requestAnimationFrame = function requestAnimationFrame(callback) {
+      if (typeof callback !== 'function') { return nativeFrame(callback); }
+      return nativeFrame(function (tick) {
+        if (tick !== frameTick) { frameTick = tick; frameNow = __chuzzMonotonicNow(); }
+        return callback(frameNow);
+      });
+    };
+  }
   if (typeof g.performance === 'undefined') {
     var entries = [];
     function add(entry) {
