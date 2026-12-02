@@ -431,7 +431,13 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
       // Decide in the page: the intrinsic would first copy the whole argument graph into host data.
       if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) { return __chuzzBytesArray(value); }
       var result = {};
-      Object.keys(value).forEach(function (key) { if (key.indexOf('__gpu') !== 0 && value[key] !== undefined) { result[key] = gpuSerialize(value[key]); } });
+      // The descriptor tree is walked frequently by staged draws and pipeline creation.
+      // Keep the same key order and property reads without a guest callback per key.
+      var keys = Object.keys(value);
+      for (var i = 0; i < keys.length; i++) {
+        var key = keys[i];
+        if (key.indexOf('__gpu') !== 0 && value[key] !== undefined) { result[key] = gpuSerialize(value[key]); }
+      }
       return result;
     }
     function gpuObject(kind, device, id, methods) {
