@@ -1573,8 +1573,8 @@ fn serve_page(
                 carried: Option<&StoredState>,
                 initiator: blitz_traits::net::Initiator|
      -> Result<Box<PageDocument>, String> {
-        // Includes HTML and external-script fetches, script execution, loader
-        // pumping, prelude evaluation and the initial viewport settle.
+        // Shared by startup and follow_navigation. Includes fetches, prelude
+        // evaluation, script execution and the initial viewport settle.
         let _load = supervisor::operation(supervisor::Operation::Load);
         policy.validate_url(&url)?;
         let initiator = if policy.bot_child {
@@ -1610,7 +1610,7 @@ fn serve_page(
             )?)
         } else {
             let loaded = nagoya::block_on(
-                crate::document_loader::load_for_capture_with_navigation(
+                crate::document_loader::load_for_headless_control(
                     blitz_traits::net::Request::get(url.clone()).initiator(initiator.clone()),
                     Arc::clone(&net_provider),
                     &prelude,
@@ -1672,14 +1672,16 @@ fn serve_page(
         document
             .inner_mut()
             .set_shell_provider(Arc::clone(&clipboard) as _);
-        // The loader already ran and pumped the page's scripts. This settles
-        // what the viewport change queued, rather than sleeping for a fixed
-        // interval before announcing the socket. A slow first layout is not a
-        // dead page: the load already finished inside its own budget, and a
-        // large document (YouTube's) can take longer than one control
-        // request's settle budget to lay out. Say so and serve it; requests
-        // keep their own deadlines.
+        // Settle the live document before publishing it. Later host ticks
+        // resume any work that remains after this checkpoint.
+        let settle_started = std::time::Instant::now();
         settle_immediate(&mut document, &animation_clock, settle_deadline);
+        if std::env::var_os("CHUZZ_TRACE").is_some() {
+            verbose(&format!(
+                "initial document settle took {}ms",
+                settle_started.elapsed().as_millis()
+            ));
+        }
         *tls_status.borrow_mut() = Some((landed_url.clone(), policy_error));
         Ok(document)
     };
@@ -1714,18 +1716,21 @@ fn serve_page(
         Err(error) if !policy.bot_child => {
             trace(&format!("top-level load failed: {error}"));
             let page = failure_page_url(&failed_url, &error)?;
-            nagoya::block_on(crate::document_loader::load_for_capture(
+            let mut document = nagoya::block_on(crate::document_loader::load_for_headless_control(
                 blitz_traits::net::Request::get(page.clone())
                     .initiator(net_provider.browser_initiator(page)),
                 Arc::clone(&net_provider),
                 "",
                 Some(Viewport::new(width, height, 1.0, ColorScheme::Dark)),
+                None,
             ))
             .map_err(|page_error| {
                 format!("{error}; the failure page did not load either: {page_error}")
             })?
             .into_page_document()
-            .ok_or("this build cannot run scripts, so it cannot host a page worth inspecting")?
+            .ok_or("this build cannot run scripts, so it cannot host a page worth inspecting")?;
+            settle_immediate(&mut document, &animation_clock, settle_deadline);
+            document
         }
         Err(error) => return Err(error),
     };
