@@ -149,6 +149,7 @@ impl DeviceState {
         self.labels.remove(&handle);
         if let Some(tracking) = &mut self.buffer_tracking {
             tracking.groups.remove(&handle);
+            tracking.forget_pipeline(handle);
         }
     }
 

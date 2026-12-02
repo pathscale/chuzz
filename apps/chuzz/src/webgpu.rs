@@ -444,6 +444,8 @@ enum ResourceIdentity {
     ShaderModule(Arc<OnceLock<Weak<pipeline::Shader>>>),
     BindGroupLayout(Arc<OnceLock<Weak<wgpu::BindGroupLayout>>>),
     PipelineLayout(Arc<OnceLock<Weak<wgpu::PipelineLayout>>>),
+    RenderPipeline(Arc<OnceLock<Weak<wgpu::RenderPipeline>>>),
+    ComputePipeline(Arc<OnceLock<Weak<wgpu::ComputePipeline>>>),
 }
 
 struct ResourceGuard {
@@ -456,6 +458,20 @@ struct ResourceGuard {
 impl Drop for ResourceGuard {
     fn drop(&mut self) {
         if let Some(owner) = self.owner.upgrade() {
+            if crate::profile::enabled()
+                && matches!(
+                    &self.identity,
+                    ResourceIdentity::RenderPipeline(_) | ResourceIdentity::ComputePipeline(_)
+                )
+            {
+                crate::profile::span(
+                    crate::profile::Kind::Gpu,
+                    "WebGPU pipeline guard drop",
+                    crate::profile::now(),
+                    self.device,
+                    self.handle,
+                );
+            }
             // Keep releases behind commands already admitted on the document thread.
             let wake = {
                 let mut state = lock(&owner);
@@ -598,19 +614,29 @@ impl Bridge {
                 Request::Command {
                     device,
                     command,
-                    fire: true,
+                    fire,
                     resource_identity,
                     ..
                 } if *device != 0 => {
-                    let identity = match command.op.as_str() {
-                        "createSampler" => Some(ResourceIdentity::Sampler(Arc::default())),
-                        "createBindGroup" => Some(ResourceIdentity::BindGroup(Arc::default())),
-                        "createShaderModule" => Some(ResourceIdentity::ShaderModule(Arc::default())),
-                        "createBindGroupLayout" | "getBindGroupLayout" => {
+                    let identity = match (*fire, command.op.as_str()) {
+                        (true, "createSampler") => Some(ResourceIdentity::Sampler(Arc::default())),
+                        (true, "createBindGroup") => {
+                            Some(ResourceIdentity::BindGroup(Arc::default()))
+                        }
+                        (true, "createShaderModule") => {
+                            Some(ResourceIdentity::ShaderModule(Arc::default()))
+                        }
+                        (true, "createBindGroupLayout" | "getBindGroupLayout") => {
                             Some(ResourceIdentity::BindGroupLayout(Arc::default()))
                         }
-                        "createPipelineLayout" => {
+                        (true, "createPipelineLayout") => {
                             Some(ResourceIdentity::PipelineLayout(Arc::default()))
+                        }
+                        (true, "createRenderPipeline") | (false, "createRenderPipelineAsync") => {
+                            Some(ResourceIdentity::RenderPipeline(Arc::default()))
+                        }
+                        (true, "createComputePipeline") | (false, "createComputePipelineAsync") => {
+                            Some(ResourceIdentity::ComputePipeline(Arc::default()))
                         }
                         _ => None,
                     };
@@ -692,6 +718,16 @@ impl Bridge {
                                 &mut r.pipelines.pipeline_layouts
                             });
                         }
+                        ResourceIdentity::RenderPipeline(identity) => {
+                            release_resource(&connection, handle, &identity, |r| {
+                                &mut r.pipelines.render
+                            });
+                        }
+                        ResourceIdentity::ComputePipeline(identity) => {
+                            release_resource(&connection, handle, &identity, |r| {
+                                &mut r.pipelines.compute
+                            });
+                        }
                     }
                 }
                 Ok(Value::Null)
@@ -748,6 +784,16 @@ impl Bridge {
                         ResourceIdentity::PipelineLayout(identity) => {
                             if let Some(layout) = resources.pipelines.pipeline_layouts.get(&handle) {
                                 let _ = identity.set(Arc::downgrade(layout));
+                            }
+                        }
+                        ResourceIdentity::RenderPipeline(identity) => {
+                            if let Some(pipeline) = resources.pipelines.render.get(&handle) {
+                                let _ = identity.set(Arc::downgrade(pipeline));
+                            }
+                        }
+                        ResourceIdentity::ComputePipeline(identity) => {
+                            if let Some(pipeline) = resources.pipelines.compute.get(&handle) {
+                                let _ = identity.set(Arc::downgrade(pipeline));
                             }
                         }
                     }

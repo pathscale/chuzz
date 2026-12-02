@@ -167,7 +167,7 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
       var ctor = detail.kind === "out-of-memory" ? GPUOutOfMemoryError : detail.kind === "internal" ? GPUInternalError : GPUValidationError;
       return new ctor(detail.message === undefined ? String(detail) : detail.message);
     }
-    function gpuSend(request, fire, uploads, guards) {
+    function gpuSend(request, fire, uploads, guards, withGuard) {
       var id = gpuNext++, device = request.device || 0;
       request.id = id;
       if (request.webgpu === 'command') { request.fire = !!fire; }
@@ -178,7 +178,8 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
           ? __chuzzGpuSend(request, uploads || [], guards)
           : __chuzzGpuSend(request, uploads || []);
       } catch (error) { if (error && /limit/.test(error.message)) { error = new Error(error.message + ' (webgpu ' + request.webgpu + (request.command ? ' ' + request.command.op : '') + ')'); } if (promise) { var pending = gpuPending.get(id); gpuPending.delete(id); pending.reject(error); } throw error; }
-      return fire ? guard : promise;
+      if (fire) { return guard; }
+      return withGuard ? { promise: promise, guard: guard } : promise;
     }
     __chuzzGpuSubscribe(function (kind, id, value) {
       if (kind === 'event') {
@@ -199,8 +200,8 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
       if (value && value.ok) { pending.resolve(value.value); }
       else { pending.reject(new Error(value && value.error || 'WebGPU operation failed')); }
     });
-    function gpuCommand(device, op, handle, args, fire, uploads, guards) {
-      return gpuSend({ webgpu: 'command', device: device, command: { op: op, handle: handle || 0, args: gpuSerialize(args || {}) } }, fire, uploads, guards);
+    function gpuCommand(device, op, handle, args, fire, uploads, guards, withGuard) {
+      return gpuSend({ webgpu: 'command', device: device, command: { op: op, handle: handle || 0, args: gpuSerialize(args || {}) } }, fire, uploads, guards, withGuard);
     }
     // Pass commands consist only of normalized scalar values and owned arrays.
     // The native bridge snapshots the batch synchronously. Do not recursively
@@ -497,10 +498,13 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
       var descriptor, id, guards = [];
       try { descriptor = build(desc, guards); id = gpuHandles++; }
       catch (error) { return Promise.reject(error); }
-      var pending = gpuCommand(device.__gpuHandle, op, id, descriptor, false, undefined, guards);
-      return pending.then(function () {
-        return wrapResource(device, kind, id, descriptor);
+      var creation = gpuCommand(device.__gpuHandle, op, id, descriptor, false, undefined, guards, true);
+      return creation.promise.then(function () {
+        var guard = creation.guard;
+        creation.guard = undefined;
+        return wrapResource(device, kind, id, descriptor, guard);
       }, function (error) {
+        creation.guard = undefined;
         var failure = new Error(error && error.message || 'pipeline creation failed');
         failure.name = 'GPUPipelineError';
         failure.reason = /validation/i.test(String(error && error.message)) ? 'validation' : 'internal';
@@ -583,7 +587,7 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
       if (kind === 'GPURenderPipeline' || kind === 'GPUComputePipeline') {
         resource.getBindGroupLayout = function (index) {
           var layout = gpuHandles++;
-          var layoutGuard = gpuCommand(device.__gpuHandle, 'getBindGroupLayout', layout, { pipeline: id, kind: kind === 'GPURenderPipeline' ? 'render' : 'compute', index: Number(index) }, true);
+          var layoutGuard = gpuCommand(device.__gpuHandle, 'getBindGroupLayout', layout, { pipeline: id, kind: kind === 'GPURenderPipeline' ? 'render' : 'compute', index: Number(index) }, true, undefined, guard === undefined ? undefined : [guard]);
           return gpuObject('GPUBindGroupLayout', device.__gpuHandle, layout, {}, layoutGuard);
         };
       }
@@ -725,14 +729,14 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
     function noDebug(target) {
       target.insertDebugMarker = function () {}; target.pushDebugGroup = function () {}; target.popDebugGroup = function () {};
     }
-    function retainBindGroup(guards, group) {
-      if (group == null) { return; }
-      var guard = group[gpuResourceGuard];
-      if (guard !== undefined) { guards.set(group.__gpuHandle, guard); }
+    function retainRecordedResource(guards, resource) {
+      if (resource == null) { return; }
+      var guard = resource[gpuResourceGuard];
+      if (guard !== undefined) { guards.set(resource.__gpuHandle, guard); }
     }
     // Commands shared by render passes and render bundles, recorded into `commands`.
     function installDrawCommands(target, record) {
-      target.setPipeline = function (pipeline) { record('pipeline', gpuHandle(pipeline, 'GPURenderPipeline')); };
+      target.setPipeline = function (pipeline) { record('pipeline', gpuHandle(pipeline, 'GPURenderPipeline'), pipeline); };
       target.setBindGroup = function (index, group, offsets, start, length) {
         var list = gpuList(offsets);
         if (start !== undefined) { list = list.slice(Number(start), Number(start) + (length === undefined ? list.length - Number(start) : Number(length))); }
@@ -758,7 +762,7 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
     function makeEncoder(device, descriptor) {
       var id = gpuHandles++, encoder = gpuObject('GPUCommandEncoder', device.__gpuHandle, id, {}), finished = false, operations = [], open = null, stagedPass = null;
       // Staged command IDs still need their registry entries at finish.
-      var bindGroupGuards = new Map();
+      var resourceGuards = new Map();
       // A long frame goes to the host in bounded messages: operations and pass commands are staged every
       // STAGE_BATCH entries, and finish carries only the rest.
       var STAGE_BATCH = 48;
@@ -781,9 +785,9 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
         encode(kind, args);
         var pass = gpuObject(kind === 'render' ? 'GPURenderPassEncoder' : 'GPUComputePassEncoder', device.__gpuHandle, gpuHandles++, {}), ended = false;
         open = pass;
-        function record(op, values, group) {
+        function record(op, values, resource) {
           if (ended) { throw new TypeError('pass has ended'); }
-          retainBindGroup(bindGroupGuards, group);
+          retainRecordedResource(resourceGuards, resource);
           args.commands.push({ op: op, args: values });
           if (args.commands.length >= STAGE_BATCH) { stagePass(args); }
         }
@@ -808,7 +812,7 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
       };
       encoder.beginComputePass = function (desc) {
         var begun = beginPass('compute', { label: textOr(desc && desc.label, ''), commands: [] }), pass = begun.pass, record = begun.record;
-        pass.setPipeline = function (pipeline) { record('pipeline', gpuHandle(pipeline, 'GPUComputePipeline')); };
+        pass.setPipeline = function (pipeline) { record('pipeline', gpuHandle(pipeline, 'GPUComputePipeline'), pipeline); };
         pass.setBindGroup = function (index, group, offsets) { record('bindGroup', { index: Number(index), group: optionalHandle(group, 'GPUBindGroup'), offsets: gpuList(offsets).map(Number) }, group); };
         pass.dispatchWorkgroups = function (x, y, z) { record('dispatch', [Number(x), numberOr(y, 1), numberOr(z, 1)]); };
         pass.dispatchWorkgroupsIndirect = function (buffer, offset) { record('dispatchIndirect', { buffer: gpuHandle(buffer, 'GPUBuffer'), offset: Number(offset || 0) }); };
@@ -829,17 +833,17 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
         if (open) { throw new TypeError('a pass is still open on this command encoder'); }
         finished = true; var commandId = gpuHandles++;
         try {
-          gpuCommand(device.__gpuHandle, 'finish', commandId, { encoder: id, label: textOr(desc && desc.label, textOr(descriptor.label, '')), operations: operations }, true);
+          gpuCommand(device.__gpuHandle, 'finish', commandId, { encoder: id, label: textOr(desc && desc.label, textOr(descriptor.label, '')), operations: operations }, true, undefined, Array.from(resourceGuards.values()));
         } finally {
           // Any guard drops queue behind the admitted finish.
-          bindGroupGuards = null;
+          resourceGuards = null;
         }
         return gpuObject('GPUCommandBuffer', device.__gpuHandle, commandId, {});
       };
       return encoder;
     }
     function makeBundleEncoder(device, descriptor) {
-      var id = gpuHandles++, commands = [], finished = false, bindGroupGuards = new Map();
+      var id = gpuHandles++, commands = [], finished = false, resourceGuards = new Map();
       gpuCommand(device.__gpuHandle, 'createRenderBundleEncoder', id, {
         label: textOr(descriptor.label, ''),
         colorFormats: gpuList(descriptor.colorFormats).map(function (format) { return format == null ? null : String(format); }),
@@ -849,18 +853,18 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
         stencilReadOnly: !!descriptor.stencilReadOnly
       }, true);
       var encoder = gpuObject('GPURenderBundleEncoder', device.__gpuHandle, id, {});
-      installDrawCommands(encoder, function (op, values, group) {
+      installDrawCommands(encoder, function (op, values, resource) {
         if (finished) { throw new TypeError('render bundle encoder is finished'); }
-        retainBindGroup(bindGroupGuards, group);
+        retainRecordedResource(resourceGuards, resource);
         commands.push({ op: op, args: values });
       });
       encoder.finish = function (desc) {
         if (finished) { throw new TypeError('render bundle encoder is finished'); }
         finished = true; var bundleId = gpuHandles++;
         try {
-          gpuCommand(device.__gpuHandle, 'finishRenderBundle', bundleId, { encoder: id, label: textOr(desc && desc.label, ''), commands: commands }, true);
+          gpuCommand(device.__gpuHandle, 'finishRenderBundle', bundleId, { encoder: id, label: textOr(desc && desc.label, ''), commands: commands }, true, undefined, Array.from(resourceGuards.values()));
         } finally {
-          bindGroupGuards = null;
+          resourceGuards = null;
         }
         return gpuObject('GPURenderBundle', device.__gpuHandle, bundleId, {});
       };
