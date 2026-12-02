@@ -463,8 +463,8 @@ impl Bridge {
         lock(&self.0)
     }
 
-    pub(crate) fn handle(&self, message: &str) -> bool {
-        let Ok(mut request) = serde_json::from_str::<Request>(message) else {
+    pub(crate) fn handle(&self, message: Value) -> bool {
+        let Ok(mut request) = serde_json::from_value::<Request>(message) else {
             return false;
         };
         if let Request::Command { command, bytes, .. } = &mut request {
