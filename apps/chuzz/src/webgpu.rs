@@ -463,11 +463,17 @@ impl Bridge {
         lock(&self.0)
     }
 
-    pub(crate) fn handle(&self, message: Value) -> bool {
+    pub(crate) fn handle(&self, mut message: Value) -> bool {
+        // The internally tagged Request decoder buffers its fields. Move the
+        // owned argument tree out first so large command batches bypass that copy.
+        let command_args = message.pointer_mut("/command/args").map(Value::take);
         let Ok(mut request) = serde_json::from_value::<Request>(message) else {
             return false;
         };
         if let Request::Command { command, bytes, .. } = &mut request {
+            if let Some(args) = command_args {
+                command.args = args;
+            }
             match self.byte_table().claim(command) {
                 Ok(lease) => *bytes = lease,
                 Err(error) => {
