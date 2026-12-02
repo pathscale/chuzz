@@ -70,9 +70,9 @@ pub(super) fn read_image(
     }
     let incoming = {
         let mut state = bridge.state();
-        if state.incoming.len() + state.in_flight.len() >= REQUEST_LIMIT
+        if state.request_limit_reached()
             || state.in_flight.contains_key(&id)
-            || state.incoming.iter().any(|request| request.id() == id)
+            || state.incoming.iter().any(|request| request.id() == Some(id))
         {
             return Err(GpuError::validation(
                 "canvas readback request limit reached in chuzz",

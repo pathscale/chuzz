@@ -58,7 +58,10 @@ impl Flight {
 
 impl Bridge {
     pub(super) fn enqueue(&self, request: Request) {
-        let id = request.id();
+        let Some(id) = request.id() else {
+            self.enqueue_ordered(self.state(), request);
+            return;
+        };
         let inspection = self.inspection_call(&request);
         let startup = matches!(&request, Request::Adapter { .. } | Request::Device { .. });
         let slot = if startup {
@@ -118,16 +121,7 @@ impl Bridge {
                 },
             );
             if !startup {
-                state.requests.push_back(request);
-                if state.running {
-                    return;
-                }
-                state.running = true;
-                drop(state);
-                let bridge = self.clone();
-                let _detached = pool().spawn(async move {
-                    bridge.run_commands().await;
-                });
+                self.enqueue_ordered(state, request);
                 return;
             }
         }
@@ -169,6 +163,19 @@ impl Bridge {
         });
     }
 
+    fn enqueue_ordered(&self, mut state: MutexGuard<'_, State>, request: Request) {
+        state.requests.push_back(request);
+        if state.running {
+            return;
+        }
+        state.running = true;
+        drop(state);
+        let bridge = self.clone();
+        let _detached = pool().spawn(async move {
+            bridge.run_commands().await;
+        });
+    }
+
     fn request_live(&self, id: u64) -> bool {
         self.state().in_flight.get(&id).is_some_and(Flight::live)
     }
@@ -185,7 +192,11 @@ impl Bridge {
                     }
                 }
             };
-            let id = request.id();
+            let Some(id) = request.id() else {
+                // Native cleanup has no flight, deadline, or page reply.
+                let _ = self.execute(request).await;
+                continue;
+            };
             if !self.request_live(id) {
                 request.reject_readback("WebGPU request timed out in chuzz");
                 continue;
