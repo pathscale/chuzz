@@ -10,9 +10,26 @@ pub(super) struct Shader {
     error: Option<String>,
 }
 
-enum CreatedLayout {
-    BindGroup(wgpu::BindGroupLayout),
-    Pipeline(wgpu::PipelineLayout),
+enum CreatedObject {
+    BindGroupLayout(wgpu::BindGroupLayout),
+    PipelineLayout(wgpu::PipelineLayout),
+    RenderPipeline(wgpu::RenderPipeline),
+    ComputePipeline(wgpu::ComputePipeline),
+}
+
+pub(super) enum Kind {
+    Render,
+    Compute,
+}
+
+impl Kind {
+    pub(super) fn from_op(op: &str) -> Option<Self> {
+        match op {
+            "createRenderPipeline" | "createRenderPipelineAsync" => Some(Self::Render),
+            "createComputePipeline" | "createComputePipelineAsync" => Some(Self::Compute),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -42,12 +59,6 @@ impl Objects {
             + self.groups.len()
             + self.render.len()
             + self.compute.len()
-    }
-
-    fn remove(&mut self, handle: u64) {
-        self.groups.remove(&handle);
-        self.render.remove(&handle);
-        self.compute.remove(&handle);
     }
 }
 
@@ -443,28 +454,44 @@ impl DeviceConnection {
             | "createComputePipelineAsync"
             | "getBindGroupLayout" => {
                 self.resources().reserve(handle, 0)?;
+                let inspection = Kind::from_op(op).map(|kind| {
+                    let active = self.inspection_active();
+                    lock(&self.inspection).prepare_pipeline(kind, &args, active)
+                });
                 let result = checked(&self.device, || self.pipeline_sync(op, handle, args)).await;
                 match result {
-                    Ok(Ok(layout)) => {
-                        match layout {
-                            Some(CreatedLayout::BindGroup(layout)) => {
-                                self.resources()
-                                    .pipelines
-                                    .layouts
-                                    .insert(handle, Arc::new(layout));
+                    Ok(Ok(None)) => Ok(Value::Null),
+                    Ok(Ok(Some(created))) => {
+                        let mut resources = self.resources();
+                        // Match the inspector snapshot lock order.
+                        let inspection =
+                            inspection.map(|pipeline| (lock(&self.inspection), pipeline));
+                        match created {
+                            CreatedObject::BindGroupLayout(layout) => {
+                                resources.pipelines.layouts.insert(handle, Arc::new(layout));
                             }
-                            Some(CreatedLayout::Pipeline(layout)) => {
-                                self.resources()
+                            CreatedObject::PipelineLayout(layout) => {
+                                resources
                                     .pipelines
                                     .pipeline_layouts
                                     .insert(handle, Arc::new(layout));
                             }
-                            None => {}
+                            CreatedObject::RenderPipeline(pipeline) => {
+                                resources.pipelines.render.insert(handle, Arc::new(pipeline));
+                            }
+                            CreatedObject::ComputePipeline(pipeline) => {
+                                resources.pipelines.compute.insert(handle, Arc::new(pipeline));
+                            }
+                        }
+                        if let Some((mut state, pipeline)) = inspection {
+                            state.publish_pipeline(handle, pipeline);
                         }
                         Ok(Value::Null)
                     }
                     Ok(Err(error)) | Err(error) => {
-                        self.resources().pipelines.remove(handle);
+                        if op == "createBindGroup" {
+                            self.resources().pipelines.groups.remove(&handle);
+                        }
                         Err(error)
                     }
                 }
@@ -595,7 +622,7 @@ impl DeviceConnection {
         op: &str,
         handle: u64,
         args: Value,
-    ) -> Result<Option<CreatedLayout>, GpuError> {
+    ) -> Result<Option<CreatedObject>, GpuError> {
         let mut resources = self.resources();
         match op {
             "createBindGroupLayout" => {
@@ -611,7 +638,7 @@ impl DeviceConnection {
                             label: Some(&options.label),
                             entries: &entries,
                         });
-                return Ok(Some(CreatedLayout::BindGroup(layout)));
+                return Ok(Some(CreatedObject::BindGroupLayout(layout)));
             }
             "createPipelineLayout" => {
                 let options: PipelineLayoutOptions = decode(args)?;
@@ -634,7 +661,7 @@ impl DeviceConnection {
                         bind_group_layouts: &layouts,
                         immediate_size: 0,
                     });
-                return Ok(Some(CreatedLayout::Pipeline(layout)));
+                return Ok(Some(CreatedObject::PipelineLayout(layout)));
             }
             "createBindGroup" => {
                 let options: GroupOptions = decode(args)?;
@@ -830,7 +857,7 @@ impl DeviceConnection {
                         multiview_mask: None,
                         cache: None,
                     });
-                resources.pipelines.render.insert(handle, Arc::new(native));
+                return Ok(Some(CreatedObject::RenderPipeline(native)));
             }
             "createComputePipeline" | "createComputePipelineAsync" => {
                 let options: ComputeOptions = decode(args)?;
@@ -864,7 +891,7 @@ impl DeviceConnection {
                             },
                             cache: None,
                         });
-                resources.pipelines.compute.insert(handle, Arc::new(native));
+                return Ok(Some(CreatedObject::ComputePipeline(native)));
             }
             "getBindGroupLayout" => {
                 let options: GetLayout = decode(args)?;
@@ -886,7 +913,7 @@ impl DeviceConnection {
                     .get_bind_group_layout(options.index),
                     _ => return Err(GpuError::validation("invalid GPU pipeline type")),
                 };
-                return Ok(Some(CreatedLayout::BindGroup(layout)));
+                return Ok(Some(CreatedObject::BindGroupLayout(layout)));
             }
             _ => {
                 return Err(GpuError::validation(format!(
