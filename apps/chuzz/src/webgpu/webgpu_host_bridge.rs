@@ -254,7 +254,7 @@ fn materialize_output(bridge: &Bridge, value: serde_json::Value) -> Result<HostV
                 .ok_or_else(|| type_error("invalid WebGPU output handle"))?;
             match bridge.byte_table().take_output(id).map_err(gpu_error)? {
                 binary::Block::Buffer(bytes) => {
-                    Ok(HostValue::Buffer(HostBuffer::new(bytes.as_ref().clone())))
+                    Ok(HostValue::Buffer(HostBuffer::new(Arc::unwrap_or_clone(bytes))))
                 }
                 binary::Block::Image(image) => {
                     let mut fields = BTreeMap::new();
@@ -316,7 +316,7 @@ fn take_bytes(host: &mut dyn ChuzzScriptHost, args: &[HostValue]) -> Result<Host
         .map_err(gpu_error)?
     {
         binary::Block::Buffer(bytes) => {
-            Ok(HostValue::Buffer(HostBuffer::new(bytes.as_ref().clone())))
+            Ok(HostValue::Buffer(HostBuffer::new(Arc::unwrap_or_clone(bytes))))
         }
         binary::Block::Image(image) => {
             let mut fields = BTreeMap::new();
