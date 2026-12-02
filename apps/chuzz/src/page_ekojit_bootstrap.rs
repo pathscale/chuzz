@@ -150,6 +150,22 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
   // Every asynchronous reply is correlated with its request id in this realm.
   if (typeof __chuzzGpuSend === 'function' && typeof __chuzzGpuSubscribe === 'function') {
     var gpuNext = 1, gpuPending = new Map(), gpuHandles = 1, gpuDevices = Object.create(null);
+    function GPUError(message) {
+      Object.defineProperty(this, "message", { value: String(message), enumerable: true });
+    }
+    function GPUValidationError(message) { GPUError.call(this, message); }
+    function GPUOutOfMemoryError(message) { GPUError.call(this, message); }
+    function GPUInternalError(message) { GPUError.call(this, message); }
+    [GPUValidationError, GPUOutOfMemoryError, GPUInternalError].forEach(function (ctor) {
+      ctor.prototype = Object.create(GPUError.prototype, { constructor: { value: ctor, writable: true, configurable: true } });
+    });
+    g.GPUError = GPUError; g.GPUValidationError = GPUValidationError;
+    g.GPUOutOfMemoryError = GPUOutOfMemoryError; g.GPUInternalError = GPUInternalError;
+    function gpuErrorValue(detail) {
+      if (detail === null || detail === undefined) { return null; }
+      var ctor = detail.name === "GPUOutOfMemoryError" ? GPUOutOfMemoryError : detail.name === "GPUInternalError" ? GPUInternalError : GPUValidationError;
+      return new ctor(detail.message === undefined ? String(detail) : detail.message);
+    }
     function gpuSend(request, fire, uploads) {
       var id = gpuNext++, device = request.device || 0;
       request.id = id;
@@ -167,7 +183,7 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
           device._listeners.deviceLost.slice().forEach(function (callback) { callback.call(device, { type: 'deviceLost', target: device, reason: value.reason || 'unknown', message: value.message || '' }); });
         } else if (value.type === 'error') {
           var detail = value.error || {};
-          device.dispatchEvent({ type: 'uncapturederror', error: { name: detail.name || 'GPUValidationError', message: detail.message || String(detail) } });
+          device.dispatchEvent({ type: 'uncapturederror', error: gpuErrorValue(detail) });
         }
         return;
       }
@@ -496,8 +512,12 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
         };
         device.createCommandEncoder = function (desc) { return makeEncoder(device, desc || {}); };
         device.createRenderBundleEncoder = function (desc) { return makeBundleEncoder(device, desc || {}); };
-        device.pushErrorScope = function (filter) { gpuCommand(id, 'pushErrorScope', 0, { filter: filter }, true); };
-        device.popErrorScope = function () { return gpuCommand(id, 'popErrorScope', 0, {}, false); };
+        device.pushErrorScope = function (filter) {
+          filter = String(filter);
+          if (filter !== 'validation' && filter !== 'out-of-memory' && filter !== 'internal') { throw new TypeError('invalid GPUErrorFilter'); }
+          gpuCommand(id, 'pushErrorScope', 0, filter, true);
+        };
+        device.popErrorScope = function () { return gpuCommand(id, 'popErrorScope', 0, {}, false).then(gpuErrorValue); };
         device.destroy = function () { gpuCommand(id, 'destroy', 0, {}, true); };
         return device;
       });
