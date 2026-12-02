@@ -104,7 +104,77 @@ pub(crate) fn verbose(message: &str) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| since.as_millis() % 1_000_000)
         .unwrap_or_default();
-    eprintln!("chuzz-headless: [{at}] {message}");
+    trace_line(format_args!("[{at}] {message}"));
+}
+
+fn trace_line(args: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr().lock(), "chuzz-headless: {args}");
+}
+
+type Instant = std::time::Instant;
+static SCHEDULER_EPOCH: std::sync::OnceLock<Option<Instant>> = std::sync::OnceLock::new();
+
+pub(crate) fn scheduler_now() -> Option<Instant> {
+    SCHEDULER_EPOCH
+        .get()
+        .copied()
+        .flatten()
+        .map(|_| Instant::now())
+}
+
+pub(crate) fn scheduler_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    if matches!(SCHEDULER_EPOCH.get(), Some(Some(_))) {
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    } else {
+        0
+    }
+}
+
+pub(crate) fn scheduler_event(
+    event: &str,
+    id: u64,
+    at: Instant,
+    elapsed: Option<Duration>,
+) {
+    if let Some(Some(epoch)) = SCHEDULER_EPOCH.get() {
+        let at = at.duration_since(*epoch).as_nanos();
+        if let Some(elapsed) = elapsed {
+            trace_line(format_args!(
+                "scheduler {event} id={id} end_ns={at} elapsed_ns={}",
+                elapsed.as_nanos()
+            ));
+        } else {
+            trace_line(format_args!("scheduler {event} id={id} at_ns={at}"));
+        }
+    }
+}
+
+pub(crate) struct SchedulerSpan {
+    event: &'static str,
+    id: u64,
+    start: Option<Instant>,
+}
+
+impl SchedulerSpan {
+    pub(crate) fn new(event: &'static str, id: u64) -> Self {
+        let start = scheduler_now();
+        if let Some(at) = start {
+            scheduler_event(event, id, at, None);
+        }
+        Self { event, id, start }
+    }
+}
+
+impl Drop for SchedulerSpan {
+    fn drop(&mut self) {
+        if let Some(start) = self.start {
+            let end = Instant::now();
+            scheduler_event(self.event, self.id, end, Some(end.duration_since(start)));
+        }
+    }
 }
 
 /// A positive integer from the environment, or `default`.
@@ -1016,6 +1086,7 @@ fn settle_immediate(
             break;
         }
         let progressed = {
+            let _span = SchedulerSpan::new("poll.settle", 0);
             let _turn = supervisor::operation(supervisor::Operation::Poll);
             // Settle the action's immediate checkpoint and DOM. Starting a
             // timer here can start an unrelated mesh build or animation while
@@ -1037,6 +1108,7 @@ fn settle_immediate(
         }
     }
     {
+        let _span = SchedulerSpan::new("resolve.settle", 0);
         let _resolve = supervisor::operation(supervisor::Operation::Resolve);
         document.inner_mut().resolve(clock.elapsed().as_secs_f64());
     }
@@ -1097,12 +1169,14 @@ fn tick_document(document: &mut PageDocument, clock: &std::time::Instant) -> boo
     // the native hang guard for a runaway runtime call.
     let poll_started = std::time::Instant::now();
     let progressed = {
+        let _span = SchedulerSpan::new("poll.tick", 0);
         let _turn = supervisor::operation(supervisor::Operation::Poll);
         document.poll(Some(supervisor::task_context()))
     };
     let poll_elapsed = poll_started.elapsed();
     let resolve_started = std::time::Instant::now();
     {
+        let _span = SchedulerSpan::new("resolve.tick", 0);
         let _resolve = supervisor::operation(supervisor::Operation::Resolve);
         document.inner_mut().resolve(clock.elapsed().as_secs_f64());
     }
@@ -1474,6 +1548,8 @@ fn serve_page(
     target: &str,
     seeded: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<(), String> {
+    SCHEDULER_EPOCH
+        .get_or_init(|| std::env::var_os("CHUZZ_HEADLESS_SCHED_TRACE").map(|_| Instant::now()));
     // Start the private reader before loading, so losing the supervisor also
     // stops a worker wedged during bootstrap.
     let policy = HeadlessPolicy::from_env()?;
@@ -1825,6 +1901,7 @@ fn serve_page(
             }
             Err(page_control::RecvTimeoutError::Disconnected) => break,
         };
+        let handler = SchedulerSpan::new("control.handler", reply.trace_id());
         let (request, target_context) = match request {
             ControlBridgeRequest::Targeted(targeted) => {
                 use blitz_control_protocol::{
@@ -1990,6 +2067,9 @@ fn serve_page(
                     }
                     AgentControlRequest::Act(action) => {
                         let _action = supervisor::operation(supervisor::Operation::Action);
+                        if let Some(at) = scheduler_now() {
+                            scheduler_event("control.action_dispatch", reply.trace_id(), at, None);
+                        }
                         match dispatch_control_action(
                             &policy,
                             &mut document,
@@ -2188,6 +2268,7 @@ fn serve_page(
         if !deferred_buffer {
             reply.fill(response);
         }
+        drop(handler);
         // The page runs on a schedule, not only when the socket goes quiet.
         //
         // `recv_timeout` ticks the document when *no* request arrives, which
