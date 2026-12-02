@@ -141,6 +141,9 @@ impl DeviceState {
     pub(super) fn forget_resource(&mut self, handle: u64) {
         self.objects.remove(&handle);
         self.labels.remove(&handle);
+        if let Some(tracking) = &mut self.buffer_tracking {
+            tracking.groups.remove(&handle);
+        }
     }
 
     fn label(&self, handle: u64) -> String {

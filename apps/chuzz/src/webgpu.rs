@@ -182,13 +182,13 @@ enum Request {
         #[serde(skip)]
         bytes: binary::Lease,
         #[serde(skip)]
-        sampler_identity: Option<SamplerIdentity>,
+        resource_identity: Option<ResourceIdentity>,
     },
     #[serde(skip)]
-    ReleaseSampler {
+    ReleaseResource {
         device: u64,
         handle: u64,
-        identity: SamplerIdentity,
+        identity: ResourceIdentity,
     },
     // Only the native canvas callback can construct this request. Pixels
     // return directly as a typed array rather than as JSON through IPC.
@@ -223,7 +223,7 @@ impl Request {
             | Self::Readback { id, .. }
             | Self::Capture { id, .. }
             | Self::BufferCapture { id, .. } => Some(*id),
-            Self::ReleaseSampler { .. } => None,
+            Self::ReleaseResource { .. } => None,
         }
     }
 
@@ -436,31 +436,57 @@ impl State {
 #[derive(Clone, Default)]
 pub(crate) struct Bridge(Arc<Mutex<State>>);
 
-// The worker publishes the exact sampler only after creation succeeds.
-type SamplerIdentity = Arc<OnceLock<Weak<wgpu::Sampler>>>;
+// The worker publishes the exact registry allocation after successful creation.
+#[derive(Clone)]
+enum ResourceIdentity {
+    Sampler(Arc<OnceLock<Weak<wgpu::Sampler>>>),
+    BindGroup(Arc<OnceLock<Weak<wgpu::BindGroup>>>),
+}
 
-struct SamplerGuard {
+struct ResourceGuard {
     owner: Weak<Mutex<State>>,
     device: u64,
     handle: u64,
-    identity: SamplerIdentity,
+    identity: ResourceIdentity,
 }
 
-impl Drop for SamplerGuard {
+impl Drop for ResourceGuard {
     fn drop(&mut self) {
         if let Some(owner) = self.owner.upgrade() {
             // Keep releases behind commands already admitted on the document thread.
             let wake = {
                 let mut state = lock(&owner);
-                state.incoming.push_back(Request::ReleaseSampler {
+                state.incoming.push_back(Request::ReleaseResource {
                     device: self.device,
                     handle: self.handle,
-                    identity: Arc::clone(&self.identity),
+                    identity: self.identity.clone(),
                 });
                 state.wake.clone()
             };
             wake.wake();
         }
+    }
+}
+
+fn release_resource<T>(
+    connection: &DeviceConnection,
+    handle: u64,
+    identity: &OnceLock<Weak<T>>,
+    registry: impl FnOnce(&mut Resources) -> &mut HashMap<u64, Arc<T>>,
+) {
+    let Some(identity) = identity.get() else {
+        return;
+    };
+    let mut resources = connection.resources();
+    let registry = registry(&mut resources);
+    if registry
+        .get(&handle)
+        .is_some_and(|resource| std::ptr::eq(Arc::as_ptr(resource), identity.as_ptr()))
+    {
+        let resource = registry.remove(&handle);
+        lock(&connection.inspection).forget_resource(handle);
+        drop(resources);
+        drop(resource);
     }
 }
 
@@ -513,7 +539,7 @@ impl Bridge {
         lock(&self.0)
     }
 
-    fn handle(&self, mut message: Value) -> Result<Option<SamplerGuard>, serde_json::Error> {
+    fn handle(&self, mut message: Value) -> Result<Option<ResourceGuard>, serde_json::Error> {
         // The internally tagged Request decoder buffers its fields. Move the
         // owned argument tree out first so large command batches bypass that copy.
         let command_args = message.pointer_mut("/command/args").map(Value::take);
@@ -570,12 +596,16 @@ impl Bridge {
                     device,
                     command,
                     fire: true,
-                    sampler_identity,
+                    resource_identity,
                     ..
-                } if *device != 0 && command.op == "createSampler" => {
-                    let identity = Arc::new(OnceLock::new());
-                    *sampler_identity = Some(Arc::clone(&identity));
-                    Some(SamplerGuard {
+                } if *device != 0 => {
+                    let identity = match command.op.as_str() {
+                        "createSampler" => Some(ResourceIdentity::Sampler(Arc::default())),
+                        "createBindGroup" => Some(ResourceIdentity::BindGroup(Arc::default())),
+                        _ => None,
+                    };
+                    *resource_identity = identity.clone();
+                    identity.map(|identity| ResourceGuard {
                         owner: Arc::downgrade(&self.0),
                         device: *device,
                         handle: command.handle,
@@ -621,21 +651,22 @@ impl Bridge {
                 slot.finish(self.read_buffer_capture(&key));
                 Ok(Value::Null)
             }
-            Request::ReleaseSampler {
+            Request::ReleaseResource {
                 device,
                 handle,
                 identity,
             } => {
                 let connection = self.state().devices.get(&device).cloned();
-                if let (Some(connection), Some(identity)) = (connection, identity.get()) {
-                    let mut resources = connection.resources();
-                    if resources.samplers.get(&handle).is_some_and(|sampler| {
-                        std::ptr::eq(Arc::as_ptr(sampler), identity.as_ptr())
-                    }) {
-                        let sampler = resources.samplers.remove(&handle);
-                        lock(&connection.inspection).forget_resource(handle);
-                        drop(resources);
-                        drop(sampler);
+                if let Some(connection) = connection {
+                    match identity {
+                        ResourceIdentity::Sampler(identity) => {
+                            release_resource(&connection, handle, &identity, |r| &mut r.samplers);
+                        }
+                        ResourceIdentity::BindGroup(identity) => {
+                            release_resource(&connection, handle, &identity, |r| {
+                                &mut r.pipelines.groups
+                            });
+                        }
                     }
                 }
                 Ok(Value::Null)
@@ -645,7 +676,7 @@ impl Bridge {
                 device,
                 command,
                 bytes,
-                sampler_identity,
+                resource_identity,
                 ..
             } => {
                 let _bytes = bytes;
@@ -666,11 +697,20 @@ impl Bridge {
                 }
                 let handle = command.handle;
                 let result = device.execute(command).await;
-                if result.is_ok()
-                    && let Some(identity) = sampler_identity
-                    && let Some(sampler) = device.resources().samplers.get(&handle)
-                {
-                    let _ = identity.set(Arc::downgrade(sampler));
+                if result.is_ok() && let Some(identity) = resource_identity {
+                    let resources = device.resources();
+                    match identity {
+                        ResourceIdentity::Sampler(identity) => {
+                            if let Some(sampler) = resources.samplers.get(&handle) {
+                                let _ = identity.set(Arc::downgrade(sampler));
+                            }
+                        }
+                        ResourceIdentity::BindGroup(identity) => {
+                            if let Some(group) = resources.pipelines.groups.get(&handle) {
+                                let _ = identity.set(Arc::downgrade(group));
+                            }
+                        }
+                    }
                 }
                 result
             }
