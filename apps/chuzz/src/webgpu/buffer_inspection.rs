@@ -160,6 +160,10 @@ impl Tracking {
     pub(super) fn publish_pipeline(&mut self, handle: u64, bindings: PipelineBindings) {
         self.pipeline_groups.insert(handle, bindings);
     }
+
+    pub(super) fn forget_pipeline(&mut self, handle: u64) {
+        self.pipeline_groups.remove(&handle);
+    }
 }
 
 /// A completed copy stays mapped and immutable until its final reader drops it.

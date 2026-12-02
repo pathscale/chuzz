@@ -1,0 +1,13 @@
+[
+    (
+        id: "webgpu-pipeline-lifetime",
+        group: "webgpu",
+        what: "Staged render and compute passes, delayed submission, and repeated bundle replay survive dropping pipeline wrappers",
+        open: None,
+        hover: None,
+        click: Some("#run"),
+        subject: "READY: WebGPU pipeline lifetime PASS",
+        expect: PaintsNamed,
+        outcome_timeout_ms: 15000,
+    ),
+]
