@@ -115,6 +115,12 @@ impl Session {
     }
 }
 
+pub(super) struct PreparedPipeline {
+    label: String,
+    details: WebGpuResourceDetails,
+    bindings: Option<buffer_inspection::PipelineBindings>,
+}
+
 pub(super) struct DeviceState {
     pub device: WebGpuDevice,
     objects: HashMap<u64, Arc<WebGpuResource>>,
@@ -165,14 +171,78 @@ impl DeviceState {
         matches.next().is_none().then(|| first.name.clone())
     }
 
+    pub(super) fn prepare_pipeline(
+        &self,
+        kind: pipeline::Kind,
+        args: &Value,
+        active: bool,
+    ) -> PreparedPipeline {
+        let details = match kind {
+            pipeline::Kind::Render => WebGpuResourceDetails::RenderPipeline {
+                vertex_entry_point: self.stage_entry(args.get("vertex"), "vertex"),
+                fragment_entry_point: self.stage_entry(args.get("fragment"), "fragment"),
+                color_targets: args
+                    .get("fragment")
+                    .and_then(|value| value.get("targets"))
+                    .and_then(Value::as_array)
+                    .map(|targets| {
+                        targets
+                            .iter()
+                            .map(|target| {
+                                target
+                                    .get("format")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            },
+            pipeline::Kind::Compute => WebGpuResourceDetails::ComputePipeline {
+                compute_entry_point: self.stage_entry(args.get("compute"), "compute"),
+            },
+        };
+        let bindings = if active {
+            Some(self.buffer_tracking.as_ref().map_or_else(
+                buffer_inspection::PipelineBindings::new,
+                |tracking| tracking.pipeline_bindings(args),
+            ))
+        } else {
+            None
+        };
+        PreparedPipeline {
+            label: resource_label(args),
+            details,
+            bindings,
+        }
+    }
+
+    pub(super) fn publish_pipeline(&mut self, handle: u64, pipeline: PreparedPipeline) {
+        let PreparedPipeline {
+            label,
+            details,
+            bindings,
+        } = pipeline;
+        self.labels.insert(handle, label.clone());
+        self.objects.insert(
+            handle,
+            Arc::new(WebGpuResource {
+                device: self.device.handle,
+                handle,
+                label,
+                details,
+            }),
+        );
+        if let Some(bindings) = bindings {
+            self.buffer_tracking
+                .get_or_insert_with(buffer_inspection::Tracking::default)
+                .publish_pipeline(handle, bindings);
+        }
+    }
+
     fn observe(&mut self, command: &Command) {
         let args = &command.args;
-        let label = args
-            .get("label")
-            .or_else(|| args.get("descriptor").and_then(|value| value.get("label")))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
+        let label = resource_label(args);
         let details = match command.op.as_str() {
             "createBuffer" => Some(WebGpuResourceDetails::Buffer {
                 size: number(args, "size"),
@@ -194,33 +264,6 @@ impl DeviceState {
                 entry_points: Vec::new(),
                 compilation_messages: Vec::new(),
             }),
-            "createRenderPipeline" | "createRenderPipelineAsync" => {
-                Some(WebGpuResourceDetails::RenderPipeline {
-                    vertex_entry_point: self.stage_entry(args.get("vertex"), "vertex"),
-                    fragment_entry_point: self.stage_entry(args.get("fragment"), "fragment"),
-                    color_targets: args
-                        .get("fragment")
-                        .and_then(|value| value.get("targets"))
-                        .and_then(Value::as_array)
-                        .map(|targets| {
-                            targets
-                                .iter()
-                                .map(|target| {
-                                    target
-                                        .get("format")
-                                        .and_then(Value::as_str)
-                                        .map(str::to_owned)
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                })
-            }
-            "createComputePipeline" | "createComputePipelineAsync" => {
-                Some(WebGpuResourceDetails::ComputePipeline {
-                    compute_entry_point: self.stage_entry(args.get("compute"), "compute"),
-                })
-            }
             "createBindGroup" => Some(WebGpuResourceDetails::BindGroup),
             "createBindGroupLayout" | "getBindGroupLayout" => {
                 Some(WebGpuResourceDetails::BindGroupLayout)
@@ -253,6 +296,15 @@ impl DeviceState {
             });
         }
     }
+}
+
+fn resource_label(args: &Value) -> String {
+    args
+        .get("label")
+        .or_else(|| args.get("descriptor").and_then(|value| value.get("label")))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned()
 }
 
 fn number(value: &Value, name: &str) -> u64 {
@@ -521,9 +573,13 @@ impl DeviceConnection {
 
     pub(super) fn begin_inspection_call(&self, command: &Command) {
         let call = self.inspection_call(command);
-        let active = self.inspection_active();
+        let observe = pipeline::Kind::from_op(&command.op).is_none();
+        let active = observe && self.inspection_active();
         let mut inspection = lock(&self.inspection);
         inspection.current_call = Some(call);
+        if !observe {
+            return;
+        }
         inspection.observe(command);
         if active {
             inspection

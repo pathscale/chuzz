@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>WebGPU pipeline publication QA</title></head>
+<body>
+<h1>WebGPU pipeline publication QA</h1>
+<button id="run" type="button">Run checks</button>
+<p id="result" role="status">Waiting</p>
+<canvas id="stage" width="32" height="32"></canvas>
+<script type="module">
+  const result = document.getElementById("result"), stage = document.getElementById("stage");
+  function assert(value, message) { if (!value) throw new Error(message); }
+  document.getElementById("run").onclick = async () => {
+    try {
+      const adapter = await navigator.gpu.requestAdapter(), device = await adapter.requestDevice();
+      const errors = [];
+      device.addEventListener("uncapturederror", event => errors.push(event.error.message));
+      const format = navigator.gpu.getPreferredCanvasFormat();
+      const context = stage.getContext("webgpu");
+      context.configure({device, format, alphaMode: "opaque"});
+      const renderModule = device.createShaderModule({code: `
+        @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+          var p = array<vec2f, 3>(vec2f(-1,-1), vec2f(3,-1), vec2f(-1,3));
+          return vec4f(p[i],0,1);
+        }
+        @fragment fn fs() -> @location(0) vec4f { return vec4f(0,1,0,1); }
+      `});
+      const computeModule = device.createShaderModule({code: "@group(0) @binding(0) var<storage,read_write> value:u32; @compute @workgroup_size(1) fn main(){value=42u;}"});
+      const renderDescriptor = label => ({label,layout:"auto",vertex:{module:renderModule,entryPoint:"vs"},fragment:{module:renderModule,entryPoint:"fs",targets:[{format}]}});
+      const computeDescriptor = label => ({label,layout:"auto",compute:{module:computeModule,entryPoint:"main"}});
+      device.pushErrorScope("validation");
+      const renderSync = device.createRenderPipeline(renderDescriptor("publication-render-sync"));
+      const renderAsync = await device.createRenderPipelineAsync(renderDescriptor("publication-render-async"));
+      const computeSync = device.createComputePipeline(computeDescriptor("publication-compute-sync"));
+      const computeAsync = await device.createComputePipelineAsync(computeDescriptor("publication-compute-async"));
+      assert(!(await device.popErrorScope()), "valid pipeline validation");
+      const output = device.createBuffer({size:4,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+      const readback = device.createBuffer({size:4,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+      const encoder = device.createCommandEncoder(), computePass = encoder.beginComputePass();
+      for (const pipeline of [computeSync,computeAsync]) {
+        const group = device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:output}}]});
+        computePass.setPipeline(pipeline); computePass.setBindGroup(0,group); computePass.dispatchWorkgroups(1);
+      }
+      computePass.end(); encoder.copyBufferToBuffer(output,0,readback,0,4);
+      const draw = encoder.beginRenderPass({colorAttachments:[{view:context.getCurrentTexture().createView(),loadOp:"clear",storeOp:"store",clearValue:[0,0,0,1]}]});
+      for (const pipeline of [renderSync,renderAsync]) { draw.setPipeline(pipeline); draw.draw(3); }
+      draw.end(); device.queue.submit([encoder.finish()]);
+      await readback.mapAsync(GPUMapMode.READ);
+      assert(new Uint32Array(readback.getMappedRange())[0]===42,"compute result"); readback.unmap();
+      await device.queue.onSubmittedWorkDone();
+      const probe=document.createElement("canvas"); probe.width=32; probe.height=32;
+      const c=probe.getContext("2d"); let pixel;
+      for(let i=0;i<40;i++){c.drawImage(stage,0,0);pixel=Array.from(c.getImageData(16,16,1,1).data);if(pixel[1]>200&&pixel[0]<50&&pixel[2]<50)break;await new Promise(resolve=>setTimeout(resolve,25));}
+      assert(pixel[1]>200&&pixel[0]<50&&pixel[2]<50,"render pixel "+pixel.join(","));
+      assert(!errors.length,errors.join(";"));
+      window.__publicationRetained = [renderSync,renderAsync,computeSync,computeAsync];
+      result.textContent="READY: WebGPU pipeline publication PASS";
+    } catch(error) { result.textContent="FAIL: "+error.message; }
+  };
+</script>
+</body>
+</html>

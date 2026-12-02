@@ -1,0 +1,13 @@
+[
+    (
+        id: "webgpu-pipeline-publication",
+        group: "webgpu",
+        what: "Validated synchronous and asynchronous native render and compute pipelines publish and execute",
+        open: None,
+        hover: None,
+        click: Some("#run"),
+        subject: "READY: WebGPU pipeline publication PASS",
+        expect: PaintsNamed,
+        outcome_timeout_ms: 15000,
+    ),
+]

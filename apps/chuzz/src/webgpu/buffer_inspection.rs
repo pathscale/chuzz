@@ -5,6 +5,8 @@ use super::*;
 
 const SNAPSHOT_BYTES_LIMIT: u64 = 512 * 1024 * 1024;
 
+pub(super) type PipelineBindings = HashMap<u32, Arc<Vec<u32>>>;
+
 #[derive(Default)]
 pub(super) struct Tracking {
     serial: u64,
@@ -13,7 +15,7 @@ pub(super) struct Tracking {
     shaders: HashMap<u64, Arc<wgpu::naga::Module>>,
     layouts: HashMap<u64, Arc<Vec<u32>>>,
     pipeline_layouts: HashMap<u64, Vec<Option<u64>>>,
-    pipeline_groups: HashMap<u64, HashMap<u32, Arc<Vec<u32>>>>,
+    pipeline_groups: HashMap<u64, PipelineBindings>,
     pub groups: HashMap<u64, Arc<Vec<u64>>>,
     pub pending_writes: Option<(u64, Vec<u64>)>,
 }
@@ -60,73 +62,6 @@ impl Tracking {
                     .collect();
                 self.pipeline_layouts.insert(command.handle, layouts);
             }
-            "createRenderPipeline"
-            | "createRenderPipelineAsync"
-            | "createComputePipeline"
-            | "createComputePipelineAsync" => {
-                let mut groups = HashMap::<u32, Arc<Vec<u32>>>::new();
-                if let Some(layout) = args.get("layout").and_then(Value::as_u64) {
-                    if let Some(layouts) = self.pipeline_layouts.get(&layout) {
-                        for (index, layout) in layouts.iter().enumerate() {
-                            if let Some(bindings) = layout.and_then(|id| self.layouts.get(&id)) {
-                                groups.insert(index as u32, Arc::clone(bindings));
-                            }
-                        }
-                    }
-                } else {
-                    for (name, kind) in [
-                        ("vertex", wgpu::naga::ShaderStage::Vertex),
-                        ("fragment", wgpu::naga::ShaderStage::Fragment),
-                        ("compute", wgpu::naga::ShaderStage::Compute),
-                    ] {
-                        let Some(stage) = args.get(name) else {
-                            continue;
-                        };
-                        let Some(module) = self.shaders.get(&number(stage, "module")) else {
-                            continue;
-                        };
-                        let selected = stage.get("entryPoint").and_then(Value::as_str);
-                        let mut entries =
-                            module.entry_points.iter().enumerate().filter(|(_, entry)| {
-                                entry.stage == kind
-                                    && selected.is_none_or(|name| entry.name == name)
-                            });
-                        let Some((index, _)) = entries.next() else {
-                            continue;
-                        };
-                        if entries.next().is_some() {
-                            continue;
-                        }
-                        let mut validator = wgpu::naga::valid::Validator::new(
-                            wgpu::naga::valid::ValidationFlags::all(),
-                            wgpu::naga::valid::Capabilities::all(),
-                        );
-                        let Ok(info) = validator.validate(module) else {
-                            continue;
-                        };
-                        let entry = info.get_entry_point(index);
-                        for (handle, global) in module.global_variables.iter() {
-                            let wgpu::naga::AddressSpace::Storage { access } = global.space else {
-                                continue;
-                            };
-                            if !access.contains(wgpu::naga::StorageAccess::STORE)
-                                || entry[handle].is_empty()
-                            {
-                                continue;
-                            }
-                            if let Some(binding) = &global.binding {
-                                let bindings = groups
-                                    .entry(binding.group)
-                                    .or_insert_with(|| Arc::new(Vec::new()));
-                                if !bindings.contains(&binding.binding) {
-                                    Arc::make_mut(bindings).push(binding.binding);
-                                }
-                            }
-                        }
-                    }
-                }
-                self.pipeline_groups.insert(command.handle, groups);
-            }
             "getBindGroupLayout" => {
                 let bindings = self
                     .pipeline_groups
@@ -158,6 +93,72 @@ impl Tracking {
             }
             _ => {}
         }
+    }
+
+    pub(super) fn pipeline_bindings(&self, args: &Value) -> PipelineBindings {
+        let mut groups = PipelineBindings::new();
+        if let Some(layout) = args.get("layout").and_then(Value::as_u64) {
+            if let Some(layouts) = self.pipeline_layouts.get(&layout) {
+                for (index, layout) in layouts.iter().enumerate() {
+                    if let Some(bindings) = layout.and_then(|id| self.layouts.get(&id)) {
+                        groups.insert(index as u32, Arc::clone(bindings));
+                    }
+                }
+            }
+        } else {
+            for (name, kind) in [
+                ("vertex", wgpu::naga::ShaderStage::Vertex),
+                ("fragment", wgpu::naga::ShaderStage::Fragment),
+                ("compute", wgpu::naga::ShaderStage::Compute),
+            ] {
+                let Some(stage) = args.get(name) else {
+                    continue;
+                };
+                let Some(module) = self.shaders.get(&number(stage, "module")) else {
+                    continue;
+                };
+                let selected = stage.get("entryPoint").and_then(Value::as_str);
+                let mut entries = module.entry_points.iter().enumerate().filter(|(_, entry)| {
+                    entry.stage == kind && selected.is_none_or(|name| entry.name == name)
+                });
+                let Some((index, _)) = entries.next() else {
+                    continue;
+                };
+                if entries.next().is_some() {
+                    continue;
+                }
+                let mut validator = wgpu::naga::valid::Validator::new(
+                    wgpu::naga::valid::ValidationFlags::all(),
+                    wgpu::naga::valid::Capabilities::all(),
+                );
+                let Ok(info) = validator.validate(module) else {
+                    continue;
+                };
+                let entry = info.get_entry_point(index);
+                for (handle, global) in module.global_variables.iter() {
+                    let wgpu::naga::AddressSpace::Storage { access } = global.space else {
+                        continue;
+                    };
+                    if !access.contains(wgpu::naga::StorageAccess::STORE) || entry[handle].is_empty()
+                    {
+                        continue;
+                    }
+                    if let Some(binding) = &global.binding {
+                        let bindings = groups
+                            .entry(binding.group)
+                            .or_insert_with(|| Arc::new(Vec::new()));
+                        if !bindings.contains(&binding.binding) {
+                            Arc::make_mut(bindings).push(binding.binding);
+                        }
+                    }
+                }
+            }
+        }
+        groups
+    }
+
+    pub(super) fn publish_pipeline(&mut self, handle: u64, bindings: PipelineBindings) {
+        self.pipeline_groups.insert(handle, bindings);
     }
 }
 
