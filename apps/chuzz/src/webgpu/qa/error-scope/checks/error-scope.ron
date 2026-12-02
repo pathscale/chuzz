@@ -2,7 +2,7 @@
     (
         id: "webgpu-typed-error-scope",
         group: "webgpu",
-        what: "512 User Timing marks survive and nested native scopes report the typed GPUValidationError",
+        what: "512 User Timing marks survive and native scopes return typed validation and allocation errors",
         open: None,
         hover: None,
         click: Some("#run"),

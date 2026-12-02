@@ -36,6 +36,13 @@
         assert(inner === null, "a validation error must not enter the internal scope");
         assert(outer instanceof GPUValidationError && outer instanceof GPUError &&
           outer.message.includes("pipeline"), "typed native validation error");
+        // The native allocation policy refuses this request before allocating a GPU buffer.
+        device.pushErrorScope("out-of-memory");
+        const refused = device.createBuffer({ size: 64 * 1024 * 1024 + 4, usage: GPUBufferUsage.COPY_DST });
+        const memory = await device.popErrorScope();
+        assert(memory instanceof GPUOutOfMemoryError && memory instanceof GPUError &&
+          memory.message.includes("allocation limit"), "typed native allocation refusal");
+        refused.destroy();
         assert(new GPUOutOfMemoryError("memory") instanceof GPUError &&
           new GPUInternalError("internal") instanceof GPUError, "GPUError prototypes");
         result.textContent = "READY: WebGPU error scopes PASS";
