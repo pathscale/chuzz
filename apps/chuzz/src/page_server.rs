@@ -21,10 +21,10 @@
 //! # What it is not
 //!
 //! Not a dev server, and deliberately not a general one. It serves `GET` and
-//! `HEAD` for files under one directory, answers an extension-less path with
-//! `index.html` so client routing works, and refuses everything else. It binds
-//! loopback, so it is reachable only from this machine, and it is gone when the
-//! process is.
+//! `HEAD` for files under one directory, answers an extension-less or
+//! directory-style path with `index.html` so client routing works, and refuses
+//! everything else. It binds loopback, so it is reachable only from this
+//! machine, and it is gone when the process is.
 
 use std::future::poll_fn;
 use std::io::{self, Read as _, Write as _};
@@ -508,11 +508,11 @@ async fn read_head(stream: &mut TcpStream) -> Result<String, String> {
 
 /// Which file, if any, answers `target`.
 ///
-/// An extension-less path is the client router's, and gets `index.html` so that
-/// `/settings` is the application rather than a 404. A path with an extension
-/// that is not there is a missing asset and is reported as one: answering it
-/// with the document instead is how a broken bundle reference turns into a
-/// page that parses HTML as JavaScript.
+/// A missing extension-less or trailing-slash path is the client router's,
+/// and gets `index.html`. A trailing slash still denotes a directory-style
+/// route when its last segment contains dots, such as decimal coordinates.
+/// A missing file-shaped path with an extension is reported as a missing
+/// asset, not answered with HTML that a script fetch might try to parse.
 fn resolve(root: &Path, target: &str) -> Option<PathBuf> {
     let path = target.split(['?', '#']).next().unwrap_or(target);
     let relative = Path::new(path.trim_start_matches('/'));
@@ -544,7 +544,7 @@ fn resolve(root: &Path, target: &str) -> Option<PathBuf> {
     if candidate.is_dir() {
         return checked_file(candidate.join("index.html"));
     }
-    if relative.extension().is_none() {
+    if path.ends_with('/') || relative.extension().is_none() {
         return checked_file(index);
     }
     None
@@ -690,16 +690,37 @@ mod tests {
         let root = fixture();
         assert_eq!(resolve(&root, "/settings"), Some(root.join("index.html")));
         assert_eq!(resolve(&root, "/"), Some(root.join("index.html")));
+        assert_eq!(
+            resolve(&root, "/planets/earth/SR-0472/look--18.0_-167.1/"),
+            Some(root.join("index.html"))
+        );
+        assert_eq!(
+            resolve(&root, "/planets/earth/SR-0472/look--18.0_-167.1/?quality=high"),
+            Some(root.join("index.html"))
+        );
+        assert_eq!(
+            resolve(&root, "/planets/earth/SR-0472/map/"),
+            Some(root.join("index.html"))
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn route_fallback_does_not_accept_parent_components() {
+        let root = fixture();
+        assert_eq!(resolve(&root, "/settings/../version.1/"), None);
         let _ = std::fs::remove_dir_all(root);
     }
 
     /// A missing asset is a missing asset. Falling back to the document for
-    /// anything with an extension hands a bundle request the HTML, and the
-    /// script engine reports a syntax error in a file that was never a script.
+    /// a file-shaped request hands a bundle request the HTML, and the script
+    /// engine reports a syntax error in a file that was never a script.
     #[test]
     fn a_missing_asset_is_not_answered_with_the_document() {
         let root = fixture();
         assert_eq!(resolve(&root, "/static/js/missing.mjs"), None);
+        assert_eq!(resolve(&root, "/static/js/missing.mjs?v=1.0.0"), None);
+        assert_eq!(resolve(&root, "/missing.css"), None);
         let _ = std::fs::remove_dir_all(root);
     }
 
