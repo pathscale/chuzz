@@ -309,6 +309,9 @@ impl Bridge {
                 })
             }
         };
+        #[cfg(all(feature = "capture", feature = "javascript"))]
+        let _schedule =
+            crate::serve::SchedulerSpan::new("gpu.reply_schedule", crate::serve::scheduler_id());
         let wake = {
             let mut state = self.state();
             state.ready.push((id, payload));

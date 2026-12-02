@@ -10,10 +10,14 @@ use std::time::Duration;
 /// Page turns served back to back before a queued control request goes first.
 const MAX_CONSECUTIVE_PAGE_TURNS: usize = 4;
 
-pub(super) struct Reply(Arc<Once<Arc<DebugResponse>>>);
+pub(super) struct Reply(Arc<Once<Arc<DebugResponse>>>, u64);
 impl Reply {
     pub(super) fn new() -> Arc<Self> {
-        Arc::new(Self(Once::new()))
+        Arc::new(Self(Once::new(), super::scheduler_id()))
+    }
+
+    pub(super) fn trace_id(&self) -> u64 {
+        self.1
     }
     pub(super) fn fill(&self, result: DebugResponse) -> bool {
         self.0.fill(Arc::new(result))
@@ -101,20 +105,39 @@ impl Sender {
             .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let id = request.1.trace_id();
+        let at = super::scheduler_now();
         if !state.consumer_open {
+            drop(state);
+            if let Some(at) = at {
+                super::scheduler_event("control.disconnected", id, at, None);
+            }
             return Err(TrySendError::Disconnected);
         }
-        if self.queue.try_push(request).is_some() {
-            return Err(TrySendError::Full);
-        }
-        if !super::reactor_defect("page-ring-wakeup") {
+        let full = self.queue.try_push(request).is_some();
+        if !full && !super::reactor_defect("page-ring-wakeup") {
             self.ready.notification.notify_one();
+        }
+        drop(state);
+        if let Some(at) = at {
+            let event = if full {
+                "control.full"
+            } else {
+                "control.enqueue"
+            };
+            super::scheduler_event(event, id, at, None);
+        }
+        if full {
+            return Err(TrySendError::Full);
         }
         Ok(())
     }
 }
 
 fn take(request: Arc<DocumentRequest>) -> DocumentRequest {
+    if let Some(at) = super::scheduler_now() {
+        super::scheduler_event("control.dequeue", request.1.trace_id(), at, None);
+    }
     match Arc::try_unwrap(request) {
         Ok(request) => request,
         Err(_) => panic!("document request ownership was shared"),
