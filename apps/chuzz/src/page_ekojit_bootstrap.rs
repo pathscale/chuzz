@@ -196,6 +196,14 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
     function gpuCommand(device, op, handle, args, fire, uploads) {
       return gpuSend({ webgpu: 'command', device: device, command: { op: op, handle: handle || 0, args: gpuSerialize(args || {}) } }, fire, uploads);
     }
+    // Pass commands consist only of normalized scalar values and owned arrays.
+    // The native bridge snapshots the batch synchronously. Do not recursively
+    // rebuild these internal records through the generic descriptor walker.
+    function gpuStageCommands(device, encoder, commands) {
+      return gpuSend({ webgpu: "command", device: device, command: {
+        op: "stageCommands", handle: 0, args: { encoder: encoder, commands: commands }
+      } }, true);
+    }
     function gpuUpload(bytes, offset, length) {
       if (typeof __chuzzGpuPutBytes !== 'function') { throw new TypeError('WebGPU byte upload bridge is unavailable'); }
       return __chuzzGpuPutBytes(bytes.buffer, bytes.byteOffset + offset, length);
@@ -720,7 +728,7 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
         if (operations.length) { gpuCommand(device.__gpuHandle, 'stage', 0, { encoder: id, operations: operations }, true); operations = []; }
       }
       function stagePass(args) {
-        if (stagedPass === args) { gpuCommand(device.__gpuHandle, 'stageCommands', 0, { encoder: id, commands: args.commands }, true); }
+        if (stagedPass === args) { gpuStageCommands(device.__gpuHandle, id, args.commands); }
         else { stageOperations(); stagedPass = args; }
         args.commands = [];
       }
@@ -739,7 +747,7 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
         pass.end = function () {
           if (ended) { throw new TypeError('pass has ended'); }
           ended = true; open = null;
-          if (stagedPass === args) { if (args.commands.length) { gpuCommand(device.__gpuHandle, 'stageCommands', 0, { encoder: id, commands: args.commands }, true); } stagedPass = null; }
+          if (stagedPass === args) { if (args.commands.length) { gpuStageCommands(device.__gpuHandle, id, args.commands); } stagedPass = null; }
         };
         return { pass: pass, record: record };
       }
