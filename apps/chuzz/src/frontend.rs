@@ -13,8 +13,78 @@ fn decompress_asset(compressed: &[u8], expected_len: usize, label: &str) -> Resu
     Ok(decoded)
 }
 
+const APP_SHELL_HTML: &str = r#"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #090d12;
+}
+#chuzz-page-0 {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+}
+</style>
+</head>
+<body><div id="chuzz-page-0"></div></body>
+</html>"#;
+
 pub fn document(browser: Browser, url: &str) -> Result<crate::page_document::PageDocument, String> {
     document_with_prelude(browser, url, None)
+}
+
+/// Frameless standalone game/app shell: mounts tab 0 edge-to-edge with no browser
+/// URL bar or tab strip chrome.
+pub fn app_document(
+    browser: Browser,
+    url: &str,
+) -> Result<crate::page_document::PageDocument, String> {
+    let base = blitz_traits::net::Url::parse(url).map_err(|error| error.to_string())?;
+    let net = browser.net();
+    let navigation = net.browser_initiator(base.clone());
+    let document_net = std::sync::Arc::new(net.for_document(base.clone(), &navigation));
+    let lifetime = blitz_dom::release::Teardown::new();
+    let signal = blitz_traits::net::AbortSignal::default();
+    let page_net = std::sync::Arc::new(crate::tab_resources::PageNet {
+        net: std::sync::Arc::clone(&document_net),
+        lifetime: std::sync::Arc::clone(&lifetime),
+    });
+    let config = blitz_dom::DocumentConfig {
+        base_url: Some(url.to_owned()),
+        net_provider: Some(page_net as _),
+        teardown: Some(std::sync::Arc::clone(&lifetime)),
+        abort_signal: Some(signal.clone()),
+        html_parser_provider: Some(std::sync::Arc::new(blitz_html::HtmlProvider)),
+        ..Default::default()
+    };
+    let host_config = crate::script_host::HostInstallContext {
+        net: document_net,
+        base: Some(base),
+        deadline: std::time::Duration::from_secs(15),
+        wake: crate::net_bridge::PageWake::default(),
+        lifetime,
+        signal,
+        session_backing: None,
+    };
+    let mut document = crate::page_document::PageDocument::from_html(
+        std::sync::Arc::<str>::from(APP_SHELL_HTML),
+        config,
+        host_config,
+    )?;
+    document.set_initial_script_budget(std::time::Duration::from_secs(
+        if cfg!(debug_assertions) { 60 } else { 30 },
+    ))?;
+    browser.install_document_lifecycle(&mut document);
+    document.execute_scripts()?;
+    Ok(document)
 }
 
 fn document_with_prelude(
