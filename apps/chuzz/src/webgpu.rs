@@ -441,6 +441,9 @@ pub(crate) struct Bridge(Arc<Mutex<State>>);
 enum ResourceIdentity {
     Sampler(Arc<OnceLock<Weak<wgpu::Sampler>>>),
     BindGroup(Arc<OnceLock<Weak<wgpu::BindGroup>>>),
+    ShaderModule(Arc<OnceLock<Weak<pipeline::Shader>>>),
+    BindGroupLayout(Arc<OnceLock<Weak<wgpu::BindGroupLayout>>>),
+    PipelineLayout(Arc<OnceLock<Weak<wgpu::PipelineLayout>>>),
 }
 
 struct ResourceGuard {
@@ -602,6 +605,13 @@ impl Bridge {
                     let identity = match command.op.as_str() {
                         "createSampler" => Some(ResourceIdentity::Sampler(Arc::default())),
                         "createBindGroup" => Some(ResourceIdentity::BindGroup(Arc::default())),
+                        "createShaderModule" => Some(ResourceIdentity::ShaderModule(Arc::default())),
+                        "createBindGroupLayout" | "getBindGroupLayout" => {
+                            Some(ResourceIdentity::BindGroupLayout(Arc::default()))
+                        }
+                        "createPipelineLayout" => {
+                            Some(ResourceIdentity::PipelineLayout(Arc::default()))
+                        }
                         _ => None,
                     };
                     *resource_identity = identity.clone();
@@ -667,6 +677,21 @@ impl Bridge {
                                 &mut r.pipelines.groups
                             });
                         }
+                        ResourceIdentity::ShaderModule(identity) => {
+                            release_resource(&connection, handle, &identity, |r| {
+                                &mut r.pipelines.shaders
+                            });
+                        }
+                        ResourceIdentity::BindGroupLayout(identity) => {
+                            release_resource(&connection, handle, &identity, |r| {
+                                &mut r.pipelines.layouts
+                            });
+                        }
+                        ResourceIdentity::PipelineLayout(identity) => {
+                            release_resource(&connection, handle, &identity, |r| {
+                                &mut r.pipelines.pipeline_layouts
+                            });
+                        }
                     }
                 }
                 Ok(Value::Null)
@@ -708,6 +733,21 @@ impl Bridge {
                         ResourceIdentity::BindGroup(identity) => {
                             if let Some(group) = resources.pipelines.groups.get(&handle) {
                                 let _ = identity.set(Arc::downgrade(group));
+                            }
+                        }
+                        ResourceIdentity::ShaderModule(identity) => {
+                            if let Some(shader) = resources.pipelines.shaders.get(&handle) {
+                                let _ = identity.set(Arc::downgrade(shader));
+                            }
+                        }
+                        ResourceIdentity::BindGroupLayout(identity) => {
+                            if let Some(layout) = resources.pipelines.layouts.get(&handle) {
+                                let _ = identity.set(Arc::downgrade(layout));
+                            }
+                        }
+                        ResourceIdentity::PipelineLayout(identity) => {
+                            if let Some(layout) = resources.pipelines.pipeline_layouts.get(&handle) {
+                                let _ = identity.set(Arc::downgrade(layout));
                             }
                         }
                     }
