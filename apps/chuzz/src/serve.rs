@@ -1880,6 +1880,7 @@ fn serve_page(
         let (request, reply, lookup_click) = match received {
             Ok(pair) => pair,
             Err(page_control::RecvTimeoutError::Timeout) => {
+                let turn_started = Instant::now();
                 if tick_document(&mut document, &animation_clock) {
                     commit_render(&render_events, &mut render_revision);
                 }
@@ -1897,6 +1898,7 @@ fn serve_page(
                 {
                     trace(&format!("the navigation failed, staying put: {error}"));
                 }
+                request_rx.record_page_turn(turn_started.elapsed());
                 continue;
             }
             Err(page_control::RecvTimeoutError::Disconnected) => break,
