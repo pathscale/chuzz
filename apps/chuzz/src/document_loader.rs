@@ -423,11 +423,58 @@ pub async fn load_for_capture(
 /// Load a captured page with its host navigation provider installed before scripts run.
 #[cfg(feature = "capture")]
 pub async fn load_for_capture_with_navigation(
+    request: Request,
+    net_provider: Arc<NetProvider>,
+    prelude: &str,
+    viewport: Option<blitz_traits::shell::Viewport>,
+    navigation_provider: Option<Arc<dyn blitz_traits::navigation::NavigationProvider>>,
+) -> Result<CapturedDocument, Box<dyn std::error::Error>> {
+    load_headless(
+        request,
+        net_provider,
+        prelude,
+        viewport,
+        navigation_provider,
+        HeadlessLoadMode::Capture,
+    )
+    .await
+}
+
+/// Load a live document whose control loop owns settling and subsequent polling.
+#[cfg(all(feature = "capture", feature = "javascript"))]
+pub(crate) async fn load_for_headless_control(
+    request: Request,
+    net_provider: Arc<NetProvider>,
+    prelude: &str,
+    viewport: Option<blitz_traits::shell::Viewport>,
+    navigation_provider: Option<Arc<dyn blitz_traits::navigation::NavigationProvider>>,
+) -> Result<CapturedDocument, Box<dyn std::error::Error>> {
+    load_headless(
+        request,
+        net_provider,
+        prelude,
+        viewport,
+        navigation_provider,
+        HeadlessLoadMode::LiveControl,
+    )
+    .await
+}
+
+#[cfg(feature = "capture")]
+enum HeadlessLoadMode {
+    Capture,
+    #[cfg(feature = "javascript")]
+    LiveControl,
+}
+
+#[cfg(feature = "capture")]
+async fn load_headless(
     mut request: Request,
     net_provider: Arc<NetProvider>,
     prelude: &str,
     viewport: Option<blitz_traits::shell::Viewport>,
     navigation_provider: Option<Arc<dyn blitz_traits::navigation::NavigationProvider>>,
+    mode: HeadlessLoadMode,
 ) -> Result<CapturedDocument, Box<dyn std::error::Error>> {
     use blitz_dom::Document as _;
 
@@ -498,7 +545,7 @@ pub async fn load_for_capture_with_navigation(
     crate::install_headless_fonts(&mut config);
 
     #[cfg(not(feature = "javascript"))]
-    let _ = navigation_provider;
+    let _ = (navigation_provider, mode);
 
     #[cfg(feature = "javascript")]
     {
@@ -536,6 +583,10 @@ pub async fn load_for_capture_with_navigation(
         if let Err(error) = document.execute_scripts() {
             eprintln!("page script error: {error}");
         }
+        if matches!(mode, HeadlessLoadMode::LiveControl) {
+            return Ok(CapturedDocument::Script(Box::new(document)));
+        }
+
         // Pump the script runtime until the page has built its DOM, then keep
         // pumping for a few more passes.
         //
