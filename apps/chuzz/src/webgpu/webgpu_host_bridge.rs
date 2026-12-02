@@ -129,31 +129,6 @@ pub fn poll(
         }) {
             error.get_or_insert(cause);
         }
-        if let Some(callback) = &callback {
-            let mut value = BTreeMap::new();
-            value.insert(
-                "generation".into(),
-                HostValue::Number(frame.generation as f64),
-            );
-            value.insert("width".into(), HostValue::Number(frame.width.into()));
-            value.insert("height".into(), HostValue::Number(frame.height.into()));
-            value.insert(
-                "bytes".into(),
-                frame.rgba.map_or(HostValue::Null, |bytes| {
-                    HostValue::Buffer(HostBuffer::new(bytes.as_ref().clone()))
-                }),
-            );
-            if let Err(cause) = host.dispatch_callback(
-                callback.clone(),
-                &[
-                    HostValue::String("frame".into()),
-                    HostValue::Number(frame.canvas as f64),
-                    HostValue::Record(value),
-                ],
-            ) {
-                error.get_or_insert(cause);
-            }
-        }
     }
     for (id, image) in images {
         if let Err(cause) = host.deliver_frame(HostFrame {
@@ -162,18 +137,6 @@ pub fn poll(
             generation: 0,
             image: Some(Arc::clone(&image)),
         }) {
-            error.get_or_insert(cause);
-        }
-        if let Some(callback) = &callback
-            && let Err(cause) = host.dispatch_callback(
-                callback.clone(),
-                &[
-                    HostValue::String("image".into()),
-                    HostValue::Number(id as f64),
-                    HostValue::Object(HostObject::new(image)),
-                ],
-            )
-        {
             error.get_or_insert(cause);
         }
     }

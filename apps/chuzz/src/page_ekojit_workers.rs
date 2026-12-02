@@ -414,7 +414,6 @@ struct WorkerScope {
     url: Url,
     net: Arc<NetProvider>,
     page: Arc<PageInbox>,
-    signal: Arc<WorkerSignal>,
     closing: AtomicBool,
     started: Instant,
     pump: RefCell<Option<HostHandle>>,
@@ -549,7 +548,7 @@ fn scope_register_pump(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<
 
 fn scope_error(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<HostValue, NativeFailure> {
     let scope = scope_state(realm)?;
-    let message = args.first().map(text_of).unwrap_or_default();
+    let message = bounded(&args.first().map(text_of).unwrap_or_default());
     scope.page.push(scope.id, ToPage::Error { message, filename: scope.url.to_string(), line: 0, column: 0 });
     Ok(HostValue::Undefined)
 }
@@ -594,7 +593,6 @@ fn run_worker(start: WorkerStart) {
         url: url.clone(),
         net: Arc::clone(&net),
         page: Arc::clone(&page),
-        signal: Arc::clone(&signal),
         closing: AtomicBool::new(false),
         started: Instant::now(),
         pump: RefCell::new(None),
@@ -702,6 +700,20 @@ fn run_worker(start: WorkerStart) {
     signal.terminate();
 }
 
+/// Console and error strings cross to the page as converted data, which has a byte quota: cap them.
+const MAX_FORWARDED_TEXT: usize = 16 * 1024;
+
+fn bounded(text: &str) -> String {
+    if text.len() <= MAX_FORWARDED_TEXT {
+        return text.to_owned();
+    }
+    let mut end = MAX_FORWARDED_TEXT;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}... [{} bytes truncated]", &text[..end], text.len() - end)
+}
+
 fn forward_diagnostics(
     document: &EkojitDocument,
     page: &PageInbox,
@@ -713,13 +725,13 @@ fn forward_diagnostics(
     for entry in document.console_entries() {
         if entry.sequence > *console_cursor {
             *console_cursor = entry.sequence;
-            page.push(id, ToPage::Console { level: entry.level.clone(), message: entry.message.clone() });
+            page.push(id, ToPage::Console { level: entry.level.clone(), message: bounded(&entry.message) });
         }
     }
     for entry in document.runtime_errors() {
         if entry.sequence > *error_cursor {
             *error_cursor = entry.sequence;
-            page.push(id, ToPage::Error { message: entry.message.clone(), filename: url.to_string(), line: 0, column: 0 });
+            page.push(id, ToPage::Error { message: bounded(&entry.message), filename: url.to_string(), line: 0, column: 0 });
         }
     }
 }
