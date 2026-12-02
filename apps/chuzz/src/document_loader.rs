@@ -1007,6 +1007,27 @@ mod tests {
         );
     }
 
+    /// User Timing entries remain available until the page clears them.
+    #[test]
+    fn user_timing_does_not_throw_after_256_entries() {
+        let mut document = native_page_document(
+            "<html><body></body></html>",
+            DocumentConfig::default(),
+            NetProvider::with_user_agent(None, "Browser/123"),
+        );
+        assert_eq!(
+            value(
+                &mut document,
+                "(function () { for (var i = 0; i < 512; i++) performance.mark('probe'); \
+                  var count = performance.getEntriesByName('probe', 'mark').length; \
+                  performance.measure('elapsed', 'probe'); performance.clearMarks('probe'); \
+                  return [count, performance.getEntriesByType('mark').length, \
+                  performance.getEntriesByName('elapsed').length]; })()"
+            ),
+            serde_json::json!([512, 0, 1])
+        );
+    }
+
     /// Script-visible cookie operations use the profile cookie store.
     #[test]
     fn document_cookie_reads_the_profile_bridge_cache() {
