@@ -163,7 +163,7 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
     g.GPUOutOfMemoryError = GPUOutOfMemoryError; g.GPUInternalError = GPUInternalError;
     function gpuErrorValue(detail) {
       if (detail === null || detail === undefined) { return null; }
-      var ctor = detail.name === "GPUOutOfMemoryError" ? GPUOutOfMemoryError : detail.name === "GPUInternalError" ? GPUInternalError : GPUValidationError;
+      var ctor = detail.kind === "out-of-memory" ? GPUOutOfMemoryError : detail.kind === "internal" ? GPUInternalError : GPUValidationError;
       return new ctor(detail.message === undefined ? String(detail) : detail.message);
     }
     function gpuSend(request, fire, uploads) {
