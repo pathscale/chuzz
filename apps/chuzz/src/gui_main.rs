@@ -97,7 +97,7 @@ fn resolve_app_mode(args: &[String]) -> Result<Option<AppMode>, String> {
         .unwrap_or_else(|| "2039.quest".to_owned());
     let identifier = flag_value(args, "--app-id")
         .or_else(|| env_non_empty("CHUZZ_APP_ID"))
-        .unwrap_or_else(|| "quest.2039.space-revenge".to_owned());
+        .unwrap_or_else(|| "quest.2039.app".to_owned());
     let initial_path = flag_value(args, "--app-path")
         .or_else(|| env_non_empty("CHUZZ_APP_PATH"))
         .unwrap_or_else(|| "/".to_owned());
