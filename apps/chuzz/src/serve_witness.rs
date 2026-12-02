@@ -61,6 +61,56 @@ fn page_ring() -> Result<(), String> {
     })
 }
 
+fn page_fairness() -> Result<(), String> {
+    for turns in [
+        &[Duration::from_millis(16)][..],
+        &[Duration::from_millis(8); 2][..],
+        &[Duration::from_millis(1); 4][..],
+    ] {
+        let (sender, receiver) = page_control::channel(4);
+        let wake = sender.document_waker();
+        let first = page_control::Reply::new();
+        let second = page_control::Reply::new();
+        for reply in [&first, &second] {
+            sender
+                .try_send(Arc::new((
+                    ControlBridgeRequest::Agent(AgentControlRequest::Inspect {
+                        root: None,
+                        max_depth: 3,
+                    }),
+                    Arc::clone(reply),
+                    false,
+                )))
+                .map_err(|_| "page-fairness: could not queue control")?;
+        }
+        wake.wake_by_ref();
+        for &elapsed in turns {
+            if !matches!(
+                receiver.receive(None),
+                Err(page_control::RecvTimeoutError::Timeout)
+            ) {
+                return Err("page-fairness: control overtook a page turn".into());
+            }
+            receiver.record_page_turn(elapsed);
+            wake.wake_by_ref();
+        }
+        if !matches!(receiver.receive(None), Ok((_, reply, _)) if Arc::ptr_eq(&reply, &first)) {
+            return Err("page-fairness: first queued control missed its turn".into());
+        }
+        if !matches!(
+            receiver.receive(None),
+            Err(page_control::RecvTimeoutError::Timeout)
+        ) {
+            return Err("page-fairness: pending page wake was lost".into());
+        }
+        if !matches!(receiver.receive(None), Ok((_, reply, _)) if Arc::ptr_eq(&reply, &second)) {
+            return Err("page-fairness: second queued control was lost".into());
+        }
+    }
+    println!("page-fairness: passed");
+    Ok(())
+}
+
 async fn cookies(directory: &Path) -> Result<(), String> {
     use crate::cookie_store::{BrowserCookieStore, reactor_receipt};
     let receipt = reactor_receipt();
@@ -264,6 +314,9 @@ async fn connect(descriptor: &str) -> Result<Client, String> {
 }
 
 pub(super) fn run() -> Result<(), String> {
+    if std::env::args().any(|value| value == "--page-fairness") {
+        return page_fairness();
+    }
     if std::env::args().any(|value| value == "--wall-child") {
         let _guard = super::WallTimeoutGuard::start(Duration::from_millis(20))?;
         return nagoya::block_on(std::future::pending());

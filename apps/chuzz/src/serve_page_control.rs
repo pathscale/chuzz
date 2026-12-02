@@ -2,13 +2,15 @@
 
 use super::{ControlBridgeRequest, DebugResponse};
 use blitz_control_protocol::latest::Once;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Wake, Waker};
 use std::time::Duration;
 
 /// Page turns served back to back before a queued control request goes first.
 const MAX_CONSECUTIVE_PAGE_TURNS: usize = 4;
+const PAGE_TURN_BUDGET: Duration = Duration::from_millis(16);
 
 pub(super) struct Reply(Arc<Once<Arc<DebugResponse>>>, u64);
 impl Reply {
@@ -39,7 +41,6 @@ struct Ready {
     state: Mutex<State>,
     notification: nagoya::sync::Notify,
     page: AtomicBool,
-    consecutive_page_turns: AtomicUsize,
 }
 impl Wake for Ready {
     fn wake(self: Arc<Self>) {
@@ -58,6 +59,8 @@ pub(super) struct Sender {
 pub(super) struct Receiver {
     queue: spsc::Consumer<Arc<DocumentRequest>>,
     ready: Arc<Ready>,
+    consecutive_page_turns: Cell<usize>,
+    page_turn_time: Cell<Duration>,
 }
 pub(super) enum TrySendError {
     Full,
@@ -81,7 +84,6 @@ pub(super) fn channel(capacity: usize) -> (Sender, Receiver) {
         }),
         notification: nagoya::sync::Notify::new(),
         page: AtomicBool::new(false),
-        consecutive_page_turns: AtomicUsize::new(0),
     });
     (
         Sender {
@@ -91,6 +93,8 @@ pub(super) fn channel(capacity: usize) -> (Sender, Receiver) {
         Receiver {
             queue: consumer,
             ready,
+            consecutive_page_turns: Cell::new(0),
+            page_turn_time: Cell::new(Duration::ZERO),
         },
     )
 }
@@ -145,6 +149,18 @@ fn take(request: Arc<DocumentRequest>) -> DocumentRequest {
 }
 
 impl Receiver {
+    pub(super) fn record_page_turn(&self, elapsed: Duration) {
+        self.page_turn_time
+            .set(self.page_turn_time.get().saturating_add(elapsed));
+    }
+
+    fn pop_control(&self) -> Option<DocumentRequest> {
+        let request = self.queue.try_pop()?;
+        self.consecutive_page_turns.set(0);
+        self.page_turn_time.set(Duration::ZERO);
+        Some(take(request))
+    }
+
     #[cfg(feature = "reactor-witness")]
     pub(super) async fn recv_arc(&self) -> Result<Arc<DocumentRequest>, TryRecvError> {
         loop {
@@ -183,31 +199,23 @@ impl Receiver {
                 // later control request: otherwise a burst of inspect/capture
                 // requests can overtake the promise continuations produced by
                 // an action (including WebGPU submission and canvas present).
-                // After MAX_CONSECUTIVE_PAGE_TURNS page turns in a row, a
-                // queued control request is served first. The page wake stays
-                // set, so the page gets the very next turn.
+                // At either cap, queued control goes first and the page wake
+                // stays set for the next receive decision.
                 if self.ready.page.load(Ordering::Acquire) {
-                    let turns = self.ready.consecutive_page_turns.load(Ordering::Acquire);
-                    if turns >= MAX_CONSECUTIVE_PAGE_TURNS
-                        && let Some(request) = self.queue.try_pop()
+                    let turns = self.consecutive_page_turns.get();
+                    if (turns >= MAX_CONSECUTIVE_PAGE_TURNS
+                        || self.page_turn_time.get() >= PAGE_TURN_BUDGET)
+                        && let Some(request) = self.pop_control()
                     {
-                        self.ready
-                            .consecutive_page_turns
-                            .store(0, Ordering::Release);
-                        return Ok(take(request));
+                        return Ok(request);
                     }
                     if self.ready.page.swap(false, Ordering::AcqRel) {
-                        self.ready
-                            .consecutive_page_turns
-                            .store(turns.saturating_add(1), Ordering::Release);
+                        self.consecutive_page_turns.set(turns.saturating_add(1));
                         return Err(RecvTimeoutError::Timeout);
                     }
                 }
-                if let Some(request) = self.queue.try_pop() {
-                    self.ready
-                        .consecutive_page_turns
-                        .store(0, Ordering::Release);
-                    return Ok(take(request));
+                if let Some(request) = self.pop_control() {
+                    return Ok(request);
                 }
                 if !self
                     .ready
@@ -234,8 +242,8 @@ impl Receiver {
         })
     }
     pub(super) fn try_recv(&self) -> Result<DocumentRequest, TryRecvError> {
-        if let Some(request) = self.queue.try_pop() {
-            return Ok(take(request));
+        if let Some(request) = self.pop_control() {
+            return Ok(request);
         }
         if self
             .ready
