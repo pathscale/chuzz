@@ -5,16 +5,21 @@ use super::resources::{ALLOCATION_LIMIT, checked, decode};
 use super::*;
 
 pub(super) struct Shader {
-    module: Arc<wgpu::ShaderModule>,
+    module: wgpu::ShaderModule,
     source: Arc<str>,
     error: Option<String>,
 }
 
+enum CreatedLayout {
+    BindGroup(wgpu::BindGroupLayout),
+    Pipeline(wgpu::PipelineLayout),
+}
+
 #[derive(Default)]
 pub(super) struct Objects {
-    shaders: HashMap<u64, Shader>,
+    pub(super) shaders: HashMap<u64, Arc<Shader>>,
     pub layouts: HashMap<u64, Arc<wgpu::BindGroupLayout>>,
-    pipeline_layouts: HashMap<u64, Arc<wgpu::PipelineLayout>>,
+    pub(super) pipeline_layouts: HashMap<u64, Arc<wgpu::PipelineLayout>>,
     pub groups: HashMap<u64, Arc<wgpu::BindGroup>>,
     pub render: HashMap<u64, Arc<wgpu::RenderPipeline>>,
     pub compute: HashMap<u64, Arc<wgpu::ComputePipeline>>,
@@ -40,8 +45,6 @@ impl Objects {
     }
 
     fn remove(&mut self, handle: u64) {
-        self.layouts.remove(&handle);
-        self.pipeline_layouts.remove(&handle);
         self.groups.remove(&handle);
         self.render.remove(&handle);
         self.compute.remove(&handle);
@@ -442,7 +445,24 @@ impl DeviceConnection {
                 self.resources().reserve(handle, 0)?;
                 let result = checked(&self.device, || self.pipeline_sync(op, handle, args)).await;
                 match result {
-                    Ok(Ok(value)) => Ok(value),
+                    Ok(Ok(layout)) => {
+                        match layout {
+                            Some(CreatedLayout::BindGroup(layout)) => {
+                                self.resources()
+                                    .pipelines
+                                    .layouts
+                                    .insert(handle, Arc::new(layout));
+                            }
+                            Some(CreatedLayout::Pipeline(layout)) => {
+                                self.resources()
+                                    .pipelines
+                                    .pipeline_layouts
+                                    .insert(handle, Arc::new(layout));
+                            }
+                            None => {}
+                        }
+                        Ok(Value::Null)
+                    }
                     Ok(Err(error)) | Err(error) => {
                         self.resources().pipelines.remove(handle);
                         Err(error)
@@ -478,12 +498,10 @@ impl DeviceConnection {
             .unwrap_or_default();
         let mut module = None;
         let result = checked(&self.device, || {
-            module = Some(Arc::new(self.device.create_shader_module(
-                wgpu::ShaderModuleDescriptor {
-                    label: Some(&options.label),
-                    source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(&source)),
-                },
-            )));
+            module = Some(self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(&options.label),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(&source)),
+            }));
         })
         .await;
         let error = result.err();
@@ -492,36 +510,38 @@ impl DeviceConnection {
             self.report(error);
         }
         let module = module.ok_or_else(|| GpuError::internal("shader creation did not return"))?;
-        self.resources().pipelines.shaders.insert(
-            handle,
-            Shader {
-                module,
-                source,
-                error: error.map(|error| error.message),
-            },
-        );
+        let shader = Arc::new(Shader {
+            module,
+            source,
+            error: error.map(|error| error.message),
+        });
         // An invalid shader is still a GPUShaderModule. Its diagnostics must
         // remain queryable, rather than disappearing with a rejected creation.
-        let info = self.compilation_info(handle).await?;
+        let info = Self::shader_compilation_info(&shader).await;
         let messages = serde_json::from_value(info["messages"].clone()).map_err(|error| {
             GpuError::internal(format!(
                 "invalid native shader compilation information: {error}"
             ))
         })?;
+        self.resources().pipelines.shaders.insert(handle, shader);
         self.update_shader_inspection(handle, entry_points, messages);
         Ok(Value::Null)
     }
 
     async fn compilation_info(&self, handle: u64) -> Result<Value, GpuError> {
-        let (module, source, error) = {
+        let shader = {
             let resources = self.resources();
-            let shader = get(&resources.pipelines.shaders, handle, "GPUShaderModule")?;
-            (
-                Arc::clone(&shader.module),
-                Arc::clone(&shader.source),
-                shader.error.clone(),
-            )
+            Arc::clone(get(&resources.pipelines.shaders, handle, "GPUShaderModule")?)
         };
+        Ok(Self::shader_compilation_info(&shader).await)
+    }
+
+    async fn shader_compilation_info(shader: &Shader) -> Value {
+        let Shader {
+            module,
+            source,
+            error,
+        } = shader;
         let info = module.get_compilation_info().await;
         let mut messages = Vec::with_capacity(info.messages.len());
         for message in info.messages {
@@ -567,10 +587,15 @@ impl DeviceConnection {
                 "length": 0
             }));
         }
-        Ok(json!({"messages": messages}))
+        json!({"messages": messages})
     }
 
-    fn pipeline_sync(&self, op: &str, handle: u64, args: Value) -> Result<Value, GpuError> {
+    fn pipeline_sync(
+        &self,
+        op: &str,
+        handle: u64,
+        args: Value,
+    ) -> Result<Option<CreatedLayout>, GpuError> {
         let mut resources = self.resources();
         match op {
             "createBindGroupLayout" => {
@@ -586,7 +611,7 @@ impl DeviceConnection {
                             label: Some(&options.label),
                             entries: &entries,
                         });
-                resources.pipelines.layouts.insert(handle, Arc::new(layout));
+                return Ok(Some(CreatedLayout::BindGroup(layout)));
             }
             "createPipelineLayout" => {
                 let options: PipelineLayoutOptions = decode(args)?;
@@ -609,10 +634,7 @@ impl DeviceConnection {
                         bind_group_layouts: &layouts,
                         immediate_size: 0,
                     });
-                resources
-                    .pipelines
-                    .pipeline_layouts
-                    .insert(handle, Arc::new(layout));
+                return Ok(Some(CreatedLayout::Pipeline(layout)));
             }
             "createBindGroup" => {
                 let options: GroupOptions = decode(args)?;
@@ -864,7 +886,7 @@ impl DeviceConnection {
                     .get_bind_group_layout(options.index),
                     _ => return Err(GpuError::validation("invalid GPU pipeline type")),
                 };
-                resources.pipelines.layouts.insert(handle, Arc::new(layout));
+                return Ok(Some(CreatedLayout::BindGroup(layout)));
             }
             _ => {
                 return Err(GpuError::validation(format!(
@@ -872,7 +894,7 @@ impl DeviceConnection {
                 )));
             }
         }
-        Ok(Value::Null)
+        Ok(None)
     }
 }
 

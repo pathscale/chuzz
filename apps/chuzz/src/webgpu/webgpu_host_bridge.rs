@@ -382,7 +382,7 @@ fn send(host: &mut dyn ChuzzScriptHost, args: &[HostValue]) -> Result<HostValue,
     } else {
         None
     };
-    // Bind-group calls carry opaque guards in args[2] until admission finishes.
+    // Resource commands carry opaque guards in args[2] until admission finishes.
     let result = native_bridge(host)?.handle(command);
     if let Some((name, bytes)) = profile {
         crate::profile::span(crate::profile::Kind::Gpu, &name, started, bytes as u64, uploads.len() as u64);

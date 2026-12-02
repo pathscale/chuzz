@@ -1,0 +1,13 @@
+[
+    (
+        id: "webgpu-shader-layout-lifetime",
+        group: "webgpu",
+        what: "Async pipelines, explicit and inferred layouts, detached shader diagnostics and cached layout aliases retain native dependencies",
+        open: None,
+        hover: None,
+        click: Some("#run"),
+        subject: "READY: WebGPU shader and layout lifetime PASS",
+        expect: PaintsNamed,
+        outcome_timeout_ms: 15000,
+    ),
+]

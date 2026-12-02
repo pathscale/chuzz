@@ -167,15 +167,15 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
       var ctor = detail.kind === "out-of-memory" ? GPUOutOfMemoryError : detail.kind === "internal" ? GPUInternalError : GPUValidationError;
       return new ctor(detail.message === undefined ? String(detail) : detail.message);
     }
-    function gpuSend(request, fire, uploads, samplerGuards) {
+    function gpuSend(request, fire, uploads, guards) {
       var id = gpuNext++, device = request.device || 0;
       request.id = id;
       if (request.webgpu === 'command') { request.fire = !!fire; }
       var promise = fire ? null : new Promise(function (resolve, reject) { gpuPending.set(id, { resolve: resolve, reject: reject }); });
       try {
-        // Keep opaque sampler guards rooted until the native command is admitted.
-        var guard = samplerGuards && samplerGuards.length
-          ? __chuzzGpuSend(request, uploads || [], samplerGuards)
+        // Keep opaque resource guards rooted until the native command is admitted.
+        var guard = guards && guards.length
+          ? __chuzzGpuSend(request, uploads || [], guards)
           : __chuzzGpuSend(request, uploads || []);
       } catch (error) { if (error && /limit/.test(error.message)) { error = new Error(error.message + ' (webgpu ' + request.webgpu + (request.command ? ' ' + request.command.op : '') + ')'); } if (promise) { var pending = gpuPending.get(id); gpuPending.delete(id); pending.reject(error); } throw error; }
       return fire ? guard : promise;
@@ -199,8 +199,8 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
       if (value && value.ok) { pending.resolve(value.value); }
       else { pending.reject(new Error(value && value.error || 'WebGPU operation failed')); }
     });
-    function gpuCommand(device, op, handle, args, fire, uploads, samplerGuards) {
-      return gpuSend({ webgpu: 'command', device: device, command: { op: op, handle: handle || 0, args: gpuSerialize(args || {}) } }, fire, uploads, samplerGuards);
+    function gpuCommand(device, op, handle, args, fire, uploads, guards) {
+      return gpuSend({ webgpu: 'command', device: device, command: { op: op, handle: handle || 0, args: gpuSerialize(args || {}) } }, fire, uploads, guards);
     }
     // Pass commands consist only of normalized scalar values and owned arrays.
     // The native bridge snapshots the batch synchronously. Do not recursively
@@ -264,11 +264,17 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
     // Descriptors are rebuilt field by field: the host decodes each one with
     // deny_unknown_fields and required members, so a page's spare keys or
     // omitted defaults must never reach it.
-    function gpuHandle(value, kind) {
-      if (!value || value.__gpuHandle == null) { throw new TypeError(kind + ' is required'); }
-      return value.__gpuHandle;
+    function retainResourceGuard(value, guards) {
+      var guard = value[gpuResourceGuard];
+      if (guard !== undefined) { guards.push(guard); }
     }
-    function optionalHandle(value, kind) { return value == null ? null : gpuHandle(value, kind); }
+    function gpuHandle(value, kind, guards) {
+      var handle = value && value.__gpuHandle;
+      if (!value || handle == null) { throw new TypeError(kind + ' is required'); }
+      if (guards) { retainResourceGuard(value, guards); }
+      return handle;
+    }
+    function optionalHandle(value, kind, guards) { return value == null ? null : gpuHandle(value, kind, guards); }
     function optionalText(value) { return value == null ? null : String(value); }
     function textOr(value, fallback) { return value === undefined ? fallback : String(value); }
     function numberOr(value, fallback) { return value === undefined || value === null ? fallback : Number(value); }
@@ -291,7 +297,7 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
       value = value || {};
       return { compare: textOr(value.compare, 'always'), failOp: textOr(value.failOp, 'keep'), depthFailOp: textOr(value.depthFailOp, 'keep'), passOp: textOr(value.passOp, 'keep') };
     }
-    function shaderStage(stage, kind) {
+    function shaderStage(stage, kind, guards) {
       if (!stage) { throw new TypeError('GPU ' + kind + ' state is required'); }
       var constants = {};
       if (stage.constants) {
@@ -299,7 +305,7 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
           if (stage.constants[name] !== undefined) { constants[name] = Number(stage.constants[name]); }
         });
       }
-      var result = { module: gpuHandle(stage.module, 'GPUShaderModule'), entryPoint: optionalText(stage.entryPoint), constants: constants };
+      var result = { module: gpuHandle(stage.module, 'GPUShaderModule', guards), entryPoint: optionalText(stage.entryPoint), constants: constants };
       if (kind === 'vertex') {
         result.buffers = gpuList(stage.buffers).map(function (layout) {
           if (layout == null) { return { arrayStride: 0, stepMode: 'vertex', attributes: [] }; }
@@ -324,15 +330,15 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
       }
       return result;
     }
-    function pipelineLayout(layout) { return layout == null || layout === 'auto' ? null : gpuHandle(layout, 'GPUPipelineLayout'); }
-    function renderPipelineDescriptor(descriptor) {
+    function pipelineLayout(layout, guards) { return layout == null || layout === 'auto' ? null : gpuHandle(layout, 'GPUPipelineLayout', guards); }
+    function renderPipelineDescriptor(descriptor, guards) {
       descriptor = descriptor || {};
       var primitive = descriptor.primitive || {}, samples = descriptor.multisample || {}, depth = descriptor.depthStencil;
       return {
         label: textOr(descriptor.label, ''),
-        layout: pipelineLayout(descriptor.layout),
-        vertex: shaderStage(descriptor.vertex, 'vertex'),
-        fragment: descriptor.fragment == null ? null : shaderStage(descriptor.fragment, 'fragment'),
+        layout: pipelineLayout(descriptor.layout, guards),
+        vertex: shaderStage(descriptor.vertex, 'vertex', guards),
+        fragment: descriptor.fragment == null ? null : shaderStage(descriptor.fragment, 'fragment', guards),
         primitive: {
           topology: textOr(primitive.topology, 'triangle-list'),
           stripIndexFormat: optionalText(primitive.stripIndexFormat),
@@ -355,9 +361,9 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
         multisample: { count: numberOr(samples.count, 1), mask: maskOr(samples.mask), alphaToCoverageEnabled: !!samples.alphaToCoverageEnabled }
       };
     }
-    function computePipelineDescriptor(descriptor) {
+    function computePipelineDescriptor(descriptor, guards) {
       descriptor = descriptor || {};
-      return { label: textOr(descriptor.label, ''), layout: pipelineLayout(descriptor.layout), compute: shaderStage(descriptor.compute, 'compute') };
+      return { label: textOr(descriptor.label, ''), layout: pipelineLayout(descriptor.layout, guards), compute: shaderStage(descriptor.compute, 'compute', guards) };
     }
     function bindGroupLayoutDescriptor(descriptor) {
       descriptor = descriptor || {};
@@ -374,20 +380,19 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
         })
       };
     }
-    function pipelineLayoutDescriptor(descriptor) {
+    function pipelineLayoutDescriptor(descriptor, guards) {
       descriptor = descriptor || {};
-      return { label: textOr(descriptor.label, ''), bindGroupLayouts: gpuList(descriptor.bindGroupLayouts).map(function (layout) { return optionalHandle(layout, 'GPUBindGroupLayout'); }) };
+      return { label: textOr(descriptor.label, ''), bindGroupLayouts: gpuList(descriptor.bindGroupLayouts).map(function (layout) { return optionalHandle(layout, 'GPUBindGroupLayout', guards); }) };
     }
-    function bindGroupDescriptor(descriptor, samplerGuards) {
+    function bindGroupDescriptor(descriptor, guards) {
       descriptor = descriptor || {};
       return {
         label: textOr(descriptor.label, ''),
-        layout: gpuHandle(descriptor.layout, 'GPUBindGroupLayout'),
+        layout: gpuHandle(descriptor.layout, 'GPUBindGroupLayout', guards),
         entries: gpuList(descriptor.entries).map(function (entry) {
           var resource = entry.resource, binding;
           if (resource && resource.__gpuKind === 'GPUSampler') {
-            var guard = resource[gpuResourceGuard];
-            if (guard !== undefined) { samplerGuards.push(guard); }
+            retainResourceGuard(resource, guards);
             binding = { kind: 'sampler', handle: resource.__gpuHandle };
           } else if (resource && resource.__gpuKind === 'GPUTextureView') { binding = { kind: 'view', handle: resource.__gpuHandle }; }
           else if (resource && resource.__gpuKind === 'GPUBuffer') { binding = { kind: 'buffer', handle: resource.__gpuHandle, offset: 0, size: null }; }
@@ -473,9 +478,10 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
       }
       return result;
     }
-    function gpuObject(kind, device, id, methods) {
+    function gpuObject(kind, device, id, methods, guard) {
       var value = { __gpuKind: kind, __gpuHandle: id, __gpuDevice: device };
       Object.keys(methods).forEach(function (name) { value[name] = methods[name]; });
+      if (guard !== undefined) { Object.defineProperty(value, gpuResourceGuard, { value: guard }); }
       return value;
     }
     function features(values) {
@@ -487,11 +493,12 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
     }
     // Pipeline creation never waits on the page: the host compiles on the
     // WebGPU worker. The async forms resolve when that compile has finished.
-    function asyncPipeline(device, kind, op, build) {
-      var descriptor, id;
-      try { descriptor = build(); id = gpuHandles++; }
+    function asyncPipeline(device, kind, op, build, desc) {
+      var descriptor, id, guards = [];
+      try { descriptor = build(desc, guards); id = gpuHandles++; }
       catch (error) { return Promise.reject(error); }
-      return gpuCommand(device.__gpuHandle, op, id, descriptor, false).then(function () {
+      var pending = gpuCommand(device.__gpuHandle, op, id, descriptor, false, undefined, guards);
+      return pending.then(function () {
         return wrapResource(device, kind, id, descriptor);
       }, function (error) {
         var failure = new Error(error && error.message || 'pipeline creation failed');
@@ -515,15 +522,24 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
         device.createShaderModule = function (desc) { return makeResource(device, 'GPUShaderModule', 'createShaderModule', shaderDescriptor(desc)); };
         device.createSampler = function (desc) { return makeResource(device, 'GPUSampler', 'createSampler', samplerDescriptor(desc)); };
         device.createBindGroupLayout = function (desc) { return makeResource(device, 'GPUBindGroupLayout', 'createBindGroupLayout', bindGroupLayoutDescriptor(desc)); };
-        device.createPipelineLayout = function (desc) { return makeResource(device, 'GPUPipelineLayout', 'createPipelineLayout', pipelineLayoutDescriptor(desc)); };
-        device.createBindGroup = function (desc) {
-          var samplerGuards = [];
-          return makeResource(device, 'GPUBindGroup', 'createBindGroup', bindGroupDescriptor(desc, samplerGuards), samplerGuards);
+        device.createPipelineLayout = function (desc) {
+          var guards = [];
+          return makeResource(device, 'GPUPipelineLayout', 'createPipelineLayout', pipelineLayoutDescriptor(desc, guards), guards);
         };
-        device.createRenderPipeline = function (desc) { return makeResource(device, 'GPURenderPipeline', 'createRenderPipeline', renderPipelineDescriptor(desc)); };
-        device.createComputePipeline = function (desc) { return makeResource(device, 'GPUComputePipeline', 'createComputePipeline', computePipelineDescriptor(desc)); };
-        device.createRenderPipelineAsync = function (desc) { return asyncPipeline(device, 'GPURenderPipeline', 'createRenderPipelineAsync', function () { return renderPipelineDescriptor(desc); }); };
-        device.createComputePipelineAsync = function (desc) { return asyncPipeline(device, 'GPUComputePipeline', 'createComputePipelineAsync', function () { return computePipelineDescriptor(desc); }); };
+        device.createBindGroup = function (desc) {
+          var guards = [];
+          return makeResource(device, 'GPUBindGroup', 'createBindGroup', bindGroupDescriptor(desc, guards), guards);
+        };
+        device.createRenderPipeline = function (desc) {
+          var guards = [];
+          return makeResource(device, 'GPURenderPipeline', 'createRenderPipeline', renderPipelineDescriptor(desc, guards), guards);
+        };
+        device.createComputePipeline = function (desc) {
+          var guards = [];
+          return makeResource(device, 'GPUComputePipeline', 'createComputePipeline', computePipelineDescriptor(desc, guards), guards);
+        };
+        device.createRenderPipelineAsync = function (desc) { return asyncPipeline(device, 'GPURenderPipeline', 'createRenderPipelineAsync', renderPipelineDescriptor, desc); };
+        device.createComputePipelineAsync = function (desc) { return asyncPipeline(device, 'GPUComputePipeline', 'createComputePipelineAsync', computePipelineDescriptor, desc); };
         device.createQuerySet = function (desc) {
           desc = desc || {};
           var querySet = makeResource(device, 'GPUQuerySet', 'createQuerySet', { label: textOr(desc.label, ''), type: String(desc.type), count: Number(desc.count) });
@@ -542,15 +558,13 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
         return device;
       });
     }
-    function makeResource(device, kind, op, descriptor, samplerGuards) {
+    function makeResource(device, kind, op, descriptor, guards) {
       var id = gpuHandles++;
-      var guard = gpuCommand(device.__gpuHandle, op, id, descriptor || {}, true, undefined, samplerGuards);
-      var resource = wrapResource(device, kind, id, descriptor);
-      if (guard !== undefined) { Object.defineProperty(resource, gpuResourceGuard, { value: guard }); }
-      return resource;
+      var guard = gpuCommand(device.__gpuHandle, op, id, descriptor || {}, true, undefined, guards);
+      return wrapResource(device, kind, id, descriptor, guard);
     }
-    function wrapResource(device, kind, id, descriptor) {
-      var resource = gpuObject(kind, device.__gpuHandle, id, {});
+    function wrapResource(device, kind, id, descriptor, guard) {
+      var resource = gpuObject(kind, device.__gpuHandle, id, {}, guard);
       resource.label = descriptor && descriptor.label || '';
       resource.destroy = function () { gpuCommand(device.__gpuHandle, kind === 'GPUBuffer' ? 'destroyBuffer' : kind === 'GPUTexture' ? 'destroyTexture' : kind === 'GPUQuerySet' ? 'destroyQuerySet' : 'destroyResource', id, {}, true); };
       if (kind === 'GPUBuffer') { installBufferMapping(device, resource, id, descriptor); }
@@ -561,13 +575,16 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
         resource.createView = function (view) { var viewId = gpuHandles++; gpuCommand(device.__gpuHandle, 'createView', viewId, { texture: id, descriptor: viewDescriptor(view) }, true); return gpuObject('GPUTextureView', device.__gpuHandle, viewId, {}); };
       }
       if (kind === 'GPUShaderModule') {
-        resource.getCompilationInfo = function () { return gpuCommand(device.__gpuHandle, 'getCompilationInfo', id, {}, false).then(function (info) { return { messages: info && info.messages || [] }; }); };
+        resource.getCompilationInfo = function () {
+          var pending = gpuCommand(device.__gpuHandle, 'getCompilationInfo', id, {}, false, undefined, guard === undefined ? undefined : [guard]);
+          return pending.then(function (info) { return { messages: info && info.messages || [] }; });
+        };
       }
       if (kind === 'GPURenderPipeline' || kind === 'GPUComputePipeline') {
         resource.getBindGroupLayout = function (index) {
           var layout = gpuHandles++;
-          gpuCommand(device.__gpuHandle, 'getBindGroupLayout', layout, { pipeline: id, kind: kind === 'GPURenderPipeline' ? 'render' : 'compute', index: Number(index) }, true);
-          return gpuObject('GPUBindGroupLayout', device.__gpuHandle, layout, {});
+          var layoutGuard = gpuCommand(device.__gpuHandle, 'getBindGroupLayout', layout, { pipeline: id, kind: kind === 'GPURenderPipeline' ? 'render' : 'compute', index: Number(index) }, true);
+          return gpuObject('GPUBindGroupLayout', device.__gpuHandle, layout, {}, layoutGuard);
         };
       }
       return resource;
