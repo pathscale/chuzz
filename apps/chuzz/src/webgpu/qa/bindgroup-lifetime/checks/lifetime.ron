@@ -1,0 +1,13 @@
+[
+    (
+        id: "webgpu-bindgroup-lifetime",
+        group: "webgpu",
+        what: "Staged draws, delayed submit, repeated bundles and a cached bind group retain their native dependencies",
+        open: None,
+        hover: None,
+        click: Some("#run"),
+        subject: "READY: WebGPU group lifetime PASS",
+        expect: PaintsNamed,
+        outcome_timeout_ms: 15000,
+    ),
+]
