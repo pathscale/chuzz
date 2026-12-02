@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use blitz_dom::net::JxlDecodeBudget;
@@ -181,6 +181,14 @@ enum Request {
         fire: bool,
         #[serde(skip)]
         bytes: binary::Lease,
+        #[serde(skip)]
+        sampler_identity: Option<SamplerIdentity>,
+    },
+    #[serde(skip)]
+    ReleaseSampler {
+        device: u64,
+        handle: u64,
+        identity: SamplerIdentity,
     },
     // Only the native canvas callback can construct this request. Pixels
     // return directly as a typed array rather than as JSON through IPC.
@@ -207,14 +215,15 @@ enum Request {
 }
 
 impl Request {
-    fn id(&self) -> u64 {
+    fn id(&self) -> Option<u64> {
         match self {
             Self::Adapter { id, .. }
             | Self::Device { id, .. }
             | Self::Command { id, .. }
             | Self::Readback { id, .. }
             | Self::Capture { id, .. }
-            | Self::BufferCapture { id, .. } => *id,
+            | Self::BufferCapture { id, .. } => Some(*id),
+            Self::ReleaseSampler { .. } => None,
         }
     }
 
@@ -411,8 +420,49 @@ struct State {
     wake: crate::net_bridge::PageWake,
 }
 
+impl State {
+    fn request_limit_reached(&self) -> bool {
+        self.incoming.len() + self.in_flight.len() >= REQUEST_LIMIT
+            && self
+                .incoming
+                .iter()
+                .filter(|request| request.id().is_some())
+                .count()
+                + self.in_flight.len()
+                >= REQUEST_LIMIT
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Bridge(Arc<Mutex<State>>);
+
+// The worker publishes the exact sampler only after creation succeeds.
+type SamplerIdentity = Arc<OnceLock<Weak<wgpu::Sampler>>>;
+
+struct SamplerGuard {
+    owner: Weak<Mutex<State>>,
+    device: u64,
+    handle: u64,
+    identity: SamplerIdentity,
+}
+
+impl Drop for SamplerGuard {
+    fn drop(&mut self) {
+        if let Some(owner) = self.owner.upgrade() {
+            // Keep releases behind commands already admitted on the document thread.
+            let wake = {
+                let mut state = lock(&owner);
+                state.incoming.push_back(Request::ReleaseSampler {
+                    device: self.device,
+                    handle: self.handle,
+                    identity: Arc::clone(&self.identity),
+                });
+                state.wake.clone()
+            };
+            wake.wake();
+        }
+    }
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
@@ -463,13 +513,12 @@ impl Bridge {
         lock(&self.0)
     }
 
-    pub(crate) fn handle(&self, mut message: Value) -> bool {
+    fn handle(&self, mut message: Value) -> Result<Option<SamplerGuard>, serde_json::Error> {
         // The internally tagged Request decoder buffers its fields. Move the
         // owned argument tree out first so large command batches bypass that copy.
         let command_args = message.pointer_mut("/command/args").map(Value::take);
-        let Ok(mut request) = serde_json::from_value::<Request>(message) else {
-            return false;
-        };
+        let mut request = serde_json::from_value::<Request>(message)?;
+        let id = request.id().expect("page request has an ID");
         if let Request::Command { command, bytes, .. } = &mut request {
             if let Some(args) = command_args {
                 command.args = args;
@@ -479,7 +528,7 @@ impl Bridge {
                 Err(error) => {
                     self.record_request_error(&request, &error);
                     self.state().ready.push((
-                        request.id(),
+                        id,
                         json!({
                             "ok": false,
                             "error": error.message,
@@ -490,16 +539,16 @@ impl Bridge {
                     ));
                     let wake = self.state().wake.clone();
                     wake.wake();
-                    return true;
+                    return Ok(None);
                 }
             }
         }
         // DOM snapshots belong to the document thread. Prepare the whole
         // incoming batch there before passing it to the ordered host worker.
         let mut state = self.state();
-        if state.incoming.len() + state.in_flight.len() >= REQUEST_LIMIT {
+        let guard = if state.request_limit_reached() {
             state.ready.push((
-                request.id(),
+                id,
                 json!({
                     "ok": false,
                     "error": "WebGPU request limit reached in chuzz",
@@ -514,13 +563,34 @@ impl Bridge {
                 &GpuError::internal("WebGPU request limit reached in chuzz"),
             );
             state = self.state();
+            None
         } else {
+            let guard = match &mut request {
+                Request::Command {
+                    device,
+                    command,
+                    fire: true,
+                    sampler_identity,
+                    ..
+                } if *device != 0 && command.op == "createSampler" => {
+                    let identity = Arc::new(OnceLock::new());
+                    *sampler_identity = Some(Arc::clone(&identity));
+                    Some(SamplerGuard {
+                        owner: Arc::downgrade(&self.0),
+                        device: *device,
+                        handle: command.handle,
+                        identity,
+                    })
+                }
+                _ => None,
+            };
             state.incoming.push_back(request);
-        }
+            guard
+        };
         let wake = state.wake.clone();
         drop(state);
         wake.wake();
-        true
+        Ok(guard)
     }
 
     async fn execute(&self, request: Request) -> Result<Value, GpuError> {
@@ -551,11 +621,31 @@ impl Bridge {
                 slot.finish(self.read_buffer_capture(&key));
                 Ok(Value::Null)
             }
+            Request::ReleaseSampler {
+                device,
+                handle,
+                identity,
+            } => {
+                let connection = self.state().devices.get(&device).cloned();
+                if let (Some(connection), Some(identity)) = (connection, identity.get()) {
+                    let mut resources = connection.resources();
+                    if resources.samplers.get(&handle).is_some_and(|sampler| {
+                        std::ptr::eq(Arc::as_ptr(sampler), identity.as_ptr())
+                    }) {
+                        let sampler = resources.samplers.remove(&handle);
+                        lock(&connection.inspection).forget_resource(handle);
+                        drop(resources);
+                        drop(sampler);
+                    }
+                }
+                Ok(Value::Null)
+            }
             Request::Command {
                 id,
                 device,
                 command,
                 bytes,
+                sampler_identity,
                 ..
             } => {
                 let _bytes = bytes;
@@ -574,7 +664,15 @@ impl Bridge {
                 if let Some(flight) = self.state().in_flight.get_mut(&id) {
                     flight.inspection = Some(call);
                 }
-                device.execute(command).await
+                let handle = command.handle;
+                let result = device.execute(command).await;
+                if result.is_ok()
+                    && let Some(identity) = sampler_identity
+                    && let Some(sampler) = device.resources().samplers.get(&handle)
+                {
+                    let _ = identity.set(Arc::downgrade(sampler));
+                }
+                result
             }
         }
     }

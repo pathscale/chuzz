@@ -382,14 +382,15 @@ fn send(host: &mut dyn ChuzzScriptHost, args: &[HostValue]) -> Result<HostValue,
     } else {
         None
     };
-    let handled = native_bridge(host)?.handle(command);
+    // Bind-group calls carry opaque guards in args[2] until admission finishes.
+    let result = native_bridge(host)?.handle(command);
     if let Some((name, bytes)) = profile {
         crate::profile::span(crate::profile::Kind::Gpu, &name, started, bytes as u64, uploads.len() as u64);
     }
-    if !handled {
-        return Err(type_error("invalid WebGPU command"));
-    }
-    Ok(HostValue::Undefined)
+    let guard = result.map_err(|_| type_error("invalid WebGPU command"))?;
+    Ok(guard.map_or(HostValue::Undefined, |guard| {
+        HostValue::Object(HostObject::new(guard))
+    }))
 }
 
 fn readback(host: &mut dyn ChuzzScriptHost, args: &[HostValue]) -> Result<HostValue, HostError> {
@@ -586,7 +587,7 @@ pub fn install(
         ("__chuzzGpuTakeBytes", 1, take_bytes),
         ("__chuzzGpuReleaseBytes", 1, release_bytes),
         ("__chuzzGpuDiscardBytes", 1, discard_bytes),
-        ("__chuzzGpuSend", 2, send),
+        ("__chuzzGpuSend", 3, send),
         ("__chuzzCanvasReadback", 2, readback),
         ("__chuzzCanvas2D", 2, canvas2d),
         ("__chuzzCanvasSource", 2, canvas_source),

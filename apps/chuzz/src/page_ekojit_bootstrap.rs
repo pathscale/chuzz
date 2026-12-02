@@ -150,6 +150,7 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
   // Every asynchronous reply is correlated with its request id in this realm.
   if (typeof __chuzzGpuSend === 'function' && typeof __chuzzGpuSubscribe === 'function') {
     var gpuNext = 1, gpuPending = new Map(), gpuHandles = 1, gpuDevices = Object.create(null);
+    var gpuSamplerGuard = Symbol();
     function GPUError(message) {
       Object.defineProperty(this, "message", { value: String(message), enumerable: true });
     }
@@ -166,13 +167,18 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
       var ctor = detail.kind === "out-of-memory" ? GPUOutOfMemoryError : detail.kind === "internal" ? GPUInternalError : GPUValidationError;
       return new ctor(detail.message === undefined ? String(detail) : detail.message);
     }
-    function gpuSend(request, fire, uploads) {
+    function gpuSend(request, fire, uploads, samplerGuards) {
       var id = gpuNext++, device = request.device || 0;
       request.id = id;
       if (request.webgpu === 'command') { request.fire = !!fire; }
       var promise = fire ? null : new Promise(function (resolve, reject) { gpuPending.set(id, { resolve: resolve, reject: reject }); });
-      try { __chuzzGpuSend(request, uploads || []); } catch (error) { if (error && /limit/.test(error.message)) { error = new Error(error.message + ' (webgpu ' + request.webgpu + (request.command ? ' ' + request.command.op : '') + ')'); } if (promise) { var pending = gpuPending.get(id); gpuPending.delete(id); pending.reject(error); } throw error; }
-      return promise;
+      try {
+        // Keep opaque sampler guards rooted until the native command is admitted.
+        var guard = samplerGuards && samplerGuards.length
+          ? __chuzzGpuSend(request, uploads || [], samplerGuards)
+          : __chuzzGpuSend(request, uploads || []);
+      } catch (error) { if (error && /limit/.test(error.message)) { error = new Error(error.message + ' (webgpu ' + request.webgpu + (request.command ? ' ' + request.command.op : '') + ')'); } if (promise) { var pending = gpuPending.get(id); gpuPending.delete(id); pending.reject(error); } throw error; }
+      return fire ? guard : promise;
     }
     __chuzzGpuSubscribe(function (kind, id, value) {
       if (kind === 'event') {
@@ -193,8 +199,8 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
       if (value && value.ok) { pending.resolve(value.value); }
       else { pending.reject(new Error(value && value.error || 'WebGPU operation failed')); }
     });
-    function gpuCommand(device, op, handle, args, fire, uploads) {
-      return gpuSend({ webgpu: 'command', device: device, command: { op: op, handle: handle || 0, args: gpuSerialize(args || {}) } }, fire, uploads);
+    function gpuCommand(device, op, handle, args, fire, uploads, samplerGuards) {
+      return gpuSend({ webgpu: 'command', device: device, command: { op: op, handle: handle || 0, args: gpuSerialize(args || {}) } }, fire, uploads, samplerGuards);
     }
     // Pass commands consist only of normalized scalar values and owned arrays.
     // The native bridge snapshots the batch synchronously. Do not recursively
@@ -372,15 +378,18 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
       descriptor = descriptor || {};
       return { label: textOr(descriptor.label, ''), bindGroupLayouts: gpuList(descriptor.bindGroupLayouts).map(function (layout) { return optionalHandle(layout, 'GPUBindGroupLayout'); }) };
     }
-    function bindGroupDescriptor(descriptor) {
+    function bindGroupDescriptor(descriptor, samplerGuards) {
       descriptor = descriptor || {};
       return {
         label: textOr(descriptor.label, ''),
         layout: gpuHandle(descriptor.layout, 'GPUBindGroupLayout'),
         entries: gpuList(descriptor.entries).map(function (entry) {
           var resource = entry.resource, binding;
-          if (resource && resource.__gpuKind === 'GPUSampler') { binding = { kind: 'sampler', handle: resource.__gpuHandle }; }
-          else if (resource && resource.__gpuKind === 'GPUTextureView') { binding = { kind: 'view', handle: resource.__gpuHandle }; }
+          if (resource && resource.__gpuKind === 'GPUSampler') {
+            var guard = resource[gpuSamplerGuard];
+            if (guard !== undefined) { samplerGuards.push(guard); }
+            binding = { kind: 'sampler', handle: resource.__gpuHandle };
+          } else if (resource && resource.__gpuKind === 'GPUTextureView') { binding = { kind: 'view', handle: resource.__gpuHandle }; }
           else if (resource && resource.__gpuKind === 'GPUBuffer') { binding = { kind: 'buffer', handle: resource.__gpuHandle, offset: 0, size: null }; }
           else if (resource && resource.buffer) { binding = { kind: 'buffer', handle: gpuHandle(resource.buffer, 'GPUBuffer'), offset: numberOr(resource.offset, 0), size: resource.size == null ? null : Number(resource.size) }; }
           else { throw new TypeError('unsupported GPUBindGroupEntry.resource'); }
@@ -507,7 +516,10 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
         device.createSampler = function (desc) { return makeResource(device, 'GPUSampler', 'createSampler', samplerDescriptor(desc)); };
         device.createBindGroupLayout = function (desc) { return makeResource(device, 'GPUBindGroupLayout', 'createBindGroupLayout', bindGroupLayoutDescriptor(desc)); };
         device.createPipelineLayout = function (desc) { return makeResource(device, 'GPUPipelineLayout', 'createPipelineLayout', pipelineLayoutDescriptor(desc)); };
-        device.createBindGroup = function (desc) { return makeResource(device, 'GPUBindGroup', 'createBindGroup', bindGroupDescriptor(desc)); };
+        device.createBindGroup = function (desc) {
+          var samplerGuards = [];
+          return makeResource(device, 'GPUBindGroup', 'createBindGroup', bindGroupDescriptor(desc, samplerGuards), samplerGuards);
+        };
         device.createRenderPipeline = function (desc) { return makeResource(device, 'GPURenderPipeline', 'createRenderPipeline', renderPipelineDescriptor(desc)); };
         device.createComputePipeline = function (desc) { return makeResource(device, 'GPUComputePipeline', 'createComputePipeline', computePipelineDescriptor(desc)); };
         device.createRenderPipelineAsync = function (desc) { return asyncPipeline(device, 'GPURenderPipeline', 'createRenderPipelineAsync', function () { return renderPipelineDescriptor(desc); }); };
@@ -530,10 +542,12 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
         return device;
       });
     }
-    function makeResource(device, kind, op, descriptor) {
+    function makeResource(device, kind, op, descriptor, samplerGuards) {
       var id = gpuHandles++;
-      gpuCommand(device.__gpuHandle, op, id, descriptor || {}, true);
-      return wrapResource(device, kind, id, descriptor);
+      var guard = gpuCommand(device.__gpuHandle, op, id, descriptor || {}, true, undefined, samplerGuards);
+      var resource = wrapResource(device, kind, id, descriptor);
+      if (guard !== undefined) { Object.defineProperty(resource, gpuSamplerGuard, { value: guard }); }
+      return resource;
     }
     function wrapResource(device, kind, id, descriptor) {
       var resource = gpuObject(kind, device.__gpuHandle, id, {});
