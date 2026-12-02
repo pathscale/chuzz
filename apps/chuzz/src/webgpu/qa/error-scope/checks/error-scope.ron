@@ -1,0 +1,13 @@
+[
+    (
+        id: "webgpu-typed-error-scope",
+        group: "webgpu",
+        what: "512 User Timing marks survive and nested native scopes report the typed GPUValidationError",
+        open: None,
+        hover: None,
+        click: Some("#run"),
+        subject: "READY: WebGPU error scopes PASS",
+        expect: PaintsNamed,
+        outcome_timeout_ms: 5000,
+    ),
+]
