@@ -66,7 +66,6 @@ fn text_of(value: &HostValue) -> String {
 /// Events a worker sends to the page that owns its Worker object.
 enum ToPage {
     Message(SerializedMessage),
-    MessageError,
     Error { message: String, filename: String, line: u32, column: u32 },
     Console { level: String, message: String },
 }
@@ -171,7 +170,70 @@ impl Wake for WorkerSignal {
 // ---------------------------------------------------------------------------------------------
 // Page side
 
+const MAX_SCRIPT_URLS: usize = 16;
+const MAX_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
+
+type ScriptResult = Result<Arc<str>, String>;
+
+#[derive(Default)]
+struct WorkerScriptCache {
+    entries: Mutex<ScriptEntries>,
+}
+
+#[derive(Default)]
+struct ScriptEntries {
+    ready: VecDeque<(Url, Arc<str>)>,
+    pending: HashMap<Url, Arc<OnceLock<ScriptResult>>>,
+    bytes: usize,
+}
+
+impl WorkerScriptCache {
+    fn load(&self, net: &Arc<NetProvider>, url: &Url) -> ScriptResult {
+        let fetch = || fetch_text(net, url).map(Arc::<str>::from);
+        if !matches!(url.scheme(), "http" | "https") {
+            return fetch();
+        }
+        let flight = {
+            let mut entries = self.entries.lock().unwrap();
+            if let Some((_, source)) = entries.ready.iter().find(|(key, _)| key == url) {
+                return Ok(Arc::clone(source));
+            }
+            Arc::clone(entries.pending.entry(url.clone()).or_default())
+        };
+        // OnceLock parks only callers loading this URL. Other URLs can fetch concurrently.
+        let result = flight.get_or_init(fetch);
+        let mut entries = self.entries.lock().unwrap();
+        if entries.pending.get(url).is_some_and(|current| Arc::ptr_eq(current, &flight)) {
+            entries.pending.remove(url);
+            if let Ok(source) = result
+                && source.len() <= MAX_SCRIPT_BYTES
+            {
+                while entries.ready.len() >= MAX_SCRIPT_URLS || entries.bytes + source.len() > MAX_SCRIPT_BYTES {
+                    let (_, evicted) = entries.ready.pop_front().unwrap();
+                    entries.bytes -= evicted.len();
+                }
+                entries.bytes += source.len();
+                entries.ready.push_back((url.clone(), Arc::clone(source)));
+            }
+        }
+        result.clone()
+    }
+}
+
+// Module loading requires an owned String at the ScriptFetcher boundary.
+struct WorkerModuleScripts {
+    cache: Arc<WorkerScriptCache>,
+    net: Arc<NetProvider>,
+}
+
+impl blitz_script::ScriptFetcher for WorkerModuleScripts {
+    fn fetch(&self, url: &Url) -> Result<String, blitz_script::FetchError> {
+        self.cache.load(&self.net, url).map(|text| text.to_string()).map_err(blitz_script::FetchError::InvalidData)
+    }
+}
+
 struct PageWorkers {
+    cache: Arc<WorkerScriptCache>,
     net: Arc<NetProvider>,
     inbox: Arc<PageInbox>,
     workers: RefCell<HashMap<u64, Arc<WorkerSignal>>>,
@@ -265,6 +327,7 @@ const PAGE_SOURCE: &str = r#"(function (g) {
 /// Install `Worker` on a page realm. The page's network provider serves the worker scripts.
 pub(super) fn install_page(document: &mut EkojitDocument, net: Arc<NetProvider>) -> Result<(), String> {
     let state = Rc::new(PageWorkers {
+        cache: Arc::default(),
         net,
         inbox: Arc::new(PageInbox { events: Mutex::new(VecDeque::new()), waker: Mutex::new(None) }),
         workers: RefCell::new(HashMap::new()),
@@ -305,7 +368,10 @@ fn page_create(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<HostValu
     state.next_id.set(id + 1);
     let signal = Arc::new(WorkerSignal::default());
     state.workers.borrow_mut().insert(id, Arc::clone(&signal));
-    let start = WorkerStart { id, url, module, name, net: Arc::clone(&state.net), page: Arc::clone(&state.inbox), signal };
+    let start = WorkerStart {
+        id, url, module, name, cache: Arc::clone(&state.cache), net: Arc::clone(&state.net),
+        page: Arc::clone(&state.inbox), signal,
+    };
     drop(runtime().spawn(async move { run_worker(start) }));
     Ok(HostValue::Number(id as f64))
 }
@@ -375,7 +441,6 @@ pub(super) fn poll_page(realm: &mut RealmHost<'_>, waker: Option<&Waker>) -> Res
                 Ok(data) => vec![HostValue::Number(id as f64), utf16("message"), data],
                 Err(_) => vec![HostValue::Number(id as f64), utf16("messageerror")],
             },
-            ToPage::MessageError => vec![HostValue::Number(id as f64), utf16("messageerror")],
             ToPage::Error { message, filename, line, column } => vec![
                 HostValue::Number(id as f64),
                 utf16("error"),
@@ -389,9 +454,10 @@ pub(super) fn poll_page(realm: &mut RealmHost<'_>, waker: Option<&Waker>) -> Res
         realm.dispatch_callback(&pump, &args)?;
     }
     if delivered == MAX_EVENTS_PER_POLL
-        && let Some(waker) = waker
+        && state.inbox.events.lock().is_ok_and(|events| !events.is_empty())
+        && let Some(waker) = state.inbox.waker.lock().ok().and_then(|slot| slot.clone())
     {
-        waker.wake_by_ref();
+        waker.wake();
     }
     Ok(delivered > 0)
 }
@@ -400,6 +466,7 @@ pub(super) fn poll_page(realm: &mut RealmHost<'_>, waker: Option<&Waker>) -> Res
 // Worker side
 
 struct WorkerStart {
+    cache: Arc<WorkerScriptCache>,
     id: u64,
     url: Url,
     module: bool,
@@ -574,7 +641,7 @@ fn fetch_text(net: &Arc<NetProvider>, url: &Url) -> Result<String, String> {
 }
 
 fn run_worker(start: WorkerStart) {
-    let WorkerStart { id, url, module, name, net, page, signal } = start;
+    let WorkerStart { id, url, module, name, cache, net, page, signal } = start;
     let report = |message: String| {
         page.push(id, ToPage::Error { message, filename: url.to_string(), line: 0, column: 0 });
     };
@@ -642,14 +709,14 @@ fn run_worker(start: WorkerStart) {
     let mut error_cursor = document.runtime_errors().last().map_or(0, |entry| entry.sequence);
     let mut console_cursor = document.console_entries().last().map_or(0, |entry| entry.sequence);
     if module {
-        document.set_script_fetcher(crate::script_fetch::PageScripts::new(HashMap::new(), Arc::clone(&net), SCRIPT_DEADLINE));
+        document.set_script_fetcher(WorkerModuleScripts { cache, net });
         if let Err(error) = document.execute_scripts() {
             report(format!("{error}"));
         }
     } else {
-        match fetch_text(&net, &url) {
+        match cache.load(&net, &url) {
             Ok(text) => {
-                if let Err(error) = document.eval_source(Arc::new(PageSource { text: Arc::from(text), url: Arc::from(url.as_str()) })) {
+                if let Err(error) = document.eval_source(Arc::new(PageSource { text, url: Arc::from(url.as_str()) })) {
                     report(format!("{error}"));
                     error_cursor = document.runtime_errors().last().map_or(error_cursor, |entry| entry.sequence);
                 }
