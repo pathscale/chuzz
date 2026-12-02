@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>WebGPU error scopes QA</title></head>
+<body>
+  <h1>WebGPU error scopes QA</h1>
+  <button id="run" type="button">Run checks</button>
+  <p id="result" role="status">Waiting</p>
+  <script type="module">
+    function assert(value, message) { if (!value) throw new Error(message); }
+    document.getElementById("run").onclick = async () => {
+      const result = document.getElementById("result");
+      let device, target;
+      try {
+        performance.clearMarks();
+        for (let i = 0; i < 512; i++) performance.mark("probe");
+        assert(performance.getEntriesByName("probe", "mark").length === 512, "mark count");
+        performance.measure("elapsed", "probe");
+        performance.clearMarks("probe");
+        assert(performance.getEntriesByType("mark").length === 0 &&
+          performance.getEntriesByName("elapsed").length === 1, "clearing marks");
+        const adapter = await navigator.gpu.requestAdapter();
+        assert(adapter, "no WebGPU adapter");
+        device = await adapter.requestDevice();
+        const format = navigator.gpu.getPreferredCanvasFormat();
+        device.pushErrorScope("validation");
+        device.pushErrorScope("internal");
+        target = device.createTexture({ size: [8, 8], format, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+        const encoder = device.createCommandEncoder();
+        const pass = encoder.beginRenderPass({ colorAttachments: [{ view: target.createView(),
+          loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }] });
+        pass.draw(3);
+        pass.end();
+        encoder.finish();
+        const inner = await device.popErrorScope();
+        const outer = await device.popErrorScope();
+        assert(inner === null, "a validation error must not enter the internal scope");
+        assert(outer instanceof GPUValidationError && outer instanceof GPUError &&
+          outer.message.includes("pipeline"), "typed native validation error");
+        assert(new GPUOutOfMemoryError("memory") instanceof GPUError &&
+          new GPUInternalError("internal") instanceof GPUError, "GPUError prototypes");
+        result.textContent = "READY: WebGPU error scopes PASS";
+      } catch (error) {
+        result.textContent = "FAIL: " + error.message;
+      } finally {
+        target?.destroy();
+        device?.destroy();
+      }
+    };
+  </script>
+</body>
+</html>
