@@ -676,7 +676,7 @@ impl Bridge {
             Request::Readback {
                 source, completion, ..
             } => {
-                completion.finish(self.resolve_source(source).await);
+                completion.finish(self.resolve_source(source, "readback").await);
                 Ok(Value::Null)
             }
             Request::Capture { target, slot, .. } => {

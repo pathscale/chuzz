@@ -264,6 +264,7 @@ impl Bridge {
     pub(super) async fn resolve_source(
         &self,
         source: Source,
+        operation: &'static str,
     ) -> Result<Arc<RasterImageData>, GpuError> {
         match source {
             Source::Video { handle } => {
@@ -322,7 +323,9 @@ impl Bridge {
                     })
                     .map(|(_, image)| Arc::clone(image))
                     .ok_or_else(|| {
-                        GpuError::validation("canvas image is unavailable or resized")
+                        GpuError::validation(format!(
+                            "{operation}: canvas image is unavailable or resized"
+                        ))
                     })?;
                 Ok(image)
             }
@@ -361,7 +364,7 @@ impl Bridge {
             }
             "paintImage" => {
                 let options: Paint = decode(command.args)?;
-                let image = self.resolve_source(options.source).await?;
+                let image = self.resolve_source(options.source, "paintImage").await?;
                 self.state().images.paint.insert(options.node, image);
                 Ok(Value::Null)
             }
@@ -371,7 +374,7 @@ impl Bridge {
                     .source
                     .take()
                     .ok_or_else(|| GpuError::validation("createImageBitmap requires a source"))?;
-                let source = self.resolve_source(source).await?;
+                let source = self.resolve_source(source, "createImageBitmap").await?;
                 let image = bitmap(source, &options)?;
                 let mut state = self.state();
                 if !state.in_flight.get(&id).is_some_and(host::Flight::live) {
@@ -633,7 +636,9 @@ impl DeviceConnection {
             .owner
             .upgrade()
             .ok_or_else(|| GpuError::internal("image document was destroyed"))?;
-        let image = Bridge(owner).resolve_source(copy.source).await?;
+        let image = Bridge(owner)
+            .resolve_source(copy.source, "copyExternalImageToTexture")
+            .await?;
         let [width, height, _] = copy.size;
         let [x, y] = copy.source_origin;
         if x > image.width
