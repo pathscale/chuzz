@@ -51,6 +51,10 @@ pub struct PageNativePhaseProfile {
     pub dispatch_counts: [u64; 6],
     #[cfg(feature = "native-dispatch-counts")]
     pub helper_dispatch_histogram: Vec<[u64; 2]>,
+    #[cfg(feature = "native-dispatch-counts")]
+    pub constant_helper_dispatches: [u64; 7],
+    #[cfg(feature = "native-dispatch-counts")]
+    pub dispatch_routes: [u64; 14],
 }
 
 /// A guest-independent summary of one native source activation.
