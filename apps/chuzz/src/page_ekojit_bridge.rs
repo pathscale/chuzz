@@ -200,7 +200,7 @@ pub fn install(
     }
 }
 
-pub(super) fn install_worker_network(
+pub(super) async fn install_worker_network(
     document: &mut blitz_script_ekojit::EkojitDocument,
     config: crate::script_host::HostInstallContext,
     worker_url: &str,
@@ -222,7 +222,7 @@ pub(super) fn install_worker_network(
             Ok(())
         })
         .map_err(native_error)?;
-    crate::page_ekojit_network::install_worker(document, worker_url)
+    crate::page_ekojit_network::install_worker(document, worker_url).await
 }
 
 fn install_network_codecs(realm: &mut RealmHost<'_>) -> Result<(), NativeFailure> {

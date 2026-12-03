@@ -22,10 +22,26 @@
       const first = await Promise.all(workers.map((worker, index) => reply(worker, index)));
       if (!first.every((value, index) => value === index)) throw new Error("initial replies");
       result.textContent = "Eight workers ready";
-      const next = new Worker(source("self.onmessage = event => setTimeout(() => self.postMessage(event.data), 10);"));
-      workers.push(next);
-      if (await reply(next, "next") !== "next") throw new Error("next worker reply");
-      if (await reply(workers[0], "again") !== "again") throw new Error("existing worker reply");
+      const helpers = Array.from({ length: 48 }, (_, index) =>
+        `function add${index}(value) { return value + ${index}; }`).join("\n");
+      const classic = new Worker(source(helpers +
+        "\nself.onmessage = event => setTimeout(() => postMessage(add47(event.data)), 10);"));
+      workers.push(classic);
+      const dependency = source("export const offset = 1;");
+      const module = new Worker(source(`
+        import { offset } from ${JSON.stringify(dependency)};
+        ${helpers}
+        self.onmessage = event => postMessage(add47(event.data) + offset);
+      `), { type: "module" });
+      workers.push(module);
+      const replies = await Promise.all([
+        reply(workers[0], "again"),
+        reply(workers[1], "still ready"),
+        reply(classic, 1),
+        reply(module, 2),
+      ]);
+      if (replies[0] !== "again" || replies[1] !== "still ready") throw new Error("existing worker replies");
+      if (replies[2] !== 48 || replies[3] !== 50) throw new Error("startup replies");
       result.textContent = "Concurrent workers pass";
     } catch (error) {
       result.textContent = "Concurrent workers fail: " + result.textContent + ": " + error.message;

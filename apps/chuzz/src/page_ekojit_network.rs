@@ -484,22 +484,29 @@ const SOURCE: &str = r#"(function (g, workerBase) {
 })"#;
 
 pub(crate) fn install(document: &mut EkojitDocument) -> Result<(), String> {
-    install_source(document, format!("{SOURCE}(globalThis, null);"))
-}
-
-pub(crate) fn install_worker(document: &mut EkojitDocument, worker_url: &str) -> Result<(), String> {
-    let base = serde_json::to_string(worker_url).map_err(|error| error.to_string())?;
-    install_source(document, format!("{SOURCE}(globalThis, {base});"))
-}
-
-fn install_source(document: &mut EkojitDocument, source: String) -> Result<(), String> {
     document
-        .eval_source(Arc::new(PageSource {
-            text: Arc::from(source),
-            url: Arc::from("chuzz:page-bootstrap/network"),
-        }))
+        .eval_source(bootstrap_source("null"))
         .map(|_| ())
         .map_err(|error| format!("could not install Ekojit network bootstrap: {error}"))
+}
+
+pub(crate) async fn install_worker(
+    document: &mut EkojitDocument,
+    worker_url: &str,
+) -> Result<(), String> {
+    let base = serde_json::to_string(worker_url).map_err(|error| error.to_string())?;
+    document
+        .eval_source_async(bootstrap_source(&base))
+        .await
+        .map(|_| ())
+        .map_err(|error| format!("could not install Ekojit network bootstrap: {error}"))
+}
+
+fn bootstrap_source(base: &str) -> Arc<PageSource> {
+    Arc::new(PageSource {
+        text: Arc::from(format!("{SOURCE}(globalThis, {base});")),
+        url: Arc::from("chuzz:page-bootstrap/network"),
+    })
 }
 
 #[cfg(test)]
