@@ -247,8 +247,7 @@ impl WorkerScriptCache {
     }
 }
 
-// The native module graph loader uses the synchronous ScriptFetcher boundary for
-// the entry and its dependencies. A cache miss can occupy the owner lane.
+// The worker module graph uses the creator's provider and shared source cache.
 struct WorkerModuleScripts {
     cache: Arc<WorkerScriptCache>,
     net: Arc<NetProvider>,
@@ -259,6 +258,33 @@ impl blitz_script::ScriptFetcher for WorkerModuleScripts {
         nagoya::block_on(self.cache.load(&self.net, url))
             .map(|text| text.to_string())
             .map_err(blitz_script::FetchError::InvalidData)
+    }
+
+    fn fetch_module_source(
+        &self,
+        url: &Url,
+        _document_url: &Url,
+    ) -> Option<blitz_script::ScriptFetchFuture> {
+        // Keep file URL authorization and other schemes on fetch_for_document.
+        if !matches!(url.scheme(), "http" | "https" | "data") {
+            return None;
+        }
+        let cache = Arc::clone(&self.cache);
+        let net = Arc::clone(&self.net);
+        let url = url.clone();
+        Some(Box::pin(async move {
+            let source = cache
+                .load(&net, &url)
+                .await
+                .map_err(blitz_script::FetchError::InvalidData)?;
+            let limit = blitz_script::MAX_SCRIPT_BYTES;
+            if source.len() > limit {
+                return Err(blitz_script::FetchError::InvalidData(format!(
+                    "script source exceeds {limit} bytes"
+                )));
+            }
+            Ok(source.to_string())
+        }))
     }
 }
 
@@ -781,7 +807,9 @@ async fn run_worker(start: WorkerStart) {
         signal: abort,
         session_backing: None,
     };
-    if let Err(error) = crate::page_ekojit_bridge::install_worker_network(document, network, url.as_str()) {
+    if let Err(error) =
+        crate::page_ekojit_bridge::install_worker_network(document, network, url.as_str()).await
+    {
         return report(format!("worker network failed to start: {error}"));
     }
     let scope = Rc::new(WorkerScope {
@@ -818,7 +846,13 @@ async fn run_worker(start: WorkerStart) {
         quoted(&name),
         !module
     );
-    if let Err(error) = document.eval_source(Arc::new(PageSource { text: Arc::from(bootstrap), url: Arc::from("chuzz:worker-scope") })) {
+    if let Err(error) = document
+        .eval_source_async(Arc::new(PageSource {
+            text: Arc::from(bootstrap),
+            url: Arc::from("chuzz:worker-scope"),
+        }))
+        .await
+    {
         return report(format!("worker scope failed to start: {error}"));
     }
     let scoped = document.with_realm_host(|realm| {
@@ -841,9 +875,11 @@ async fn run_worker(start: WorkerStart) {
     if signal.terminated() {
         return;
     }
+    // Keep startup in this local task. Dropping it cancels pending compilation
+    // and fetches before WorkerCleanup disposes the owner document.
     if module {
         document.set_script_fetcher(WorkerModuleScripts { cache, net });
-        if let Err(error) = document.execute_scripts() {
+        if let Err(error) = document.execute_scripts_async().await {
             report(format!("{error}"));
         }
     } else {
@@ -853,7 +889,13 @@ async fn run_worker(start: WorkerStart) {
         }
         match source {
             Ok(text) => {
-                if let Err(error) = document.eval_source(Arc::new(PageSource { text, url: Arc::from(url.as_str()) })) {
+                if let Err(error) = document
+                    .eval_source_async(Arc::new(PageSource {
+                        text,
+                        url: Arc::from(url.as_str()),
+                    }))
+                    .await
+                {
                     report(format!("{error}"));
                     error_cursor = document.runtime_errors().last().map_or(error_cursor, |entry| entry.sequence);
                 }
