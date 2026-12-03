@@ -30,7 +30,7 @@ pub fn decode_body(bytes: &[u8]) -> String {
 }
 
 /// Decode a response body, reusing its allocation when possible.
-#[cfg(feature = "javascript")]
+#[cfg(any(feature = "gui", feature = "capture", feature = "javascript"))]
 pub(crate) fn decode_owned_body(bytes: blitz_traits::net::Bytes) -> String {
     if let Some(text) = decompress(&bytes) {
         return text;

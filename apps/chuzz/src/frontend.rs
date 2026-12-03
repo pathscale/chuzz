@@ -4,9 +4,18 @@ use crate::browser::Browser;
 
 include!(concat!(env!("OUT_DIR"), "/chuzz_embedded.rs"));
 
-fn decompress_asset(compressed: &[u8], expected_len: usize, label: &str) -> Result<String, String> {
+const IPC_GUARD: &str =
+    "if (!globalThis.__IZUMO__) { throw new Error('native IPC bridge is unavailable'); }\n";
+
+fn decompress_asset(
+    compressed: &[u8],
+    expected_len: usize,
+    label: &str,
+    prefix: &str,
+) -> Result<String, String> {
     let mut decoder = brotli::Decompressor::new(compressed, 4096);
-    let mut decoded = String::with_capacity(expected_len);
+    let mut decoded = String::with_capacity(prefix.len() + expected_len);
+    decoded.push_str(prefix);
     decoder
         .read_to_string(&mut decoded)
         .map_err(|error| format!("could not decompress embedded {label}: {error}"))?;
@@ -92,8 +101,13 @@ fn document_with_prelude(
     url: &str,
     prelude: Option<&str>,
 ) -> Result<crate::page_document::PageDocument, String> {
-    let css = decompress_asset(CHUZZ_CSS_BROTLI, CHUZZ_CSS_LEN, "CSS")?;
-    let javascript = decompress_asset(CHUZZ_JS_BROTLI, CHUZZ_JS_LEN, "JavaScript")?;
+    let css = decompress_asset(CHUZZ_CSS_BROTLI, CHUZZ_CSS_LEN, "CSS", "")?;
+    let prefix = if prelude.is_some() {
+        ""
+    } else {
+        IPC_GUARD
+    };
+    let javascript = decompress_asset(CHUZZ_JS_BROTLI, CHUZZ_JS_LEN, "JavaScript", prefix)?;
     let html = CHUZZ_SHELL_HTML
         .replacen(CHUZZ_CSS_MARKER, &css, 1)
         .replace(&format!("<script src=\"{CHUZZ_JS_URL}\"></script>"), "");
@@ -150,10 +164,7 @@ fn document_with_prelude(
         // Izumo installs IPC after the document factory returns and before its
         // first poll. Start the chrome after that installation so its client
         // selects the native bridge when it first imports the API module.
-        let startup = format!(
-            "if (!globalThis.__IZUMO__) {{ throw new Error('native IPC bridge is unavailable'); }}\n{javascript}"
-        );
-        document.defer_named_script(startup.into(), CHUZZ_JS_URL.into());
+        document.defer_named_script(javascript.into(), CHUZZ_JS_URL.into());
     }
     Ok(document)
 }
