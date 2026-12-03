@@ -729,6 +729,8 @@ impl PageRuntimeDriver for PageNativeDriver {
             #[cfg(feature = "native-dispatch-counts")]
             helper_dispatch_histogram: self.document.helper_dispatch_histogram(),
             #[cfg(feature = "native-dispatch-counts")]
+            builtin_dispatch_histogram: self.document.builtin_dispatch_histogram(),
+            #[cfg(feature = "native-dispatch-counts")]
             constant_helper_dispatches: telemetry.dispatch.constant_helper_dispatches,
             #[cfg(feature = "native-dispatch-counts")]
             dispatch_routes: [
