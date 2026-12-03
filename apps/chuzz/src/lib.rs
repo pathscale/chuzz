@@ -26,9 +26,8 @@ pub fn install_crypto_provider() {
         .install_default();
 }
 
-/// Configure the global allocator (rusty_alloc) for a long-running process: freed memory is purged
-/// back to the OS after 10 ms, which keeps resident memory flat. Opt-in in rusty_alloc's defaults;
-/// `RUSTY_ALLOC_PURGE_DELAY` in the environment still overrides it.
+/// Enable purging on eligible span frees. In rusty_alloc 2.4.1 a nonnegative
+/// delay enables synchronous purging. Live allocations remain resident.
 pub fn tune_allocator() {
     if let Some(purge_delay) = rusty_alloc::options::OPTION_NAMES
         .iter()
