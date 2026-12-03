@@ -2,8 +2,11 @@ use std::sync::Arc;
 
 use blitz_script_ekojit::{EkojitDocument, PageSource};
 
-const SOURCE: &str = r#"(function (g) {
+const SOURCE: &str = r#"(function (g, workerBase) {
   'use strict';
+  function requestBase() {
+    return workerBase === null ? (g.location && g.location.href || undefined) : workerBase;
+  }
   function eventTarget(target) {
     target._listeners = Object.create(null);
     target.addEventListener = function (type, callback) {
@@ -278,7 +281,7 @@ const SOURCE: &str = r#"(function (g) {
   function requestRecord(input, init) {
     init = init || {};
     var url = input && typeof input === 'object' && input.url !== undefined ? input.url : String(input);
-    url = new URL(url, g.location && g.location.href || undefined).href;
+    url = new URL(url, requestBase()).href;
     var headers = new Headers(init.headers || (input && input.headers));
     var body = init.body === undefined ? input && input._body : init.body, bodyBytes = null;
     if (body != null) {
@@ -299,7 +302,7 @@ const SOURCE: &str = r#"(function (g) {
   }
   Response.json = function (value, init) { init = init || {}; var headers = new Headers(init.headers); if (!headers.has('content-type')) headers.set('content-type', 'application/json'); return new Response(JSON.stringify(value), { status: init.status, statusText: init.statusText, headers: headers }); };
   Response.error = function () { var response = new Response(null, { status: 0 }); response.type = 'error'; response.ok = false; return response; };
-  Response.redirect = function (url, status) { if ([301, 302, 303, 307, 308].indexOf(status || 302) < 0) throw new RangeError('Invalid redirect status'); var response = new Response(null, { status: status || 302, headers: { location: new URL(url, g.location.href).href } }); response.type = 'opaqueredirect'; return response; };
+  Response.redirect = function (url, status) { if ([301, 302, 303, 307, 308].indexOf(status || 302) < 0) throw new RangeError('Invalid redirect status'); var response = new Response(null, { status: status || 302, headers: { location: new URL(url, requestBase()).href } }); response.type = 'opaqueredirect'; return response; };
   g.Headers = Headers; g.Request = Request; g.Response = Response;
   if (typeof __chuzzNetAsync === 'function') {
     g.fetch = function (input, init) {
@@ -381,7 +384,7 @@ const SOURCE: &str = r#"(function (g) {
   }
   XMLHttpRequest.UNSENT = 0; XMLHttpRequest.OPENED = 1; XMLHttpRequest.HEADERS_RECEIVED = 2; XMLHttpRequest.LOADING = 3; XMLHttpRequest.DONE = 4;
   XMLHttpRequest.prototype.open = function (method, url, async) {
-    this._method = String(method).toUpperCase(); this._url = new URL(String(url), g.location && g.location.href || undefined).href;
+    this._method = String(method).toUpperCase(); this._url = new URL(String(url), requestBase()).href;
     this._async = async !== false; this._sent = false; this._sequence += 1;
     this.status = 0; this.statusText = ''; this.response = null; this.responseText = ''; this.responseURL = '';
     this._headers = new Headers(); this._responseHeaders = new Headers();
@@ -478,12 +481,21 @@ const SOURCE: &str = r#"(function (g) {
     this.readyState = 0;
   };
   g.XMLHttpRequest = XMLHttpRequest;
-})(globalThis);"#;
+})"#;
 
 pub(crate) fn install(document: &mut EkojitDocument) -> Result<(), String> {
+    install_source(document, format!("{SOURCE}(globalThis, null);"))
+}
+
+pub(crate) fn install_worker(document: &mut EkojitDocument, worker_url: &str) -> Result<(), String> {
+    let base = serde_json::to_string(worker_url).map_err(|error| error.to_string())?;
+    install_source(document, format!("{SOURCE}(globalThis, {base});"))
+}
+
+fn install_source(document: &mut EkojitDocument, source: String) -> Result<(), String> {
     document
         .eval_source(Arc::new(PageSource {
-            text: Arc::from(SOURCE),
+            text: Arc::from(source),
             url: Arc::from("chuzz:page-bootstrap/network"),
         }))
         .map(|_| ())

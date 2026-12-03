@@ -205,6 +205,7 @@ pub fn install(
 pub(super) fn install_worker_network(
     document: &mut blitz_script_ekojit::EkojitDocument,
     config: crate::script_host::HostInstallContext,
+    worker_url: &str,
 ) -> Result<(), String> {
     let host = ChuzzPageRuntimeHost::new_worker_network_host(config)
         .map_err(|error| native_error(host_error(error)))?;
@@ -223,7 +224,7 @@ pub(super) fn install_worker_network(
             Ok(())
         })
         .map_err(native_error)?;
-    crate::page_ekojit_network::install(document)
+    crate::page_ekojit_network::install_worker(document, worker_url)
 }
 
 fn install_network_codecs(realm: &mut RealmHost<'_>) -> Result<(), NativeFailure> {
