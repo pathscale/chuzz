@@ -46,7 +46,7 @@ pub(super) struct PageNativeDriver {
 
 struct PageScriptFetcher(crate::net_bridge::NetworkHost);
 
-async fn fetch_classic_script(
+async fn fetch_document_script(
     network: &crate::net_bridge::NetworkHost,
     url: &url::Url,
 ) -> Result<String, blitz_script::FetchError> {
@@ -80,7 +80,7 @@ async fn fetch_classic_script(
 impl blitz_script::ScriptFetcher for PageScriptFetcher {
     fn fetch(&self, url: &url::Url) -> Result<String, blitz_script::FetchError> {
         poll_phase("script.fetch", || {
-            nagoya::block_on(fetch_classic_script(&self.0, url))
+            nagoya::block_on(fetch_document_script(&self.0, url))
         })
     }
 
@@ -89,12 +89,15 @@ impl blitz_script::ScriptFetcher for PageScriptFetcher {
         url: &url::Url,
         _document_url: Option<&url::Url>,
     ) -> Option<blitz_script::ScriptFetchFuture> {
-        if !matches!(url.scheme(), "http" | "https") {
-            return None;
-        }
-        let network = self.0.clone();
-        let url = url.clone();
-        Some(Box::pin(async move { fetch_classic_script(&network, &url).await }))
+        self.owned_http_script_fetch(url)
+    }
+
+    fn fetch_module_source(
+        &self,
+        url: &url::Url,
+        _document_url: &url::Url,
+    ) -> Option<blitz_script::ScriptFetchFuture> {
+        self.owned_http_script_fetch(url)
     }
 
     fn fetch_for_document(
@@ -107,6 +110,17 @@ impl blitz_script::ScriptFetcher for PageScriptFetcher {
         } else {
             blitz_script::DefaultScriptFetcher.fetch_for_document(url, document)
         }
+    }
+}
+
+impl PageScriptFetcher {
+    fn owned_http_script_fetch(&self, url: &url::Url) -> Option<blitz_script::ScriptFetchFuture> {
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        let network = self.0.clone();
+        let url = url.clone();
+        Some(Box::pin(async move { fetch_document_script(&network, &url).await }))
     }
 }
 
