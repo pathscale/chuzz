@@ -1,5 +1,6 @@
 //! The page and its local control socket share one process and nagoya tasks.
 
+use std::cell::RefCell;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::{
@@ -9,7 +10,7 @@ use std::os::unix::{
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use blitz_control_protocol::latest::{Flag, Latest};
 use blitz_control_protocol::server::ControlBridgeRequest;
@@ -384,7 +385,7 @@ async fn connection(work: Arc<ConnectionWork>) -> Arc<ConnectionWork> {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Operation {
     Load,
-    Poll,
+    Poll(&'static str, u64),
     Resolve,
     Action,
     Storage,
@@ -395,7 +396,41 @@ struct Deadline {
     done: Arc<Flag>,
     operation: Operation,
     duration: Duration,
+    poll_trace: Option<PollTrace>,
 }
+
+struct PollTrace {
+    start: Instant,
+    phase: Mutex<&'static str>,
+}
+
+thread_local! {
+    static ACTIVE_POLL: RefCell<Option<Arc<Deadline>>> = const { RefCell::new(None) };
+}
+
+// Keep the active phase available to the watchdog without logging on the page thread.
+pub(crate) fn poll_phase<T>(phase: &'static str, run: impl FnOnce() -> T) -> T {
+    struct Restore<'a>(&'a Mutex<&'static str>, &'static str);
+
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut phase) = self.0.lock() {
+                *phase = self.1;
+            }
+        }
+    }
+
+    let active = ACTIVE_POLL.with_borrow(Clone::clone);
+    let _restore = active
+        .as_ref()
+        .and_then(|work| work.poll_trace.as_ref())
+        .and_then(|trace| {
+            let previous = std::mem::replace(&mut *trace.phase.lock().ok()?, phase);
+            Some(Restore(&trace.phase, previous))
+        });
+    run()
+}
+
 pub(super) struct OperationGuard {
     work: Arc<Deadline>,
 }
@@ -403,6 +438,9 @@ pub(super) struct OperationGuard {
 impl Drop for OperationGuard {
     fn drop(&mut self) {
         self.work.done.raise();
+        if self.work.poll_trace.is_some() {
+            ACTIVE_POLL.with_borrow_mut(|active| *active = None);
+        }
     }
 }
 
@@ -413,28 +451,56 @@ pub(super) fn operation(operation: Operation) -> OperationGuard {
             .and_then(|secs| secs.parse::<u64>().ok())
             .map_or(Duration::from_secs(60), |secs| Duration::from_secs(secs.max(60) * 2)),
         // CHUZZ_ACTIVATION_SECS (shared with the script runtime) lengthens this for heavy pages.
-        Operation::Poll | Operation::Resolve | Operation::Action => std::env::var("CHUZZ_ACTIVATION_SECS")
-            .ok()
-            .and_then(|secs| secs.parse::<u64>().ok())
-            .map_or(Duration::from_secs(15), Duration::from_secs),
+        Operation::Poll(..) | Operation::Resolve | Operation::Action => {
+            std::env::var("CHUZZ_ACTIVATION_SECS")
+                .ok()
+                .and_then(|secs| secs.parse::<u64>().ok())
+                .map_or(Duration::from_secs(15), Duration::from_secs)
+        }
         Operation::Storage => Duration::from_secs(2),
         Operation::Request => Duration::from_secs(10),
+    };
+    let poll_trace = match operation {
+        Operation::Poll(_, id) if id != 0 => Some(PollTrace {
+            start: Instant::now(),
+            phase: Mutex::new("runtime"),
+        }),
+        _ => None,
     };
     let work = Arc::new(Deadline {
         done: Flag::new(),
         operation,
         duration,
+        poll_trace,
     });
+    if work.poll_trace.is_some() {
+        ACTIVE_POLL.with_borrow_mut(|active| *active = Some(Arc::clone(&work)));
+    }
     drop(nagoya::spawn(deadline(Arc::clone(&work))));
     OperationGuard { work }
 }
 
 async fn deadline(work: Arc<Deadline>) -> Arc<Deadline> {
+    let arm_delay = work.poll_trace.as_ref().map(|trace| trace.start.elapsed());
     if nagoya::timeout(work.duration, work.done.raised())
         .await
         .is_err()
     {
-        eprintln!("chuzz: page-execution-deadline: {:?}", work.operation);
+        if let Operation::Poll(site, id) = work.operation {
+            if let (Some(trace), Some(arm_delay)) = (&work.poll_trace, arm_delay) {
+                let phase = trace.phase.try_lock().map_or("transition", |phase| *phase);
+                eprintln!(
+                    "chuzz: page-execution-deadline: Poll site={site} id={id} phase={phase} elapsed_ms={} watchdog_arm_ms={} budget_ms={}",
+                    trace.start.elapsed().as_millis(),
+                    arm_delay.as_millis(),
+                    work.duration.as_millis(),
+                );
+            } else {
+                eprintln!("chuzz: page-execution-deadline: Poll");
+            }
+        } else {
+            eprintln!("chuzz: page-execution-deadline: {:?}", work.operation);
+        }
         std::process::exit(124);
     }
     work

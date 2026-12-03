@@ -95,7 +95,9 @@ pub(super) fn read_image(
 
     // All preceding GPU and image work stays on the ordered Nagoya worker.
     // No DOM borrow crosses this wait, and no page jobs run reentrantly.
-    Ok(completion.wait())
+    Ok(crate::page_document::poll_phase("canvas.readback", || {
+        completion.wait()
+    }))
 }
 
 const CAPTURE_WAIT: Duration = Duration::from_secs(8);

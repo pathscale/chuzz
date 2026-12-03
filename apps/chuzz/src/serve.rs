@@ -77,6 +77,7 @@ mod page_control;
 mod shadow_inspect;
 #[path = "single_process_control.rs"]
 mod supervisor;
+pub(crate) use supervisor::poll_phase;
 
 fn reactor_defect(name: &str) -> bool {
     cfg!(feature = "reactor-witness")
@@ -1086,8 +1087,9 @@ fn settle_immediate(
             break;
         }
         let progressed = {
-            let _span = SchedulerSpan::new("poll.settle", 0);
-            let _turn = supervisor::operation(supervisor::Operation::Poll);
+            let id = scheduler_id();
+            let _span = SchedulerSpan::new("poll.settle", id);
+            let _turn = supervisor::operation(supervisor::Operation::Poll("settle", id));
             // Settle the action's immediate checkpoint and DOM. Starting a
             // timer here can start an unrelated mesh build or animation while
             // the caller is waiting for its action acknowledgement. Timers run
@@ -1169,8 +1171,9 @@ fn tick_document(document: &mut PageDocument, clock: &std::time::Instant) -> boo
     // the native hang guard for a runaway runtime call.
     let poll_started = std::time::Instant::now();
     let progressed = {
-        let _span = SchedulerSpan::new("poll.tick", 0);
-        let _turn = supervisor::operation(supervisor::Operation::Poll);
+        let id = scheduler_id();
+        let _span = SchedulerSpan::new("poll.tick", id);
+        let _turn = supervisor::operation(supervisor::Operation::Poll("tick", id));
         document.poll(Some(supervisor::task_context()))
     };
     let poll_elapsed = poll_started.elapsed();

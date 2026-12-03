@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::task::Context;
 #[path = "serve_supervisor.rs"]
 mod transport;
+pub(crate) use transport::poll_phase;
 
 pub(super) fn start_worker(sender: page_control::Sender, lookup_bridge: bool) -> Result<(), String> {
     transport::start_worker(sender, lookup_bridge)
@@ -35,7 +36,7 @@ pub(super) fn network_wake() -> Arc<NetworkWake> {
 #[derive(Clone, Copy)]
 pub(super) enum Operation {
     Load,
-    Poll,
+    Poll(&'static str, u64),
     Resolve,
     Action,
     Storage,
@@ -47,7 +48,7 @@ pub(super) struct OperationGuard {
 pub(super) fn operation(operation: Operation) -> OperationGuard {
     let operation = match operation {
         Operation::Load => transport::Operation::Load,
-        Operation::Poll => transport::Operation::Poll,
+        Operation::Poll(site, id) => transport::Operation::Poll(site, id),
         Operation::Resolve => transport::Operation::Resolve,
         Operation::Action => transport::Operation::Action,
         Operation::Storage => transport::Operation::Storage,
