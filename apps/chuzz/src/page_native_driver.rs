@@ -145,15 +145,22 @@ pub(super) fn default_page_runtime_factory(
     })
     .map_err(|error| format!("could not install native page frame sink: {error}"))?;
     let host = Rc::new(RefCell::new(host));
-    let mut document = EkojitDocument::from_html(html, config, NativePageDefect::None)
-        .map_err(|error| error.to_string())?;
+    let mut document = {
+        let _profile =
+            crate::profile::scope(crate::profile::Kind::Load, "rust.page.native_construct");
+        EkojitDocument::from_html(html, config, NativePageDefect::None)
+            .map_err(|error| error.to_string())?
+    };
     document
         .set_initial_script_budget(std::time::Duration::from_secs(60))
         .map_err(|error| format!("could not set native page initial script budget: {error}"))?;
-    crate::page_ekojit_bridge::install(&mut document, Rc::clone(&host))?;
-    crate::page_ekojit_bootstrap::install(&mut document)?;
-    crate::page_ekojit_compat::install(&mut document)?;
-    install_native_canvas_handles(&mut document)?;
+    {
+        let _profile = crate::profile::scope(crate::profile::Kind::Load, "rust.page.bootstrap");
+        crate::page_ekojit_bridge::install(&mut document, Rc::clone(&host))?;
+        crate::page_ekojit_bootstrap::install(&mut document)?;
+        crate::page_ekojit_compat::install(&mut document)?;
+        install_native_canvas_handles(&mut document)?;
+    }
     document.set_script_fetcher(fetcher);
     Ok(Box::new(PageNativeDriver {
         document,
