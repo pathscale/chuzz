@@ -1,4 +1,4 @@
-use super::buffer::map_read;
+use super::buffer::map_read_with;
 use super::resources::{ALLOCATION_LIMIT, checked, decode};
 use super::*;
 use blitz_dom::node::RasterImageData;
@@ -244,36 +244,38 @@ impl DeviceConnection {
             Arc::new(buffer)
         })
         .await?;
-        let readback = map_read(&self.device, Arc::clone(&buffer), 0..bytes).await?;
-        buffer.unmap();
-        texture.destroy();
-
-        let mut rgba = Vec::with_capacity(row as usize * height as usize);
-        let bgra = configuration.format == "bgra8unorm";
-        for source in readback.chunks_exact(padded as usize) {
-            for pixel in source[..row as usize].as_chunks::<4>().0 {
-                let mut pixel = [pixel[0], pixel[1], pixel[2], pixel[3]];
-                if bgra {
-                    pixel.swap(0, 2);
-                }
-                if configuration.alpha_mode == "opaque" {
-                    pixel[3] = 255;
-                } else {
-                    // Blitz raster images contain straight RGBA. WebGPU's
-                    // premultiplied canvas storage must be converted once.
-                    let alpha = u32::from(pixel[3]);
-                    if alpha == 0 {
-                        pixel[..3].fill(0);
-                    } else if alpha < 255 {
-                        for channel in &mut pixel[..3] {
-                            *channel =
-                                ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+        let rgba = map_read_with(&self.device, Arc::clone(&buffer), 0..bytes, |readback| {
+            let mut rgba = Vec::with_capacity(row as usize * height as usize);
+            let bgra = configuration.format == "bgra8unorm";
+            for source in readback.chunks_exact(padded as usize) {
+                for pixel in source[..row as usize].as_chunks::<4>().0 {
+                    let mut pixel = [pixel[0], pixel[1], pixel[2], pixel[3]];
+                    if bgra {
+                        pixel.swap(0, 2);
+                    }
+                    if configuration.alpha_mode == "opaque" {
+                        pixel[3] = 255;
+                    } else {
+                        // Blitz raster images contain straight RGBA. WebGPU's
+                        // premultiplied canvas storage must be converted once.
+                        let alpha = u32::from(pixel[3]);
+                        if alpha == 0 {
+                            pixel[..3].fill(0);
+                        } else if alpha < 255 {
+                            for channel in &mut pixel[..3] {
+                                *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha)
+                                    .min(255) as u8;
+                            }
                         }
                     }
+                    rgba.extend_from_slice(&pixel);
                 }
-                rgba.extend_from_slice(&pixel);
             }
-        }
+            rgba
+        })
+        .await?;
+        buffer.unmap();
+        texture.destroy();
         self.publish_frame(Frame {
             canvas: present.canvas,
             generation: present.generation,

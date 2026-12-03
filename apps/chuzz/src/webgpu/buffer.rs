@@ -75,6 +75,15 @@ pub(super) async fn map_read(
     buffer: Arc<wgpu::Buffer>,
     range: Range<u64>,
 ) -> Result<Vec<u8>, GpuError> {
+    map_read_with(device, buffer, range, |bytes| bytes.to_vec()).await
+}
+
+pub(super) async fn map_read_with<T>(
+    device: &wgpu::Device,
+    buffer: Arc<wgpu::Buffer>,
+    range: Range<u64>,
+    read: impl FnOnce(&[u8]) -> T,
+) -> Result<T, GpuError> {
     let mut lease = MappingLease {
         buffer: Arc::clone(&buffer),
         active: true,
@@ -102,9 +111,12 @@ pub(super) async fn map_read(
     .await
     .map_err(|_| GpuError::internal("GPUBuffer.mapAsync timed out in chuzz"))?;
     completed?;
-    let bytes = buffer.get_mapped_range(range).to_vec();
+    let output = {
+        let mapped = buffer.get_mapped_range(range);
+        read(&mapped)
+    };
     lease.active = false;
-    Ok(bytes)
+    Ok(output)
 }
 
 impl DeviceConnection {
