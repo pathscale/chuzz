@@ -909,6 +909,7 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
         if (!device || !device.__gpuHandle) { throw new TypeError('GPUCanvasConfiguration.device is required'); }
         var dimensions = canvasBufferSize(canvas, context), width = dimensions[0], height = dimensions[1];
         if (!Number.isFinite(width) || !Number.isFinite(height) || width < 0 || height < 0) { throw new TypeError('invalid canvas drawing buffer size'); }
+        context.__chuzzCurrentTexture = null;
         context.__chuzzDevice = device; context.__chuzzGeneration = (context.__chuzzGeneration || 0) + 1;
         context.__chuzzConfiguration = { device: device, format: configuration.format || gpu.getPreferredCanvasFormat(), usage: configuration.usage == null ? GPUTextureUsage.RENDER_ATTACHMENT : configuration.usage, alphaMode: configuration.alphaMode || 'premultiplied', viewFormats: configuration.viewFormats || [] };
         gpuCommand(device.__gpuHandle, 'configure', context.__chuzzCanvasHandle, { generation: context.__chuzzGeneration, format: context.__chuzzConfiguration.format, usage: context.__chuzzConfiguration.usage, alphaMode: context.__chuzzConfiguration.alphaMode, viewFormats: context.__chuzzConfiguration.viewFormats, width: width, height: height }, true);
@@ -921,16 +922,26 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
         context.__chuzzDevice = null; context.__chuzzConfiguration = null; context.__chuzzCurrentTexture = null;
       };
       context.getConfiguration = function () { return context.__chuzzConfiguration || null; };
+      var currentWidth, currentHeight;
       context.getCurrentTexture = function () {
         var device = context.__chuzzDevice, config = context.__chuzzConfiguration;
         if (!device || !config) { throw new TypeError('GPUCanvasContext is not configured'); }
-        var dimensions = canvasBufferSize(canvas, context), textureId = gpuHandles++, width = dimensions[0], height = dimensions[1];
+        var dimensions = canvasBufferSize(canvas, context), width = dimensions[0], height = dimensions[1];
         if (!Number.isFinite(width) || !Number.isFinite(height) || width < 0 || height < 0) { throw new TypeError('invalid canvas drawing buffer size'); }
+        var args = { canvas: context.__chuzzCanvasHandle, generation: context.__chuzzGeneration, width: width, height: height };
+        var current = context.__chuzzCurrentTexture;
+        if (current && width === currentWidth && height === currentHeight) {
+          args.reuse = true;
+          gpuCommand(device.__gpuHandle, 'currentTexture', current.__gpuHandle, args, true);
+          return current;
+        }
+        var textureId = gpuHandles++;
         var texture = gpuObject('GPUTexture', device.__gpuHandle, textureId, {}); texture.width = width; texture.height = height; texture.format = config.format; texture.usage = config.usage;
         texture.createView = function (descriptor) { var viewId = gpuHandles++; gpuCommand(device.__gpuHandle, 'createView', viewId, { texture: textureId, descriptor: viewDescriptor(descriptor) }, true); return gpuObject('GPUTextureView', device.__gpuHandle, viewId, {}); };
         texture.destroy = function () {};
-        gpuCommand(device.__gpuHandle, 'currentTexture', textureId, { canvas: context.__chuzzCanvasHandle, generation: context.__chuzzGeneration, width: width, height: height }, true);
+        gpuCommand(device.__gpuHandle, 'currentTexture', textureId, args, true);
         context.__chuzzCurrentTexture = texture;
+        currentWidth = width; currentHeight = height;
         return texture;
       };
       return context;

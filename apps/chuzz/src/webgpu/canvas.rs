@@ -22,6 +22,8 @@ struct Current {
     generation: u64,
     width: u32,
     height: u32,
+    #[serde(default)]
+    reuse: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -146,6 +148,15 @@ impl DeviceConnection {
             .ok_or_else(|| GpuError::validation("GPUCanvasContext is not configured"))?;
         if current.width != configuration.width || current.height != configuration.height {
             return Err(GpuError::validation("canvas drawing buffer was resized"));
+        }
+        if current.reuse
+            && self
+                .resources()
+                .textures
+                .get(&handle)
+                .is_some_and(|entry| entry.canvas == Some((current.canvas, current.generation)))
+        {
+            return Ok(Value::Null);
         }
         self.create_texture_options(
             handle,

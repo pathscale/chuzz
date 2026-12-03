@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>WebGPU current texture QA</title></head>
+<body>
+  <h1>WebGPU current texture QA</h1>
+  <button id="run" type="button">Run checks</button>
+  <p id="result" role="status">Waiting</p>
+  <canvas id="frame" width="8" height="8"></canvas>
+  <script type="module">
+    function assert(value, message) { if (!value) throw new Error(message); }
+    document.getElementById("run").onclick = async () => {
+      const result = document.getElementById("result");
+      const canvas = document.getElementById("frame");
+      let device;
+      try {
+        const adapter = await navigator.gpu.requestAdapter();
+        assert(adapter, "no WebGPU adapter");
+        device = await adapter.requestDevice();
+        const context = canvas.getContext("webgpu");
+        const config = { device, format: navigator.gpu.getPreferredCanvasFormat() };
+        async function validation(action, message) {
+          device.pushErrorScope("validation");
+          action();
+          const error = await device.popErrorScope();
+          assert(message ? error instanceof GPUValidationError &&
+            error.message.includes(message) : error === null,
+            "expected " + (message || "no validation error") + ", got " + error?.message);
+        }
+        function unconfigured() {
+          try { context.getCurrentTexture(); } catch (error) {
+            assert(error instanceof TypeError, "expected unconfigured TypeError");
+            return;
+          }
+          throw new Error("unconfigured acquisition succeeded");
+        }
+        function textures() {
+          return __chuzzGpuInspect().resources.filter(
+            resource => resource.label === "chuzz canvas current texture");
+        }
+
+        unconfigured();
+        let first;
+        await validation(() => {
+          context.configure(config);
+          first = context.getCurrentTexture();
+          assert(context.getCurrentTexture() === first, "first texture identity");
+          first.destroy();
+          assert(context.getCurrentTexture() === first, "canvas destroy is a no-op");
+          first.createView();
+        });
+        const live = textures();
+        assert(live.length === 1 && live[0].handle === first.__gpuHandle,
+          "expected exactly one native canvas texture");
+        await validation(() => device.queue.submit([]));
+        assert(textures().length === 0, "present must consume the native texture");
+        await validation(() => first.createView(), "invalid or destroyed GPUTexture");
+
+        let second;
+        await validation(() => {
+          second = context.getCurrentTexture();
+          assert(second !== first && context.getCurrentTexture() === second,
+            "new presentation lifetime");
+        });
+        canvas.width = 12;
+        await validation(() => context.getCurrentTexture(), "drawing buffer was resized");
+        await validation(() => context.getCurrentTexture(), "drawing buffer was resized");
+        await validation(() => {
+          context.configure(config);
+          const resized = context.getCurrentTexture();
+          assert(resized !== second && resized.width === 12 &&
+            context.getCurrentTexture() === resized, "resized texture identity");
+          context.configure(config);
+          assert(context.getCurrentTexture() !== resized, "same-size reconfigure");
+        });
+        assert(textures().length === 1, "configure must release earlier textures");
+
+        await validation(() => context.unconfigure());
+        unconfigured();
+        assert(textures().length === 0, "unconfigure must release the texture");
+        await validation(() => context.configure({ ...config, format: "depth24plus" }),
+          "GPUCanvasConfiguration.format");
+        await validation(() => context.getCurrentTexture(), "GPUCanvasContext is not configured");
+        await validation(() => context.getCurrentTexture(), "GPUCanvasContext is not configured");
+
+        await validation(() => {
+          context.configure(config);
+          context.getCurrentTexture();
+        });
+        device.destroy();
+        await validation(() => context.getCurrentTexture(), "GPUDevice is lost or destroyed");
+        result.textContent = "READY: WebGPU current texture PASS";
+      } catch (error) {
+        result.textContent = "FAIL: " + error.message;
+      } finally {
+        device?.destroy();
+      }
+    };
+  </script>
+</body>
+</html>

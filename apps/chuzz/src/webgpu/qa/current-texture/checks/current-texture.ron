@@ -1,0 +1,8 @@
+[
+    (
+        id: "webgpu-current-texture-lifetime", group: "webgpu",
+        what: "a presentation lifetime shares one live canvas texture and preserves validation",
+        click: Some("#run"), subject: "READY: WebGPU current texture PASS",
+        expect: PaintsNamed, outcome_timeout_ms: 5000,
+    ),
+]
