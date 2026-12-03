@@ -448,6 +448,7 @@ pub(crate) async fn load_for_headless_control(
     prelude: &str,
     viewport: Option<blitz_traits::shell::Viewport>,
     navigation_provider: Option<Arc<dyn blitz_traits::navigation::NavigationProvider>>,
+    native_profile: bool,
 ) -> Result<CapturedDocument, Box<dyn std::error::Error>> {
     load_headless(
         request,
@@ -455,7 +456,7 @@ pub(crate) async fn load_for_headless_control(
         prelude,
         viewport,
         navigation_provider,
-        HeadlessLoadMode::LiveControl,
+        HeadlessLoadMode::LiveControl { native_profile },
     )
     .await
 }
@@ -464,7 +465,7 @@ pub(crate) async fn load_for_headless_control(
 enum HeadlessLoadMode {
     Capture,
     #[cfg(feature = "javascript")]
-    LiveControl,
+    LiveControl { native_profile: bool },
 }
 
 #[cfg(feature = "capture")]
@@ -564,6 +565,9 @@ async fn load_headless(
             host_config,
         )
         .map_err(std::io::Error::other)?;
+        if matches!(mode, HeadlessLoadMode::LiveControl { native_profile: true }) {
+            document.enable_native_profiling();
+        }
         // Install host navigation before the prelude or page scripts can request it.
         if let Some(navigation_provider) = navigation_provider {
             document
@@ -583,7 +587,7 @@ async fn load_headless(
         if let Err(error) = document.execute_scripts() {
             eprintln!("page script error: {error}");
         }
-        if matches!(mode, HeadlessLoadMode::LiveControl) {
+        if matches!(mode, HeadlessLoadMode::LiveControl { .. }) {
             return Ok(CapturedDocument::Script(Box::new(document)));
         }
 

@@ -37,6 +37,16 @@ pub struct PageNativeMetrics {
     pub receipts: Vec<PageNativeReceipt>,
 }
 
+/// Cumulative numeric counters and exclusive timings for an opted-in realm.
+#[cfg(feature = "capture")]
+pub struct PageNativePhaseProfile {
+    pub compilations: u64,
+    pub native_entries: u64,
+    pub resource_checks: u64,
+    pub counts: [u64; 3],
+    pub exclusive_ns: [u64; 9],
+}
+
 /// A guest-independent summary of one native source activation.
 #[derive(Clone, Debug)]
 pub struct PageNativeReceipt {
@@ -91,6 +101,14 @@ pub trait PageRuntimeDriver:
     }
 
     fn native_metrics(&self) -> Option<PageNativeMetrics> {
+        None
+    }
+
+    #[cfg(feature = "capture")]
+    fn enable_native_profiling(&mut self) {}
+
+    #[cfg(feature = "capture")]
+    fn native_phase_profile(&self) -> Option<PageNativePhaseProfile> {
         None
     }
 
@@ -277,6 +295,16 @@ impl PageDocument {
 
     pub fn native_metrics(&self) -> Option<PageNativeMetrics> {
         self.driver.native_metrics()
+    }
+
+    #[cfg(feature = "capture")]
+    pub(crate) fn enable_native_profiling(&mut self) {
+        self.driver.enable_native_profiling();
+    }
+
+    #[cfg(feature = "capture")]
+    pub(crate) fn native_phase_profile(&self) -> Option<PageNativePhaseProfile> {
+        self.driver.native_phase_profile()
     }
 
     /// The terminal failure of this document's script realm, or `None` while

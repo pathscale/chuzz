@@ -21,6 +21,8 @@ use blitz_traits::events::{BlitzPointerEvent, DomEvent, UiEvent};
 #[cfg(feature = "gui")]
 use url::Url;
 
+#[cfg(feature = "capture")]
+use crate::page_document::PageNativePhaseProfile;
 use crate::page_document::{
     PageDiagnosticBatch, PageNativeMetrics, PageNativeReceipt, PageRuntimeDriver, poll_phase,
 };
@@ -34,6 +36,8 @@ pub(super) struct PageNativeDriver {
     pending_frames: Rc<RefCell<Vec<HostFrame>>>,
     frame_revision: u64,
     budget_diagnostic: RefCell<Option<DiagnosticEntry>>,
+    #[cfg(feature = "capture")]
+    native_profiling: bool,
     #[cfg(feature = "gui")]
     poll_hooks: Vec<izumo::DocumentPollHook>,
     #[cfg(feature = "gui")]
@@ -42,34 +46,55 @@ pub(super) struct PageNativeDriver {
 
 struct PageScriptFetcher(crate::net_bridge::NetworkHost);
 
+async fn fetch_classic_script(
+    network: &crate::net_bridge::NetworkHost,
+    url: &url::Url,
+) -> Result<String, blitz_script::FetchError> {
+    use blitz_script::{FetchError, MAX_SCRIPT_BYTES};
+    let reply = network
+        .perform(crate::net_bridge::NetRequest {
+            id: 0,
+            url: url.to_string(),
+            method: String::from("GET"),
+            headers: Vec::new(),
+            body: None,
+            credentials: String::from("same-origin"),
+            no_cors_destination: Some("script"),
+        })
+        .await
+        .map_err(|error| FetchError::InvalidData(error.to_string()))?;
+    if !(200..300).contains(&reply.status) {
+        return Err(FetchError::InvalidData(format!(
+            "script request returned status {}",
+            reply.status
+        )));
+    }
+    if reply.bytes.len() > MAX_SCRIPT_BYTES {
+        return Err(FetchError::InvalidData(String::from(
+            "script exceeds source byte limit",
+        )));
+    }
+    String::from_utf8(reply.bytes).map_err(|error| FetchError::InvalidData(error.to_string()))
+}
+
 impl blitz_script::ScriptFetcher for PageScriptFetcher {
     fn fetch(&self, url: &url::Url) -> Result<String, blitz_script::FetchError> {
-        use blitz_script::FetchError;
-        let reply = poll_phase("script.fetch", || {
-            nagoya::block_on(self.0.perform(crate::net_bridge::NetRequest {
-                id: 0,
-                url: url.to_string(),
-                method: String::from("GET"),
-                headers: Vec::new(),
-                body: None,
-                credentials: String::from("same-origin"),
-                // A classic script without crossorigin loads in no-cors mode.
-                no_cors_destination: Some("script"),
-            }))
+        poll_phase("script.fetch", || {
+            nagoya::block_on(fetch_classic_script(&self.0, url))
         })
-        .map_err(|error| FetchError::InvalidData(error.to_string()))?;
-        if !(200..300).contains(&reply.status) {
-            return Err(FetchError::InvalidData(format!(
-                "script request returned status {}",
-                reply.status
-            )));
+    }
+
+    fn fetch_dynamic_classic(
+        &self,
+        url: &url::Url,
+        _document_url: Option<&url::Url>,
+    ) -> Option<blitz_script::ScriptFetchFuture> {
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
         }
-        if reply.bytes.len() > 16 * 1024 * 1024 {
-            return Err(FetchError::InvalidData(String::from(
-                "script exceeds source byte limit",
-            )));
-        }
-        String::from_utf8(reply.bytes).map_err(|error| FetchError::InvalidData(error.to_string()))
+        let network = self.0.clone();
+        let url = url.clone();
+        Some(Box::pin(async move { fetch_classic_script(&network, &url).await }))
     }
 
     fn fetch_for_document(
@@ -122,6 +147,8 @@ pub(super) fn default_page_runtime_factory(
         pending_frames,
         frame_revision: 0,
         budget_diagnostic: RefCell::new(None),
+        #[cfg(feature = "capture")]
+        native_profiling: false,
         #[cfg(feature = "gui")]
         poll_hooks: Vec::new(),
         #[cfg(feature = "gui")]
@@ -646,6 +673,28 @@ impl PageRuntimeDriver for PageNativeDriver {
             compilations,
             native_entries,
             receipts,
+        })
+    }
+
+    #[cfg(feature = "capture")]
+    fn enable_native_profiling(&mut self) {
+        self.document.enable_native_profiling();
+        self.native_profiling = true;
+    }
+
+    #[cfg(feature = "capture")]
+    fn native_phase_profile(&self) -> Option<PageNativePhaseProfile> {
+        if !self.native_profiling {
+            return None;
+        }
+        let (compilations, native_entries) = self.document.native_counts();
+        let telemetry = self.document.native_telemetry();
+        Some(PageNativePhaseProfile {
+            compilations,
+            native_entries,
+            resource_checks: telemetry.resource_checks,
+            counts: telemetry.profile_counts,
+            exclusive_ns: telemetry.profile_exclusive_nanos,
         })
     }
 
