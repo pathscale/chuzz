@@ -17,7 +17,7 @@ use blitz_html::HtmlProvider;
 use blitz_traits::net::Request;
 
 #[cfg(feature = "capture")]
-use crate::decode::decode_body;
+use crate::decode::{decode_body, decode_owned_body};
 
 use blitz_traits::net::{Credentials, Initiator, ResourcePolicy, Url};
 
@@ -250,13 +250,12 @@ impl NetProvider {
         mut request: blitz_traits::net::Request,
     ) -> Result<(String, blitz_traits::net::Bytes), blitz_traits::platform::FetchError> {
         request = self.bind(request);
-        let initiator = request.initiator.document_url().cloned();
         crate::identity::stamp_request_headers(
             &mut request.headers,
             self.user_agent(),
-            &request.url.clone(),
+            &request.url,
             crate::identity::RequestKind::Navigate {
-                initiator: initiator.as_ref(),
+                initiator: request.initiator.document_url(),
             },
         );
         let requested_url = request.url.clone();
@@ -285,7 +284,7 @@ impl NetProvider {
         requested_url: &url::Url,
         response: blitz_traits::platform::FetchResponse,
     ) -> (String, blitz_traits::net::Bytes) {
-        let resolved_url = response.url.to_string();
+        let resolved_url = String::from(response.url);
         let body = response.body;
         #[cfg(feature = "pdf")]
         let body = {
@@ -543,7 +542,7 @@ async fn load_headless(
     let (resolved_url, bytes) = fetched?;
     let html = {
         let _profile = crate::profile::scope(crate::profile::Kind::Load, "rust.load.decode");
-        decode_body(&bytes)
+        decode_owned_body(bytes)
     };
 
     let resolved_url = Url::parse(&resolved_url)?;

@@ -10,7 +10,7 @@ use blitz_traits::net::{Request, Url};
 use blitz_traits::shell::{ClipboardError, FileDialogFilter, ShellProvider};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::decode::decode_body;
+use crate::decode::{decode_body, decode_owned_body};
 use crate::document_loader::NetProvider;
 use crate::nav::{NEW_TAB_URL, display_title, request_from_input};
 use crate::tab_records::{DocumentGeneration, Residency, TabId, TabRegistry};
@@ -1460,7 +1460,7 @@ async fn fetch_page(
         browser.note("warn", "net", "the server returned an empty body");
         EMPTY_HTML.to_owned()
     } else {
-        decode_body(&bytes)
+        decode_owned_body(bytes)
     };
     // The bound page runtime admits external sources through this navigation
     // provider when it encounters each script in document order.
