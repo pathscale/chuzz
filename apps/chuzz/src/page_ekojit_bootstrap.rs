@@ -833,9 +833,10 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
         if (open) { throw new TypeError('a pass is still open on this command encoder'); }
         finished = true; var commandId = gpuHandles++;
         try {
-          gpuCommand(device.__gpuHandle, 'finish', commandId, { encoder: id, label: textOr(desc && desc.label, textOr(descriptor.label, '')), operations: operations }, true, undefined, Array.from(resourceGuards.values()));
+          gpuCommand(device.__gpuHandle, 'finish', commandId, { encoder: id, label: textOr(desc && desc.label, textOr(descriptor.label, '')), operations: operations }, true);
         } finally {
-          // Any guard drops queue behind the admitted finish.
+          // The map owns each guard through native admission. Drops queue after finish.
+          resourceGuards.clear();
           resourceGuards = null;
         }
         return gpuObject('GPUCommandBuffer', device.__gpuHandle, commandId, {});
@@ -862,8 +863,9 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
         if (finished) { throw new TypeError('render bundle encoder is finished'); }
         finished = true; var bundleId = gpuHandles++;
         try {
-          gpuCommand(device.__gpuHandle, 'finishRenderBundle', bundleId, { encoder: id, label: textOr(desc && desc.label, ''), commands: commands }, true, undefined, Array.from(resourceGuards.values()));
+          gpuCommand(device.__gpuHandle, 'finishRenderBundle', bundleId, { encoder: id, label: textOr(desc && desc.label, ''), commands: commands }, true);
         } finally {
+          resourceGuards.clear();
           resourceGuards = null;
         }
         return gpuObject('GPURenderBundle', device.__gpuHandle, bundleId, {});
