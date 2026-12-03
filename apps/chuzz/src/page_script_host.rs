@@ -176,13 +176,13 @@ pub struct ChuzzPageRuntimeHost {
 }
 
 impl ChuzzPageRuntimeHost {
-    pub fn new_page_script_host(config: HostInstallContext) -> Result<Self, HostError> {
+    fn with_config(config: HostInstallContext) -> Self {
         let local_storage_origin = config
             .base
             .as_ref()
             .map(url::Url::origin)
             .unwrap_or_else(url::Origin::new_opaque);
-        let mut host = Self {
+        Self {
             state: ChuzzRealmState::new(),
             config: Some(config),
             torn_down: false,
@@ -194,7 +194,11 @@ impl ChuzzPageRuntimeHost {
             local_storage: Rc::new(std::cell::RefCell::new(LocalStorageStore::new(
                 local_storage_origin,
             ))),
-        };
+        }
+    }
+
+    pub fn new_page_script_host(config: HostInstallContext) -> Result<Self, HostError> {
+        let mut host = Self::with_config(config);
         let local_storage = Rc::clone(&host.local_storage);
         host.set_state("chuzz.localStorage", HostObject::new(local_storage))?;
         let install_config = host.config.take().expect("config installed");
@@ -204,6 +208,16 @@ impl ChuzzPageRuntimeHost {
             host.teardown();
             return Err(error);
         }
+        Ok(host)
+    }
+
+    pub(crate) fn new_worker_network_host(config: HostInstallContext) -> Result<Self, HostError> {
+        let mut host = Self::with_config(config);
+        let config = host.config.take().expect("config installed");
+        let result = script_host::network::install_worker(&mut host, &config);
+        host.config = Some(config);
+        result?;
+        host.register_intrinsic("__chuzzRandomBytes", 1, script_host::webapi::random)?;
         Ok(host)
     }
 

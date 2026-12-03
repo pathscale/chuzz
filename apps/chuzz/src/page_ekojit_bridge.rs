@@ -183,11 +183,7 @@ pub fn install(
             }
             realm.register_intrinsic("__chuzzRuntimeDiagnostics", 0, runtime_diagnostics)?;
             realm.register_intrinsic("__chuzzBrowserEnvironment", 0, browser_environment)?;
-            realm.register_intrinsic("__chuzzDecodeUtf8", 1, decode_utf8)?;
-            realm.register_intrinsic("__chuzzEncodeUtf8", 1, encode_utf8)?;
-            realm.register_intrinsic("__chuzzCopyBytes", 1, copy_bytes)?;
-            realm.register_intrinsic("__chuzzIsByteBuffer", 1, is_byte_buffer)?;
-            realm.register_intrinsic("__chuzzBytesArray", 1, bytes_array)?;
+            install_network_codecs(realm)?;
             for binding in bindings {
                 realm.register_intrinsic(binding.name, binding.arity, intrinsic_trampoline)?;
             }
@@ -204,6 +200,49 @@ pub fn install(
         // Without a page network provider there is nothing to load a worker script from.
         Err(_) => Ok(()),
     }
+}
+
+pub(super) fn install_worker_network(
+    document: &mut blitz_script_ekojit::EkojitDocument,
+    config: crate::script_host::HostInstallContext,
+) -> Result<(), String> {
+    let host = ChuzzPageRuntimeHost::new_worker_network_host(config)
+        .map_err(|error| native_error(host_error(error)))?;
+    let state = Rc::new(BridgeState::new(Rc::new(RefCell::new(host))));
+    let bindings = state.host.borrow().intrinsic_bindings();
+    document
+        .with_realm_host(|realm| {
+            realm.set_state(STATE_KEY, Rc::clone(&state))?;
+            realm.set_poll_hook(Some(poll_worker_network))?;
+            realm.register_intrinsic("__chuzzMonotonicNow", 0, monotonic_now)?;
+            realm.register_intrinsic("__chuzzTimeOrigin", 0, time_origin)?;
+            install_network_codecs(realm)?;
+            for binding in bindings {
+                realm.register_intrinsic(binding.name, binding.arity, intrinsic_trampoline)?;
+            }
+            Ok(())
+        })
+        .map_err(native_error)?;
+    crate::page_ekojit_network::install(document)
+}
+
+fn install_network_codecs(realm: &mut RealmHost<'_>) -> Result<(), NativeFailure> {
+    realm.register_intrinsic("__chuzzDecodeUtf8", 1, decode_utf8)?;
+    realm.register_intrinsic("__chuzzEncodeUtf8", 1, encode_utf8)?;
+    realm.register_intrinsic("__chuzzCopyBytes", 1, copy_bytes)?;
+    realm.register_intrinsic("__chuzzIsByteBuffer", 1, is_byte_buffer)?;
+    realm.register_intrinsic("__chuzzBytesArray", 1, bytes_array)?;
+    Ok(())
+}
+
+fn poll_worker_network(
+    realm: &mut RealmHost<'_>,
+    waker: Option<&std::task::Waker>,
+) -> Result<bool, NativeFailure> {
+    let state = bridge_state(realm)?;
+    let changed =
+        crate::script_host::network::poll(&mut *state.host.borrow_mut(), waker).map_err(host_error)?;
+    dispatch_callbacks(realm, &state, waker, changed)
 }
 
 fn intrinsic_trampoline(
