@@ -133,6 +133,9 @@ impl DeviceConnection {
                 "invalid mappable GPUBufferUsage combination",
             ));
         }
+        // Readback buffers already have a legal, restricted usage. They cannot
+        // be the source of an inspection copy, so do not attach snapshot history.
+        let inspected = inspected && !usage.contains(wgpu::BufferUsages::MAP_READ);
         let native_usage = if inspected {
             usage | wgpu::BufferUsages::COPY_SRC
         } else {
