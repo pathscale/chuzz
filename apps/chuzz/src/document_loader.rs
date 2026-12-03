@@ -528,7 +528,19 @@ async fn load_headless(
     // capture request is cancelled, rather than receiving a fresh signal that
     // can outlive the navigation which created it.
     let page_signal = request.signal.clone().unwrap_or_default();
-    let (resolved_url, bytes) = net_provider.fetch_document_async(request).await?;
+    // Report fetch wall time separately from the enclosing document load.
+    let fetch_start = crate::profile::enabled().then(crate::profile::now);
+    let fetched = net_provider.fetch_document_async(request).await;
+    if let Some(start) = fetch_start {
+        crate::profile::span(
+            crate::profile::Kind::Load,
+            "rust.load.document_fetch",
+            start,
+            0,
+            0,
+        );
+    }
+    let (resolved_url, bytes) = fetched?;
     let html = {
         let _profile = crate::profile::scope(crate::profile::Kind::Load, "rust.load.decode");
         decode_body(&bytes)

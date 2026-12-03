@@ -29,6 +29,21 @@ pub fn decode_body(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// Decode a response body, reusing its allocation when possible.
+#[cfg(feature = "javascript")]
+pub(crate) fn decode_owned_body(bytes: blitz_traits::net::Bytes) -> String {
+    if let Some(text) = decompress(&bytes) {
+        return text;
+    }
+    if bytes.is_unique() {
+        return match String::from_utf8(Vec::from(bytes)) {
+            Ok(text) => text,
+            Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+        };
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 /// Returns the decompressed text, or `None` when the bytes are not compressed
 /// or cannot be decoded. Callers that need to know which of the two happened
 /// use this rather than [`decode_body`].
