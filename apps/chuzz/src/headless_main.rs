@@ -19,12 +19,15 @@ static ALLOC: rusty_alloc::RustyAlloc = rusty_alloc::RustyAlloc;
 #[path = "bin_caps.rs"]
 mod app_caps;
 
+mod memory_cap;
+
 fn main() {
     chuzz::wasm_retired::reject_flags();
     // CHUZZ_PROFILE opens its file here, before the sandbox forbids creating one.
     chuzz::profile::start_from_env();
     chuzz::platform_hardening::startup();
     chuzz::sandbox::startup();
+    memory_cap::start();
     let _caps = app_caps::start(&[]);
     chuzz::tune_allocator();
     // Before the loader can reach the network. See the function's own comment
