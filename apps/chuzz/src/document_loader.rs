@@ -529,7 +529,10 @@ async fn load_headless(
     // can outlive the navigation which created it.
     let page_signal = request.signal.clone().unwrap_or_default();
     let (resolved_url, bytes) = net_provider.fetch_document_async(request).await?;
-    let html = decode_body(&bytes);
+    let html = {
+        let _profile = crate::profile::scope(crate::profile::Kind::Load, "rust.load.decode");
+        decode_body(&bytes)
+    };
 
     let resolved_url = Url::parse(&resolved_url)?;
     let net_provider = Arc::new(net_provider.for_document(resolved_url.clone(), &navigation));
@@ -579,6 +582,7 @@ async fn load_headless(
         // so input handlers that ignore keys while unfocused still take them.
         document.inner_mut().set_window_focused(true);
         if !prelude.is_empty() {
+            let _profile = crate::profile::scope(crate::profile::Kind::Load, "rust.load.prelude");
             document.eval(prelude).map_err(std::io::Error::other)?;
         }
         // A failing page script is the page's error, not a failed load: it is

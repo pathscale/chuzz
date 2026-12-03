@@ -232,7 +232,7 @@ impl Receiver {
                 notification.await;
             }
         };
-        nagoya::block_on(async {
+        crate::profile::block_on("rust.wait.headless_receive", async {
             match timeout {
                 Some(timeout) => nagoya::timeout(timeout, next)
                     .await
