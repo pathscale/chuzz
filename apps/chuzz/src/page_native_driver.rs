@@ -698,7 +698,7 @@ impl PageRuntimeDriver for PageNativeDriver {
 
     #[cfg(feature = "capture")]
     fn native_phase_profile(&self) -> Option<PageNativePhaseProfile> {
-        if !self.native_profiling {
+        if !self.native_profiling && !cfg!(feature = "native-dispatch-counts") {
             return None;
         }
         let (compilations, native_entries) = self.document.native_counts();
@@ -709,6 +709,25 @@ impl PageRuntimeDriver for PageNativeDriver {
             resource_checks: telemetry.resource_checks,
             counts: telemetry.profile_counts,
             exclusive_ns: telemetry.profile_exclusive_nanos,
+            compiler_ns: [
+                telemetry.preparation.cold_compile_nanos, telemetry.preparation.bundle_nanos,
+                telemetry.preparation.parse_nanos, telemetry.preparation.semantic_nanos,
+                telemetry.preparation.lower_nanos, telemetry.preparation.lower_index_nanos,
+                telemetry.preparation.lower_build_nanos, telemetry.preparation.lower_cfg_verify_nanos,
+                telemetry.preparation.lower_verify_nanos, telemetry.preparation.wrapper_build_nanos,
+                telemetry.preparation.wrapper_compile_nanos, telemetry.preparation.wrapper_maps_nanos,
+                telemetry.preparation.prepare_nanos, telemetry.preparation.eager_compile_nanos,
+                telemetry.compile_emit_nanos, telemetry.compile_publish_nanos,
+            ],
+            artifact_hits: telemetry.compile_artifact_hits,
+            #[cfg(feature = "native-dispatch-counts")]
+            dispatch_counts: [
+                telemetry.dispatch.guarded_chain_steps, telemetry.dispatch.scalar_leaf_entries,
+                telemetry.compact_call_entries, telemetry.dispatch.helper_dispatches,
+                telemetry.dispatch.property_helper_dispatches, telemetry.dispatch.pure_host_method_gets,
+            ],
+            #[cfg(feature = "native-dispatch-counts")]
+            helper_dispatch_histogram: self.document.helper_dispatch_histogram(),
         })
     }
 
