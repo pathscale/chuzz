@@ -28,7 +28,7 @@
       if (await reply(workers[0], "again") !== "again") throw new Error("existing worker reply");
       result.textContent = "Concurrent workers pass";
     } catch (error) {
-      result.textContent = "Concurrent workers fail: " + error.message;
+      result.textContent = "Concurrent workers fail: " + result.textContent + ": " + error.message;
     } finally {
       for (const worker of workers) worker.terminate();
     }
