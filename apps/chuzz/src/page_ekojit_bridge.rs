@@ -166,8 +166,6 @@ pub fn install(
     host: Rc<RefCell<ChuzzPageRuntimeHost>>,
 ) -> Result<(), String> {
     let state = Rc::new(BridgeState::new(host));
-    // CHUZZ_PROFILE: trace time 0 is this page's performance.now() origin.
-    crate::profile::set_origin(state.started);
     let bindings = state.host.borrow().intrinsic_bindings();
     document
         .with_realm_host(|realm| {
@@ -838,7 +836,7 @@ fn monotonic_now(
 /// `__chuzzProfileMark(name, startMs, endMs)`: performance.mark (start == end)
 /// or performance.measure into the CHUZZ_PROFILE trace. Installed only then.
 fn profile_mark(
-    _realm: &mut RealmHost<'_>,
+    realm: &mut RealmHost<'_>,
     args: &[EkojitValue],
 ) -> Result<EkojitValue, NativeFailure> {
     let number = |index: usize| match args.get(index) {
@@ -849,7 +847,13 @@ fn profile_mark(
         Some(EkojitValue::Utf16(text)) => String::from_utf16_lossy(text),
         _ => String::from("mark"),
     };
-    crate::profile::span_ms(crate::profile::Kind::Mark, &name, number(1), number(2));
+    crate::profile::span_ms(
+        crate::profile::Kind::Mark,
+        &name,
+        bridge_state(realm)?.started,
+        number(1),
+        number(2),
+    );
     Ok(EkojitValue::Undefined)
 }
 

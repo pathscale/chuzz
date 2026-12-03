@@ -80,7 +80,7 @@ async fn fetch_document_script(
 impl blitz_script::ScriptFetcher for PageScriptFetcher {
     fn fetch(&self, url: &url::Url) -> Result<String, blitz_script::FetchError> {
         poll_phase("script.fetch", || {
-            nagoya::block_on(fetch_document_script(&self.0, url))
+            crate::profile::block_on("rust.wait.script_fetch", fetch_document_script(&self.0, url))
         })
     }
 

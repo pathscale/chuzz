@@ -181,7 +181,10 @@ async fn listen(state: Arc<ControlState>) -> Arc<ControlState> {
             state: Arc::clone(&state),
             stream: Mutex::new(Some(stream)),
         });
-        drop(nagoya::spawn(connection(work)));
+        drop(nagoya::spawn(crate::profile::polling(
+            "rust.control.socket_poll",
+            connection(work),
+        )));
     }
     eprintln!("chuzz: control-listener-closed");
     std::process::exit(1);

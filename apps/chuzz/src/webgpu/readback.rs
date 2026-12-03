@@ -33,14 +33,17 @@ impl Completion {
     }
 
     fn wait(&self) -> ImageResult {
-        nagoya::block_on(nagoya::timeout(DEADLINE, async {
-            loop {
-                if let Some(result) = lock(&self.result).take() {
-                    return result;
+        crate::profile::block_on(
+            "rust.wait.canvas_readback",
+            nagoya::timeout(DEADLINE, async {
+                loop {
+                    if let Some(result) = lock(&self.result).take() {
+                        return result;
+                    }
+                    self.wake.notified().await;
                 }
-                self.wake.notified().await;
-            }
-        }))
+            }),
+        )
         .unwrap_or_else(|_| Err(GpuError::internal("canvas readback timed out in chuzz")))
     }
 }
@@ -252,14 +255,17 @@ impl Bridge {
             target: target.to_owned(),
             slot: Arc::clone(&slot),
         });
-        nagoya::block_on(nagoya::timeout(CAPTURE_WAIT, async {
-            loop {
-                if let Some(result) = slot.take() {
-                    return result;
+        crate::profile::block_on(
+            "rust.wait.gpu_capture",
+            nagoya::timeout(CAPTURE_WAIT, async {
+                loop {
+                    if let Some(result) = slot.take() {
+                        return result;
+                    }
+                    slot.wake.notified().await;
                 }
-                slot.wake.notified().await;
-            }
-        }))
+            }),
+        )
         .unwrap_or_else(|_| {
             Err(DebugError {
                 code: "internal".to_owned(),
@@ -273,7 +279,9 @@ impl Bridge {
             slot: Arc::clone(&slot),
             committed: false,
         };
-        let result = self.read_capture_target(target).await;
+        let result =
+            crate::profile::polling("rust.frame.gpu_capture_poll", self.read_capture_target(target))
+                .await;
         slot.finish(result);
         cancel.committed = true;
     }

@@ -16,13 +16,13 @@ use crate::page_script_host::ChuzzPageRuntimeHost;
 use crate::script_host::{HostError, HostInstallContext};
 
 pub(crate) fn poll_phase<T>(phase: &'static str, run: impl FnOnce() -> T) -> T {
+    let _profile = crate::profile::scope(crate::profile::Kind::Frame, phase);
     #[cfg(feature = "capture")]
     {
         crate::serve::poll_phase(phase, run)
     }
     #[cfg(not(feature = "capture"))]
     {
-        let _ = phase;
         run()
     }
 }
@@ -207,6 +207,7 @@ impl PageDocument {
         mut document_config: DocumentConfig,
         mut host_config: HostInstallContext,
     ) -> Result<Self, String> {
+        let _profile = crate::profile::scope(crate::profile::Kind::Load, "rust.page.construct");
         if matches!(
             host_config.net.initiator(),
             blitz_traits::net::Initiator::Unknown
@@ -280,6 +281,7 @@ impl PageDocument {
     }
 
     pub fn execute_scripts(&mut self) -> Result<(), String> {
+        let _profile = crate::profile::scope(crate::profile::Kind::Load, "rust.page.scripts");
         self.driver.execute_scripts()
     }
 
@@ -370,6 +372,7 @@ impl Document for PageDocument {
     }
 
     fn poll(&mut self, context: Option<Context>) -> bool {
+        let _profile = crate::profile::scope(crate::profile::Kind::Frame, "rust.page.poll");
         match self.driver.poll_runtime(context) {
             Ok(work) => work,
             Err(error) => {
@@ -380,6 +383,7 @@ impl Document for PageDocument {
     }
 
     fn poll_for_settle(&mut self, context: Option<Context>, run_timers: bool) -> bool {
+        let _profile = crate::profile::scope(crate::profile::Kind::Frame, "rust.page.poll_settle");
         match self.driver.poll_runtime_for_settle(context, run_timers) {
             Ok(work) => work,
             Err(error) => {

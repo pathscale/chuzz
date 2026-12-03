@@ -1,6 +1,6 @@
 //! `CHUZZ_PROFILE=<path.json>`: one wall-clock trace of the whole stack in
 //! Chrome trace event format, recorded by `ekojit::perf_trace`. This module is
-//! the chuzz side: start it from the environment, and record load phases,
+//! the chuzz side: start it from the environment, and record Rust phases,
 //! WebGPU work and page marks. Every call is a relaxed atomic load when the
 //! variable is unset; builds without the `javascript` feature get no-ops.
 
@@ -10,11 +10,15 @@ pub(crate) enum Kind {
     Gpu,
     GpuCompile,
     Mark,
+    Frame,
+    Layout,
 }
 
 #[cfg(feature = "javascript")]
 mod imp {
     use super::Kind;
+    use std::future::Future;
+
     use ekojit::perf_trace::{self as trace, Cat};
 
     fn cat(kind: Kind) -> Cat {
@@ -23,6 +27,8 @@ mod imp {
             Kind::Gpu => Cat::Gpu,
             Kind::GpuCompile => Cat::GpuCompile,
             Kind::Mark => Cat::Mark,
+            Kind::Frame => Cat::Frame,
+            Kind::Layout => Cat::Layout,
         }
     }
 
@@ -45,10 +51,33 @@ mod imp {
         trace::now()
     }
 
-    pub(crate) fn set_origin(origin: std::time::Instant) {
-        if trace::enabled() {
-            trace::set_origin(origin);
+    #[inline]
+    pub(crate) fn scope(kind: Kind, name: &'static str) -> Option<trace::Span> {
+        trace::Span::begin(cat(kind), name)
+    }
+
+    /// Record active polls on the thread that really drives them.
+    pub(crate) async fn polling<F: Future>(name: &'static str, future: F) -> F::Output {
+        if !trace::enabled() {
+            return future.await;
         }
+        let mut future = std::pin::pin!(future);
+        std::future::poll_fn(|cx| {
+            let _poll = scope(Kind::Frame, name);
+            future.as_mut().poll(cx)
+        })
+        .await
+    }
+
+    /// The caller is blocked between polls. Active polls are nested inside
+    /// the wait so its exclusive time can be attributed to waiting.
+    #[inline]
+    pub(crate) fn block_on<F: Future>(name: &'static str, future: F) -> F::Output {
+        if !trace::enabled() {
+            return nagoya::block_on(future);
+        }
+        let _wait = trace::Span::begin(Cat::Idle, name);
+        nagoya::block_on(polling("rust.block_on.poll", future))
     }
 
     pub(crate) fn span(kind: Kind, name: &str, start: u64, a: u64, b: u64) {
@@ -58,9 +87,16 @@ mod imp {
     }
 
     /// A span with explicit ends, in milliseconds on the page clock.
-    pub(crate) fn span_ms(kind: Kind, name: &str, start_ms: f64, end_ms: f64) {
+    pub(crate) fn span_ms(
+        kind: Kind,
+        name: &str,
+        origin: std::time::Instant,
+        start_ms: f64,
+        end_ms: f64,
+    ) {
         if trace::enabled() {
-            let ns = |ms: f64| (ms.max(0.0) * 1e6) as u64;
+            let offset = trace::stamp(origin);
+            let ns = |ms: f64| offset.saturating_add((ms.max(0.0) * 1e6) as u64);
             trace::span(cat(kind), trace::intern(name), ns(start_ms), ns(end_ms), 0, 0);
         }
     }
@@ -82,10 +118,11 @@ mod imp {
     pub(crate) fn now() -> u64 {
         0
     }
-    pub(crate) fn set_origin(_origin: std::time::Instant) {}
     pub(crate) fn span(_kind: Kind, _name: &str, _start: u64, _a: u64, _b: u64) {}
-    pub(crate) fn span_ms(_kind: Kind, _name: &str, _start_ms: f64, _end_ms: f64) {}
     pub(crate) fn instant(_kind: Kind, _name: &str) {}
+    pub(crate) fn scope(_kind: Kind, _name: &'static str) -> Option<()> { None }
+    pub(crate) async fn polling<F: std::future::Future>(_name: &'static str, future: F) -> F::Output { future.await }
+    pub(crate) fn block_on<F: std::future::Future>(_name: &'static str, future: F) -> F::Output { nagoya::block_on(future) }
 }
 
 pub(crate) use imp::*;

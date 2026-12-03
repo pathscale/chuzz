@@ -57,6 +57,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::page_document::PageDocument;
+use crate::profile::{self, Kind};
 use blitz_control_protocol::condense;
 use blitz_control_protocol::document::{DocumentCapture, inspect_document, snapshot_document};
 use blitz_control_protocol::in_process::DocumentControl;
@@ -85,7 +86,6 @@ fn reactor_defect(name: &str) -> bool {
 }
 
 fn trace(message: &str) {
-    crate::profile::instant(crate::profile::Kind::Load, message);
     eprintln!("chuzz-headless: {message}");
 }
 
@@ -114,6 +114,7 @@ fn trace_line(args: std::fmt::Arguments<'_>) {
 }
 
 fn trace_native_phase_profile(document: &PageDocument) {
+    let _profile = profile::scope(Kind::Frame, "rust.control.native_profile");
     let Some(profile) = document.native_phase_profile() else {
         return;
     };
@@ -1153,6 +1154,7 @@ fn settle_immediate(
     clock: &std::time::Instant,
     deadline: std::time::Duration,
 ) -> bool {
+    let _profile = profile::scope(Kind::Frame, "rust.headless.settle");
     let before = document.inner().paint_damage().generation;
     let started = std::time::Instant::now();
     let mut iterations = 0_u32;
@@ -1190,6 +1192,7 @@ fn settle_immediate(
     {
         let _span = SchedulerSpan::new("resolve.settle", 0);
         let _resolve = supervisor::operation(supervisor::Operation::Resolve);
+        let _profile = profile::scope(Kind::Layout, "rust.resolve.settle");
         document.inner_mut().resolve(clock.elapsed().as_secs_f64());
     }
     if started.elapsed() >= deadline {
@@ -1243,6 +1246,7 @@ fn headless_revisions(rendered: u64, page: &PageDocument) -> RevisionSet {
 ///
 /// Returns whether the page painted.
 fn tick_document(document: &mut PageDocument, clock: &std::time::Instant) -> bool {
+    let _profile = profile::scope(Kind::Frame, "rust.headless.tick");
     let before = document.inner().paint_damage().generation;
     // One due timer or one continuing checkpoint per poll. Return to the
     // request receiver before another timer starts. The supervisor remains
@@ -1259,6 +1263,7 @@ fn tick_document(document: &mut PageDocument, clock: &std::time::Instant) -> boo
     {
         let _span = SchedulerSpan::new("resolve.tick", 0);
         let _resolve = supervisor::operation(supervisor::Operation::Resolve);
+        let _profile = profile::scope(Kind::Layout, "rust.resolve.tick");
         document.inner_mut().resolve(clock.elapsed().as_secs_f64());
     }
     let resolve_elapsed = resolve_started.elapsed();
@@ -1461,6 +1466,7 @@ fn display_url(url: &Url, hide_path: bool) -> String {
 }
 
 fn commit_render(events: &Latest<DebugEvent>, revision: &mut u64) {
+    let _profile = profile::scope(Kind::Frame, "rust.frame.commit");
     *revision = revision.saturating_add(1);
     events.set_now(DebugEvent::PaintCommitted {
         revision: *revision,
@@ -1546,6 +1552,7 @@ fn follow_navigation(
     render: (&Latest<DebugEvent>, &mut u64),
     browser_initiated: bool,
 ) -> Result<(), String> {
+    let _profile = profile::scope(Kind::Load, "rust.headless.navigation");
     let _navigation = supervisor::operation(supervisor::Operation::Load);
     policy.validate_url(&destination)?;
     let carried = leave_document(document, origin, policy)?;
@@ -1603,7 +1610,7 @@ fn fail_qa_inspect_storage(error: &str) -> ! {
 
 /// Load `target` and serve it over the inspection socket until killed.
 pub fn serve(target: &str) -> Result<(), String> {
-    crate::profile::instant(crate::profile::Kind::Load, "serve start");
+    profile::instant(Kind::Load, "serve start");
     crate::sandbox::ensure()?;
     let storage = read_qa_inspect_storage();
     serve_page(target, storage.as_ref())
@@ -1629,6 +1636,7 @@ fn serve_page(
     target: &str,
     seeded: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<(), String> {
+    let startup_profile = profile::scope(Kind::Load, "rust.headless.startup");
     SCHEDULER_EPOCH
         .get_or_init(|| std::env::var_os("CHUZZ_HEADLESS_SCHED_TRACE").map(|_| Instant::now()));
     // Start the private reader before loading, so losing the supervisor also
@@ -1681,7 +1689,8 @@ fn serve_page(
     // as files, neither of which a `file://` base can answer.
     let url = match &target {
         Target::Directory(root) => {
-            let origin = nagoya::block_on(crate::page_server::start(root))?;
+            let origin =
+                profile::block_on("rust.wait.site_start", crate::page_server::start(root))?;
             trace(&format!("serving {} at {origin}", root.display()));
             // A route can be opened directly rather than navigated to.
             //
@@ -1698,7 +1707,8 @@ fn serve_page(
             Url::parse(&target).map_err(|error| format!("{target} is not a URL: {error}"))?
         }
         Target::File { root, page } => {
-            let origin = nagoya::block_on(crate::page_server::start(root))?;
+            let origin =
+                profile::block_on("rust.wait.site_start", crate::page_server::start(root))?;
             trace(&format!("serving {} at {origin}", root.display()));
             Url::parse(&format!("{origin}{page}"))
                 .map_err(|error| format!("{origin}{page} is not a URL: {error}"))?
@@ -1711,9 +1721,12 @@ fn serve_page(
     } else {
         let _storage = supervisor::operation(supervisor::Operation::Storage);
         Arc::new(
-            nagoya::block_on(crate::cookie_store::BrowserCookieStore::open(
-                crate::cookie_store::profile_directory().join("cookies"),
-            ))
+            profile::block_on(
+                "rust.wait.cookies_open",
+                crate::cookie_store::BrowserCookieStore::open(
+                    crate::cookie_store::profile_directory().join("cookies"),
+                ),
+            )
             .map_err(|error| format!("could not open browser cookies: {error}"))?,
         )
     };
@@ -1737,6 +1750,7 @@ fn serve_page(
      -> Result<Box<PageDocument>, String> {
         // Shared by startup and follow_navigation. Includes fetches, prelude
         // evaluation, script execution and the initial viewport settle.
+        let _profile = profile::scope(Kind::Load, "rust.headless.load");
         let _load = supervisor::operation(supervisor::Operation::Load);
         policy.validate_url(&url)?;
         let initiator = if policy.bot_child {
@@ -1771,7 +1785,8 @@ fn serve_page(
                 headless_host_context(&url, &net_provider, &initiator),
             )?)
         } else {
-            let loaded = nagoya::block_on(
+            let loaded = profile::block_on(
+                "rust.wait.document_load",
                 crate::document_loader::load_for_headless_control(
                     blitz_traits::net::Request::get(url.clone()).initiator(initiator.clone()),
                     Arc::clone(&net_provider),
@@ -1879,15 +1894,18 @@ fn serve_page(
         Err(error) if !policy.bot_child => {
             trace(&format!("top-level load failed: {error}"));
             let page = failure_page_url(&failed_url, &error)?;
-            let mut document = nagoya::block_on(crate::document_loader::load_for_headless_control(
-                blitz_traits::net::Request::get(page.clone())
-                    .initiator(net_provider.browser_initiator(page)),
-                Arc::clone(&net_provider),
-                "",
-                Some(Viewport::new(width, height, 1.0, ColorScheme::Dark)),
-                None,
-                false,
-            ))
+            let mut document = profile::block_on(
+                "rust.wait.document_load",
+                crate::document_loader::load_for_headless_control(
+                    blitz_traits::net::Request::get(page.clone())
+                        .initiator(net_provider.browser_initiator(page)),
+                    Arc::clone(&net_provider),
+                    "",
+                    Some(Viewport::new(width, height, 1.0, ColorScheme::Dark)),
+                    None,
+                    false,
+                ),
+            )
             .map_err(|page_error| {
                 format!("{error}; the failure page did not load either: {page_error}")
             })?
@@ -1900,6 +1918,7 @@ fn serve_page(
     };
     let mut origin = document.inner().url().origin().ascii_serialization();
     trace("document ready");
+    profile::instant(Kind::Load, "document ready");
     if std::env::var_os("CHUZZ_TRACE").is_some() {
         match document.diagnostic_batch(0, 0, 64) {
             Ok(batch) => {
@@ -1942,7 +1961,9 @@ fn serve_page(
     // own, so this is what keeps the guarantee below true under load.
     let mut last_tick = std::time::Instant::now();
     let mut queued_request = None;
+    drop(startup_profile);
     loop {
+        let _profile = profile::scope(Kind::Frame, "rust.headless.turn");
         if policy.bot_child && document.inner().tree().iter().count() > BOT_CHILD_MAX_PAGE_NODES {
             trace("the page exceeded the bot browser node limit");
             break;
@@ -1992,6 +2013,7 @@ fn serve_page(
             Err(page_control::RecvTimeoutError::Disconnected) => break,
         };
         let handler = SchedulerSpan::new("control.handler", reply.trace_id());
+        let control_profile = profile::scope(Kind::Frame, "rust.control.handler");
         let (request, target_context) = match request {
             ControlBridgeRequest::Targeted(targeted) => {
                 use blitz_control_protocol::{
@@ -2134,6 +2156,7 @@ fn serve_page(
             match request {
                 ControlBridgeRequest::Agent(request) => match request {
                     AgentControlRequest::Inspect { root, max_depth } => {
+                        let _profile = profile::scope(Kind::Frame, "rust.control.inspect");
                         revision += 1;
                         let depth = if policy.bot_child {
                             let limit = if lookup_bridge {
@@ -2234,6 +2257,7 @@ fn serve_page(
                 ControlBridgeRequest::Diagnostics(DiagnosticsRequest::Capture(request))
                     if !policy.bot_child =>
                 {
+                    let _profile = profile::scope(Kind::Frame, "rust.frame.capture");
                     if !request.scale.is_finite() || !(0.25..=8.0).contains(&request.scale) {
                         DebugResponse::Error(DebugError {
                             code: "invalidArgument".into(),
@@ -2249,6 +2273,7 @@ fn serve_page(
                 ControlBridgeRequest::Diagnostics(DiagnosticsRequest::Snapshot(request))
                     if !policy.bot_child =>
                 {
+                    let _profile = profile::scope(Kind::Frame, "rust.control.snapshot");
                     revision += 1;
                     let status_only = !request.include_dom;
                     match snapshot_document(&mut document, request, revision) {
@@ -2276,6 +2301,7 @@ fn serve_page(
                 ControlBridgeRequest::Diagnostics(DiagnosticsRequest::WebGpuCapture { target })
                     if !policy.bot_child =>
                 {
+                    let _profile = profile::scope(Kind::Frame, "rust.frame.gpu_capture");
                     // Checkpoint the live realm for an unchanged GPU witness.
                     if native_profile || native_dispatch_counts {
                         trace_native_phase_profile(&document);
@@ -2366,6 +2392,7 @@ fn serve_page(
             reply.fill(response);
         }
         drop(handler);
+        drop(control_profile);
         // The page runs on a schedule, not only when the socket goes quiet.
         //
         // `recv_timeout` ticks the document when *no* request arrives, which
@@ -2398,6 +2425,7 @@ fn serve_page(
         // After the reply, never before it. Ticking first resolves layout
         // underneath the request that is about to be answered, and an inspect
         // then reports a tree whose every box is 0x0.
+        let catchup_profile = profile::scope(Kind::Frame, "rust.headless.catch_up");
         let catchup_started = std::time::Instant::now();
         let mut owed = 0_u32;
         while last_tick.elapsed() >= IDLE_TICK
@@ -2423,6 +2451,7 @@ fn serve_page(
         if owed >= MAX_CATCHUP_TURNS || catchup_started.elapsed() >= IDLE_TICK {
             last_tick = std::time::Instant::now();
         }
+        drop(catchup_profile);
 
         /*
          * A link the last action followed.
@@ -2461,7 +2490,7 @@ fn serve_page(
 
     trace("inspection host finished");
     let _flush = supervisor::operation(supervisor::Operation::Storage);
-    nagoya::block_on(net_provider.cookie_store().flush())
+    profile::block_on("rust.wait.cookies_flush", net_provider.cookie_store().flush())
         .map_err(|error| format!("could not flush browser cookies: {error}"))?;
     Ok(())
 }
