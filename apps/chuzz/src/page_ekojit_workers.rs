@@ -746,7 +746,7 @@ fn scope_import(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<HostVal
 async fn fetch_text(net: &NetProvider, url: &Url) -> Result<String, String> {
     let request = Request::get(url.clone());
     match nagoya::timeout(SCRIPT_DEADLINE, net.fetch_async(request)).await {
-        Ok(Ok((_, bytes))) => Ok(crate::decode::decode_body(&bytes)),
+        Ok(Ok((_, bytes))) => Ok(crate::decode::decode_owned_body(bytes)),
         Ok(Err(error)) => Err(format!("{error:?}")),
         Err(_) => Err(String::from("timed out")),
     }
