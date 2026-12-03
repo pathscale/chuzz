@@ -323,6 +323,25 @@ pub fn install(
     host: &mut dyn ChuzzScriptHost,
     config: &HostInstallContext,
 ) -> Result<(), HostError> {
+    install_async(host, config, false)?;
+    host.register_intrinsic("__chuzzNetSync", 1, network_sync)?;
+    host.register_intrinsic("__chuzzCookieGet", 0, cookie_get)?;
+    host.register_intrinsic("__chuzzCookieSet", 1, cookie_set)?;
+    Ok(())
+}
+
+pub(crate) fn install_worker(
+    host: &mut dyn ChuzzScriptHost,
+    config: &HostInstallContext,
+) -> Result<(), HostError> {
+    install_async(host, config, true)
+}
+
+fn install_async(
+    host: &mut dyn ChuzzScriptHost,
+    config: &HostInstallContext,
+    http_only: bool,
+) -> Result<(), HostError> {
     let network = super::NetworkHost::new(
         Arc::clone(&config.net),
         config.base.clone(),
@@ -330,6 +349,7 @@ pub fn install(
         config.signal.clone(),
         Arc::clone(&config.lifetime),
     );
+    let network = if http_only { network.http_only() } else { network };
     let completions = Arc::new(Mutex::new(Vec::new()));
     host.set_state(
         STATE_KEY,
@@ -342,12 +362,8 @@ pub fn install(
             completions,
         }))),
     )?;
-    host.register_intrinsic("__chuzzNetSync", 1, network_sync)?;
     host.register_intrinsic("__chuzzNetAsync", 2, network_async)?;
-    host.register_intrinsic("__chuzzNetForget", 1, network_forget)?;
-    host.register_intrinsic("__chuzzCookieGet", 0, cookie_get)?;
-    host.register_intrinsic("__chuzzCookieSet", 1, cookie_set)?;
-    Ok(())
+    host.register_intrinsic("__chuzzNetForget", 1, network_forget)
 }
 
 /// Drain completed requests and invoke their rooted callbacks on the caller thread.

@@ -489,7 +489,15 @@ struct WorkerScope {
 const SCOPE_SOURCE: &str = r#"(function (g, href, name, classic) {
   'use strict';
   var post = __chuzzWorkerScopePost, close = __chuzzWorkerScopeClose, load = __chuzzWorkerImport, now = __chuzzWorkerNow;
-  var listeners = Object.create(null), scope = {};
+  var listeners = Object.create(null);
+  var scope = {
+    get onmessage() { return onmessage; },
+    set onmessage(handler) { onmessage = handler; },
+    get onmessageerror() { return onmessageerror; },
+    set onmessageerror(handler) { onmessageerror = handler; },
+    get onerror() { return onerror; },
+    set onerror(handler) { onerror = handler; }
+  };
   var location = new URL(href);
   function listen(type, callback) {
     if (typeof callback !== 'function' && !(callback && typeof callback.handleEvent === 'function')) return;
@@ -498,10 +506,6 @@ const SCOPE_SOURCE: &str = r#"(function (g, href, name, classic) {
   }
   function fire(event) {
     var handler = scope['on' + event.type], list = (listeners[event.type] || []).slice();
-    // A bare `onmessage = ...` in worker code assigns the global binding, not a scope property.
-    if (typeof handler !== 'function') {
-      try { handler = (0, eval)("typeof on" + event.type + " === 'function' ? on" + event.type + " : null"); } catch (_) { handler = null; }
-    }
     if (typeof handler === 'function') list.unshift(handler);
     var failure = null;
     list.forEach(function (callback) {
@@ -530,7 +534,6 @@ const SCOPE_SOURCE: &str = r#"(function (g, href, name, classic) {
     var index = list.indexOf(callback); if (index >= 0) list.splice(index, 1);
   };
   scope.dispatchEvent = function (event) { fire(event); return !event.defaultPrevented; };
-  scope.onmessage = null; scope.onmessageerror = null; scope.onerror = null;
   scope.name = name;
   scope.location = { href: location.href, origin: location.origin, protocol: location.protocol, host: location.host,
     hostname: location.hostname, port: location.port, pathname: location.pathname, search: location.search,
@@ -554,7 +557,8 @@ const SCOPE_SOURCE: &str = r#"(function (g, href, name, classic) {
   }
   ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'queueMicrotask', 'structuredClone', 'console',
    'Promise', 'URL', 'URLSearchParams', 'TextEncoder', 'TextDecoder', 'crypto', 'atob', 'btoa', 'fetch',
-   'AbortController', 'AbortSignal', 'Event', 'EventTarget', 'DOMException', 'Blob', 'Response', 'Request', 'Headers'
+   'AbortController', 'AbortSignal', 'Event', 'EventTarget', 'DOMException', 'Blob', 'File', 'FileReader',
+   'FormData', 'Response', 'Request', 'Headers'
   ].forEach(function (key) {
     try { var value = g[key]; if (value !== undefined) scope[key] = value; } catch (_) {}
   });
@@ -655,6 +659,28 @@ fn run_worker(start: WorkerStart) {
         Ok(document) => document,
         Err(error) => return report(format!("worker realm failed to start: {error}")),
     };
+    let waker = Waker::from(Arc::clone(&signal));
+    let wake = crate::net_bridge::PageWake::default();
+    wake.bind(Some(&waker));
+    let network = crate::script_host::HostInstallContext {
+        net: Arc::clone(&net),
+        // Resolve ordinary relative requests from the worker script while
+        // retaining the creator provider and its network policy. Data URL
+        // workers keep the existing creator base for their network host.
+        base: if matches!(url.scheme(), "http" | "https") {
+            Some(url.clone())
+        } else {
+            net.initiator().document_url().cloned()
+        },
+        deadline: crate::net_bridge::WORKER_FETCH_DEADLINE,
+        wake,
+        lifetime: blitz_dom::release::Teardown::new(),
+        signal: blitz_traits::net::AbortSignal::default(),
+        session_backing: None,
+    };
+    if let Err(error) = crate::page_ekojit_bridge::install_worker_network(&mut document, network) {
+        return report(format!("worker network failed to start: {error}"));
+    }
     let scope = Rc::new(WorkerScope {
         id,
         url: url.clone(),
@@ -681,7 +707,8 @@ fn run_worker(start: WorkerStart) {
     // and a worker has no document or window.
     let quoted = |text: &str| serde_json::to_string(text).unwrap_or_else(|_| String::from("\"\""));
     let bootstrap = format!(
-        "var __chuzzScope = {SCOPE_SOURCE}(globalThis, {}, {}, {});\n\
+        "var onmessage = null, onmessageerror = null, onerror = null;\n\
+         var __chuzzScope = {SCOPE_SOURCE}(globalThis, {}, {}, {});\n\
          __chuzzWorkerRegisterPump({MESSAGE_PUMP}(__chuzzScope, __chuzzWorkerScopeError));\n\
          globalThis.__chuzzWorkerScopeInstall = __chuzzScope;",
         quoted(url.as_str()),
@@ -696,7 +723,7 @@ fn run_worker(start: WorkerStart) {
             "__chuzzWorkerScopeInstall",
             &["postMessage", "close", "addEventListener", "removeEventListener", "dispatchEvent", "name",
               "location", "navigator", "performance"],
-            &["document", "window", "__chuzzWorkerScopeInstall"],
+            &["document", "window", "XMLHttpRequest", "__chuzzWorkerScopeInstall"],
         )?;
         if !module {
             realm.install_global_scope("__chuzzScope", &["importScripts"], &[])?;
@@ -728,7 +755,6 @@ fn run_worker(start: WorkerStart) {
             }
         }
     }
-    let waker = Waker::from(Arc::clone(&signal));
     let mut queued = VecDeque::new();
     loop {
         forward_diagnostics(&document, &page, id, &url, &mut error_cursor, &mut console_cursor);

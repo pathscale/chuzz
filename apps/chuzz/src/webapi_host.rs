@@ -180,7 +180,10 @@ fn digest(_host: &mut dyn ChuzzScriptHost, args: &[HostValue]) -> Result<HostVal
     )))
 }
 
-fn random(_host: &mut dyn ChuzzScriptHost, args: &[HostValue]) -> Result<HostValue, HostError> {
+pub(crate) fn random(
+    _host: &mut dyn ChuzzScriptHost,
+    args: &[HostValue],
+) -> Result<HostValue, HostError> {
     let length = crate::script_host::number_arg(args, 0)?;
     if !length.is_finite() || length < 0.0 || length.fract() != 0.0 {
         return Err(HostError::new(

@@ -149,6 +149,7 @@ pub(crate) struct NetworkHost {
     deadline: Duration,
     signal: blitz_traits::net::AbortSignal,
     lifetime: Arc<blitz_dom::release::Teardown>,
+    allow_data: bool,
 }
 
 impl NetworkHost {
@@ -165,7 +166,17 @@ impl NetworkHost {
             deadline,
             signal,
             lifetime,
+            allow_data: true,
         }
+    }
+
+    pub(super) fn http_only(mut self) -> Self {
+        self.allow_data = false;
+        self
+    }
+
+    fn allows_url(&self, url: &Url) -> bool {
+        matches!(url.scheme(), "http" | "https") || (self.allow_data && url.scheme() == "data")
     }
 
     pub(crate) async fn perform(&self, request: NetRequest) -> Result<NetReply, NetworkError> {
@@ -334,7 +345,7 @@ impl NetworkHost {
             .base_url(self.base.as_ref())
             .parse(&request.url)
             .map_err(|error| error.to_string())?;
-        if !matches!(url.scheme(), "http" | "https" | "data") {
+        if !self.allows_url(&url) {
             return Err("unsupported request scheme".to_owned());
         }
         if !url.username().is_empty() || url.password().is_some() {
@@ -473,7 +484,7 @@ impl NetworkHost {
             let mut response = fetch_response_owned(&self.net, wire, &self.lifetime)
                 .await
                 .map_err(|error| error.to_string())?;
-            if !matches!(response.url.scheme(), "http" | "https" | "data") {
+            if !self.allows_url(&response.url) {
                 return Err("unsupported response scheme".to_owned());
             }
             if cors && !cors_allowed(&response, request_origin, credentials) {
@@ -482,6 +493,9 @@ impl NetworkHost {
             let Some(mut next) = response.take_redirect_request() else {
                 break response;
             };
+            if !self.allow_data && !self.allows_url(&next.url) {
+                return Err("unsupported worker redirect scheme".to_owned());
+            }
             if redirects == MAX_FETCH_REDIRECTS {
                 return Err("too many HTTP redirects".to_owned());
             }
@@ -556,6 +570,8 @@ impl NetworkHost {
     }
 }
 
+pub(super) const WORKER_FETCH_DEADLINE: Duration = Duration::from_secs(240);
+
 /// Fetch from a worker using its creator page's network policy and lifetime.
 pub async fn worker_fetch(
     net: Arc<NetProvider>,
@@ -574,7 +590,7 @@ pub async fn worker_fetch(
 
     // Bound the full worker chain by the old two transport timeouts (an
     // optional preflight and the fetch), now shared by all redirect hops.
-    let host = NetworkHost::new(net, base, Duration::from_secs(240), signal, lifetime);
+    let host = NetworkHost::new(net, base, WORKER_FETCH_DEADLINE, signal, lifetime);
     let reply = host
         .perform(request)
         .await

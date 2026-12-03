@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Worker network and handler identity</title>
+<button id="run" type="button">Run worker checks</button>
+<p id="result" role="status">Ready</p>
+<script type="module">
+const result = document.getElementById("result");
+document.getElementById("run").onclick = () => {
+  result.textContent = "Running";
+  const worker = new Worker("./scripts/worker.js", { type: "module" });
+  const timeout = setTimeout(() => finish("FAIL: timeout"), 5000);
+  function finish(text) {
+    clearTimeout(timeout);
+    result.textContent = text;
+    worker.terminate();
+  }
+  worker.onerror = event => finish("FAIL: " + event.message);
+  worker.onmessage = event => finish(event.data === 42 ? "PASS: 42" : "FAIL: " + event.data);
+  worker.postMessage("arm");
+  worker.postMessage(20);
+};
+</script>
