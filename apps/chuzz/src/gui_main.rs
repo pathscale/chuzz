@@ -204,10 +204,13 @@ static ALLOC: rusty_alloc::RustyAlloc = rusty_alloc::RustyAlloc;
 #[path = "bin_caps.rs"]
 mod app_caps;
 
+mod memory_cap;
+
 fn main() {
     chuzz::wasm_retired::reject_flags();
     chuzz::platform_hardening::startup();
     chuzz::sandbox::startup();
+    memory_cap::start();
     let _caps = app_caps::start(&[]);
     chuzz::tune_allocator();
     // Before any of the entry points below can reach the network. See the
