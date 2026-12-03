@@ -14,6 +14,7 @@ use blitz_script_ekojit::embedder::{
 };
 use ekojit::native::NativeFailure;
 
+use crate::page_document::poll_phase;
 use crate::page_script_host::ChuzzPageRuntimeHost;
 use crate::script_host::{HostBuffer, HostCallbackId, HostError, HostObject, HostValue};
 
@@ -237,9 +238,22 @@ fn poll_hook(
     waker: Option<&std::task::Waker>,
 ) -> Result<bool, NativeFailure> {
     let state = bridge_state(realm)?;
-    let mut changed = state.host.borrow_mut().poll(waker).map_err(host_error)?;
-    changed |= crate::page_ekojit_workers::poll_page(realm, waker)?;
+    let mut changed =
+        poll_phase("host.poll", || state.host.borrow_mut().poll(waker)).map_err(host_error)?;
+    changed |= poll_phase("worker.events", || {
+        crate::page_ekojit_workers::poll_page(realm, waker)
+    })?;
+    poll_phase("guest.callbacks", || {
+        dispatch_callbacks(realm, &state, waker, changed)
+    })
+}
 
+fn dispatch_callbacks(
+    realm: &mut RealmHost<'_>,
+    state: &Rc<BridgeState>,
+    waker: Option<&std::task::Waker>,
+    mut changed: bool,
+) -> Result<bool, NativeFailure> {
     // Native host polling has returned and released its borrow. The retained
     // guest pump drains bounded native queues through the same platform host.
     if changed && let Some(callback) = state.channels_pump.borrow().clone() {
@@ -251,7 +265,7 @@ fn poll_hook(
         let args = invocation
             .args
             .iter()
-            .map(|value| to_ekojit(realm, &state, value))
+            .map(|value| to_ekojit(realm, state, value))
             .collect::<Result<Vec<_>, _>>()?;
         realm.dispatch_callback(&invocation.callback, &args)?;
         changed = true;

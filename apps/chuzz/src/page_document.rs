@@ -15,6 +15,18 @@ use crate::page_native_driver::default_page_runtime_factory;
 use crate::page_script_host::ChuzzPageRuntimeHost;
 use crate::script_host::{HostError, HostInstallContext};
 
+pub(crate) fn poll_phase<T>(phase: &'static str, run: impl FnOnce() -> T) -> T {
+    #[cfg(feature = "capture")]
+    {
+        crate::serve::poll_phase(phase, run)
+    }
+    #[cfg(not(feature = "capture"))]
+    {
+        let _ = phase;
+        run()
+    }
+}
+
 pub use blitz_script::{DiagnosticBatch as PageDiagnosticBatch, DiagnosticEntry as PageDiagnostic};
 
 /// Native Ekojit counters and the receipts emitted by this page realm.

@@ -22,7 +22,7 @@ use blitz_traits::events::{BlitzPointerEvent, DomEvent, UiEvent};
 use url::Url;
 
 use crate::page_document::{
-    PageDiagnosticBatch, PageNativeMetrics, PageNativeReceipt, PageRuntimeDriver,
+    PageDiagnosticBatch, PageNativeMetrics, PageNativeReceipt, PageRuntimeDriver, poll_phase,
 };
 use crate::page_script_host::ChuzzPageRuntimeHost;
 use crate::script_host::{HostFrame, HostFrameSource};
@@ -45,16 +45,18 @@ struct PageScriptFetcher(crate::net_bridge::NetworkHost);
 impl blitz_script::ScriptFetcher for PageScriptFetcher {
     fn fetch(&self, url: &url::Url) -> Result<String, blitz_script::FetchError> {
         use blitz_script::FetchError;
-        let reply = nagoya::block_on(self.0.perform(crate::net_bridge::NetRequest {
-            id: 0,
-            url: url.to_string(),
-            method: String::from("GET"),
-            headers: Vec::new(),
-            body: None,
-            credentials: String::from("same-origin"),
-            // A classic script without crossorigin loads in no-cors mode.
-            no_cors_destination: Some("script"),
-        }))
+        let reply = poll_phase("script.fetch", || {
+            nagoya::block_on(self.0.perform(crate::net_bridge::NetRequest {
+                id: 0,
+                url: url.to_string(),
+                method: String::from("GET"),
+                headers: Vec::new(),
+                body: None,
+                credentials: String::from("same-origin"),
+                // A classic script without crossorigin loads in no-cors mode.
+                no_cors_destination: Some("script"),
+            }))
+        })
         .map_err(|error| FetchError::InvalidData(error.to_string()))?;
         if !(200..300).contains(&reply.status) {
             return Err(FetchError::InvalidData(format!(
@@ -691,7 +693,7 @@ impl PageRuntimeDriver for PageNativeDriver {
                 work |= TypedNativeGuest::poll_runtime(&mut self.document, poll_context);
             }
         }
-        work |= self.drain_native_frames();
+        work |= poll_phase("frame.install", || self.drain_native_frames());
         Ok(work)
     }
 
@@ -728,7 +730,7 @@ impl PageRuntimeDriver for PageNativeDriver {
                 );
             }
         }
-        work |= self.drain_native_frames();
+        work |= poll_phase("frame.install", || self.drain_native_frames());
         Ok(work)
     }
 

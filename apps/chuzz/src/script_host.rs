@@ -359,8 +359,11 @@ pub fn poll_all_chuzz_hosts(
     let mut changed = false;
     let mut error = None;
     macro_rules! poll_host {
-        ($poll:expr) => {
-            match $poll {
+        ($subsystem:ident) => {
+            match crate::page_document::poll_phase(
+                concat!("host.", stringify!($subsystem)),
+                || $subsystem::poll(host, waker),
+            ) {
                 Ok(did_change) => changed |= did_change,
                 Err(cause) => {
                     error.get_or_insert(cause);
@@ -368,14 +371,14 @@ pub fn poll_all_chuzz_hosts(
             }
         };
     }
-    poll_host!(network::poll(host, waker));
-    poll_host!(websocket::poll(host, waker));
-    poll_host!(webapi::poll(host, waker));
-    poll_host!(audio::poll(host, waker));
-    poll_host!(media::poll(host, waker));
-    poll_host!(video::poll(host, waker));
-    poll_host!(webrtc::poll(host, waker));
-    poll_host!(webgpu::poll(host, waker));
+    poll_host!(network);
+    poll_host!(websocket);
+    poll_host!(webapi);
+    poll_host!(audio);
+    poll_host!(media);
+    poll_host!(video);
+    poll_host!(webrtc);
+    poll_host!(webgpu);
     error.map_or(Ok(changed), Err)
 }
 

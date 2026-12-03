@@ -529,7 +529,9 @@ impl ChuzzPageRuntimeHost {
             timer.firing = true;
             let callback = timer.callback.clone();
 
-            match self.invoke_callback(callback, &[]) {
+            match crate::page_document::poll_phase("host.timer", || {
+                self.invoke_callback(callback, &[])
+            }) {
                 Ok(_) => changed = true,
                 Err(error) => {
                     first_error.get_or_insert(error);
