@@ -408,7 +408,7 @@ thread_local! {
     static ACTIVE_POLL: RefCell<Option<Arc<Deadline>>> = const { RefCell::new(None) };
 }
 
-// Keep the active phase available to the watchdog without logging on the page thread.
+// Keep the active phase available to the watchdog.
 pub(crate) fn poll_phase<T>(phase: &'static str, run: impl FnOnce() -> T) -> T {
     struct Restore<'a>(&'a Mutex<&'static str>, &'static str);
 
@@ -428,7 +428,23 @@ pub(crate) fn poll_phase<T>(phase: &'static str, run: impl FnOnce() -> T) -> T {
             let previous = std::mem::replace(&mut *trace.phase.lock().ok()?, phase);
             Some(Restore(&trace.phase, previous))
         });
-    run()
+    let fetch = match active.as_ref().map(|work| work.operation) {
+        Some(Operation::Poll(_, id)) if phase == "script.fetch" => {
+            Some((id, std::thread::current().id(), Instant::now()))
+        }
+        _ => None,
+    };
+    if let Some((id, thread, _)) = fetch {
+        eprintln!("chuzz: script-fetch poll={id} thread={thread:?} phase=begin");
+    }
+    let result = run();
+    if let Some((id, thread, start)) = fetch {
+        eprintln!(
+            "chuzz: script-fetch poll={id} thread={thread:?} phase=returned elapsed_ms={}",
+            start.elapsed().as_millis(),
+        );
+    }
+    result
 }
 
 pub(super) struct OperationGuard {
