@@ -1,7 +1,7 @@
 //! WebAuthn client policy over one process-wide CTAP2 platform authenticator.
 //!
 //! The page thread validates requests and takes notified Arc results. Secure
-//! Enclave signing and credential persistence run on a blocking host thread.
+//! Enclave signing and credential persistence run on an isolated Nagoya worker.
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -818,34 +818,40 @@ fn begin(owner: u64, prepared: Arc<Prepared>, notifications: &Arc<Notifications>
         }));
         return serde_json::json!(id);
     }
-    let worker_job = Arc::clone(&job);
-    // owner ruling: typed Arc<T> hand-off, concurrency only via nagoya/ps-st3; owner exception: blocking platform authenticator.
-    #[allow(clippy::disallowed_methods)]
-    let spawned = std::thread::Builder::new()
-        .name("chuzz-webauthn".into())
-        .spawn(move || {
-            let result = catch_unwind(AssertUnwindSafe(|| perform(&prepared, &worker_job)))
-                .unwrap_or_else(|_| Err(Error::unknown()));
-            {
-                let mut requests = lock(&REQUESTS);
-                if requests.active == Some(worker_job.id) {
-                    requests.active = None;
-                }
-                if worker_job.discarded.load(Ordering::Acquire) {
-                    requests.jobs.remove(&worker_job.id);
-                }
-            }
-            complete(Arc::clone(&worker_job), Arc::new(result));
-            worker_job
-        });
-    if spawned.is_err() {
+    // The native call can block on user presence. Keep the deadline on the
+    // shared runtime and reserve this worker for the single active request.
+    static PLATFORM_RUNTIME: OnceLock<nagoya::runtime::Runtime> = OnceLock::new();
+    let Ok(runtime) = catch_unwind(|| {
+        PLATFORM_RUNTIME.get_or_init(|| {
+            nagoya::runtime::Runtime::builder()
+                .workers(1)
+                .label("chuzz-webauthn")
+                .build()
+        })
+    }) else {
         let mut requests = lock(&REQUESTS);
         requests.jobs.remove(&id);
         if requests.active == Some(id) {
             requests.active = None;
         }
         return Error::unknown().wire();
-    }
+    };
+    let worker_job = Arc::clone(&job);
+    drop(runtime.spawn(async move {
+        let result = catch_unwind(AssertUnwindSafe(|| perform(&prepared, &worker_job)))
+            .unwrap_or_else(|_| Err(Error::unknown()));
+        {
+            let mut requests = lock(&REQUESTS);
+            if requests.active == Some(worker_job.id) {
+                requests.active = None;
+            }
+            if worker_job.discarded.load(Ordering::Acquire) {
+                requests.jobs.remove(&worker_job.id);
+            }
+        }
+        complete(Arc::clone(&worker_job), Arc::new(result));
+        worker_job
+    }));
     drop(nagoya::spawn(async move {
         if nagoya::timeout(
             job.deadline.saturating_duration_since(Instant::now()),
