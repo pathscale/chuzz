@@ -121,8 +121,22 @@ fn trace_native_phase_profile(document: &PageDocument) {
     let [frame_scopes, collection_batches, allocations] = profile.counts;
     let [frame, native_wrapper, collection, property, allocation, host, budget, step, call_capture] =
         profile.exclusive_ns;
-    let record = serde_json::json!({
+    let [cold, bundle, parse, semantic, lower, lower_index, lower_build, cfg_verify,
+        lower_verify, wrapper_build, wrapper_compile, wrapper_maps, prepare, eager, emit, publish] =
+        profile.compiler_ns;
+    #[allow(unused_mut)]
+    let mut record = serde_json::json!({
+        "compiler_ns": {
+            "cold": cold, "bundle": bundle, "parse": parse, "semantic": semantic,
+            "lower": lower, "lower_index": lower_index, "lower_build": lower_build,
+            "cfg_verify": cfg_verify, "lower_verify": lower_verify,
+            "wrapper_build": wrapper_build, "wrapper_compile": wrapper_compile,
+            "wrapper_maps": wrapper_maps, "prepare": prepare, "eager": eager,
+            "emit": emit, "publish": publish,
+        },
         "counts": {
+            "artifact_hits": profile.artifact_hits,
+
             "compilations": profile.compilations,
             "native_entries": profile.native_entries,
             "resource_checks": profile.resource_checks,
@@ -142,6 +156,16 @@ fn trace_native_phase_profile(document: &PageDocument) {
             "call_capture": call_capture,
         },
     });
+    #[cfg(feature = "native-dispatch-counts")]
+    {
+        let [chain_steps, leaf_entries, compact_entries, helper_dispatches, property_helpers, pure_host_gets] = profile.dispatch_counts;
+        record["dispatch_counts"] = serde_json::json!({
+            "guarded_chain_steps": chain_steps, "scalar_leaf_entries": leaf_entries,
+            "compact_call_entries": compact_entries, "helper_dispatches": helper_dispatches,
+            "property_helper_dispatches": property_helpers, "pure_host_method_gets": pure_host_gets,
+        });
+        record["helper_dispatch_histogram"] = serde_json::json!(profile.helper_dispatch_histogram);
+    }
     trace_line(format_args!("native-phase {record}"));
 }
 
@@ -1590,6 +1614,9 @@ fn serve_page(
     let policy = HeadlessPolicy::from_env()?;
     let native_profile = !policy.bot_child
         && std::env::var("CHUZZ_HEADLESS_NATIVE_PROFILE").as_deref() == Ok("1");
+    let native_dispatch_counts = !policy.bot_child
+        && cfg!(feature = "native-dispatch-counts")
+        && std::env::var("CHUZZ_HEADLESS_DISPATCH_COUNTS").as_deref() == Ok("1");
     let _submission_policy = policy.bot_child.then(FormSubmissionScope::restricted);
     let lookup_bridge = policy.bot_child && optional_env(PUBLIC_HTTPS_TARGET_ENV)?.is_some();
     let capacity = if policy.bot_child {
@@ -2228,7 +2255,7 @@ fn serve_page(
                     if !policy.bot_child =>
                 {
                     // Checkpoint the live realm for an unchanged GPU witness.
-                    if native_profile {
+                    if native_profile || native_dispatch_counts {
                         trace_native_phase_profile(&document);
                     }
                     match crate::webgpu::capture_gpu(&mut document, &target) {
@@ -2262,7 +2289,7 @@ fn serve_page(
                 ControlBridgeRequest::Diagnostics(DiagnosticsRequest::Metrics)
                     if !policy.bot_child =>
                 {
-                    if native_profile {
+                    if native_profile || native_dispatch_counts {
                         trace_native_phase_profile(&document);
                     }
                     DebugResponse::Metrics(RendererMetrics {
