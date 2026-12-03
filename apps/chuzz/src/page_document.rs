@@ -52,6 +52,8 @@ pub struct PageNativePhaseProfile {
     #[cfg(feature = "native-dispatch-counts")]
     pub helper_dispatch_histogram: Vec<[u64; 2]>,
     #[cfg(feature = "native-dispatch-counts")]
+    pub builtin_dispatch_histogram: Vec<(String, u64)>,
+    #[cfg(feature = "native-dispatch-counts")]
     pub constant_helper_dispatches: [u64; 7],
     #[cfg(feature = "native-dispatch-counts")]
     pub dispatch_routes: [u64; 14],

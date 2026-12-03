@@ -166,6 +166,7 @@ fn trace_native_phase_profile(document: &PageDocument) {
             "property_helper_dispatches": property_helpers, "pure_host_method_gets": pure_host_gets,
         });
         record["helper_dispatch_histogram"] = serde_json::json!(profile.helper_dispatch_histogram);
+        record["builtin_dispatch_histogram"] = serde_json::json!(profile.builtin_dispatch_histogram);
         let [undefined, null_count, hole, boolean, number, string, bigint] = profile.constant_helper_dispatches;
         let [call_same_module_successes, call_ordinary_closures, call_native_builtins, call_host, call_other, property_own_slot_gets, property_own_cache_gets, property_class_cache_gets, property_index_gets, property_generic_gets, property_generic_own_gets, property_generic_accessor_gets, property_host_gets, property_symbol_gets] = profile.dispatch_routes;
         record["dispatch_routes"] = serde_json::json!({
