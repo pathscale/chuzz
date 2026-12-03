@@ -678,7 +678,7 @@ fn run_worker(start: WorkerStart) {
         signal: blitz_traits::net::AbortSignal::default(),
         session_backing: None,
     };
-    if let Err(error) = crate::page_ekojit_bridge::install_worker_network(&mut document, network) {
+    if let Err(error) = crate::page_ekojit_bridge::install_worker_network(&mut document, network, url.as_str()) {
         return report(format!("worker network failed to start: {error}"));
     }
     let scope = Rc::new(WorkerScope {
