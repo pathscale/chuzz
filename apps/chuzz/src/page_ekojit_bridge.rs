@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use blitz_script_ekojit::embedder::{
@@ -139,7 +139,7 @@ struct BridgeState {
     host: Rc<RefCell<ChuzzPageRuntimeHost>>,
     callback_queue: RefCell<VecDeque<QueuedInvocation>>,
     callbacks: RefCell<HashMap<String, RetainedGuestCallback>>,
-    objects: RefCell<HashMap<String, HostObject>>,
+    objects: RefCell<HashMap<String, Weak<OpaqueGuestHandle>>>,
     channels_pump: RefCell<Option<EkojitHandle>>,
 }
 
@@ -431,14 +431,15 @@ fn to_chuzz(
                 }
                 Err(_) => {
                     let id = handle_id(handle);
-                    let object = state
-                        .objects
-                        .borrow()
-                        .get(&id)
-                        .cloned()
-                        .unwrap_or_else(|| HostObject::new(OpaqueGuestHandle(handle.clone())));
-                    state.objects.borrow_mut().insert(id, object.clone());
-                    HostValue::Object(object)
+                    let mut objects = state.objects.borrow_mut();
+                    if let Some(object) = objects.get(&id).and_then(Weak::upgrade) {
+                        return Ok(HostValue::Object(HostObject::from_root(object)));
+                    }
+                    // Live HostObjects own the handle. The cache only preserves identity.
+                    objects.retain(|_, object| object.strong_count() != 0);
+                    let object = Rc::new(OpaqueGuestHandle(handle.clone()));
+                    objects.insert(id, Rc::downgrade(&object));
+                    HostValue::Object(HostObject::from_root(object))
                 }
             }
         }
