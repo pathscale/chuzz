@@ -113,6 +113,38 @@ fn trace_line(args: std::fmt::Arguments<'_>) {
     let _ = writeln!(std::io::stderr().lock(), "chuzz-headless: {args}");
 }
 
+fn trace_native_phase_profile(document: &PageDocument) {
+    let Some(profile) = document.native_phase_profile() else {
+        return;
+    };
+    // Eko publishes fixed-order arrays. Emit only the selected numeric fields.
+    let [frame_scopes, collection_batches, allocations] = profile.counts;
+    let [frame, native_wrapper, collection, property, allocation, host, budget, step, call_capture] =
+        profile.exclusive_ns;
+    let record = serde_json::json!({
+        "counts": {
+            "compilations": profile.compilations,
+            "native_entries": profile.native_entries,
+            "resource_checks": profile.resource_checks,
+            "frame_scopes": frame_scopes,
+            "collection_batches": collection_batches,
+            "allocations": allocations,
+        },
+        "exclusive_ns": {
+            "frame": frame,
+            "native_wrapper": native_wrapper,
+            "collection": collection,
+            "property": property,
+            "allocation": allocation,
+            "host": host,
+            "budget": budget,
+            "step": step,
+            "call_capture": call_capture,
+        },
+    });
+    trace_line(format_args!("native-phase {record}"));
+}
+
 type Instant = std::time::Instant;
 static SCHEDULER_EPOCH: std::sync::OnceLock<Option<Instant>> = std::sync::OnceLock::new();
 
@@ -1094,7 +1126,7 @@ fn settle_immediate(
             // timer here can start an unrelated mesh build or animation while
             // the caller is waiting for its action acknowledgement. Timers run
             // on host ticks, between control requests.
-            document.poll_for_settle(None, false)
+            document.poll_for_settle(Some(supervisor::task_context()), false)
         };
         iterations = iterations.saturating_add(1);
         // A yielded promise slice is progress, not a failure to settle:
@@ -1556,6 +1588,8 @@ fn serve_page(
     // Start the private reader before loading, so losing the supervisor also
     // stops a worker wedged during bootstrap.
     let policy = HeadlessPolicy::from_env()?;
+    let native_profile = !policy.bot_child
+        && std::env::var("CHUZZ_HEADLESS_NATIVE_PROFILE").as_deref() == Ok("1");
     let _submission_policy = policy.bot_child.then(FormSubmissionScope::restricted);
     let lookup_bridge = policy.bot_child && optional_env(PUBLIC_HTTPS_TARGET_ENV)?.is_some();
     let capacity = if policy.bot_child {
@@ -1695,6 +1729,7 @@ fn serve_page(
                     &prelude,
                     Some(Viewport::new(width, height, 1.0, ColorScheme::Dark)),
                     Some(Arc::clone(&navigation) as _),
+                    native_profile,
                 ),
             );
             match loaded {
@@ -1802,6 +1837,7 @@ fn serve_page(
                 "",
                 Some(Viewport::new(width, height, 1.0, ColorScheme::Dark)),
                 None,
+                false,
             ))
             .map_err(|page_error| {
                 format!("{error}; the failure page did not load either: {page_error}")
@@ -2191,6 +2227,10 @@ fn serve_page(
                 ControlBridgeRequest::Diagnostics(DiagnosticsRequest::WebGpuCapture { target })
                     if !policy.bot_child =>
                 {
+                    // Checkpoint the live realm for an unchanged GPU witness.
+                    if native_profile {
+                        trace_native_phase_profile(&document);
+                    }
                     match crate::webgpu::capture_gpu(&mut document, &target) {
                         Ok(captured) => DebugResponse::Captured(captured),
                         Err(error) => DebugResponse::Error(error),
@@ -2222,6 +2262,9 @@ fn serve_page(
                 ControlBridgeRequest::Diagnostics(DiagnosticsRequest::Metrics)
                     if !policy.bot_child =>
                 {
+                    if native_profile {
+                        trace_native_phase_profile(&document);
+                    }
                     DebugResponse::Metrics(RendererMetrics {
                         revisions: headless_revisions(render_revision, &document),
                         queue_depth: Some(document.pending_task_count()),
