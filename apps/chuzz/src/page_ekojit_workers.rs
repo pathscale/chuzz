@@ -5,29 +5,32 @@
 //! (StructuredSerializeWithTransfer in the sending realm, StructuredDeserialize in the receiving
 //! one): transferred ArrayBuffers move their bytes and are detached in the sender.
 //!
-//! The worker thread parks on its inbox condition variable with the realm's next timer deadline
-//! as the timeout; posting a message, terminate() and the realm's own wakers notify it. The page
-//! side is woken through the waker its realm poll hook last saw.
+//! Each realm runs on one Nagoya owner lane. Idle realms suspend until a message, timer,
+//! or host completion wakes their task. The page side uses its realm poll hook's waker.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
+use std::future::poll_fn;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::task::{Context, Wake, Waker};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use blitz_dom::DocumentConfig;
+use blitz_dom::release::{ReleaseLease, Teardown};
+use blitz_dom::{Document, DocumentConfig};
 use blitz_script_ekojit::embedder::{HostHandle, HostValue, RealmHost};
 use blitz_script_ekojit::{EkojitDocument, NativePageDefect, PageSource};
 use blitz_traits::net::{Request, Url};
 use ekojit::native::{NativeFailure, SerializedMessage};
+use futures::future::{BoxFuture, FutureExt, WeakShared};
+use nagoya::runtime::{LocalAdmissionError, LocalRuntime, LocalTask};
 
 use crate::document_loader::NetProvider;
 
 const PAGE_KEY: &str = "chuzz.page.workers";
 const SCOPE_KEY: &str = "chuzz.worker.scope";
-/// Concurrent worker threads. A worker beyond this starts when another one ends.
+/// Owner lanes shared by dedicated worker realms.
 const WORKER_THREADS: usize = 8;
 const WORKER_STACK_BYTES: usize = 64 * 1024 * 1024;
 const MAX_WORKERS: usize = 64;
@@ -36,15 +39,33 @@ const SCRIPT_DEADLINE: Duration = Duration::from_secs(30);
 /// between two messages (a listener added by a promise reaction sees the next message).
 const MAX_EVENTS_PER_POLL: usize = 1;
 
-fn runtime() -> &'static nagoya::runtime::Runtime {
-    static RUNTIME: OnceLock<nagoya::runtime::Runtime> = OnceLock::new();
+fn runtime() -> &'static LocalRuntime {
+    static RUNTIME: OnceLock<LocalRuntime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
         nagoya::runtime::Runtime::builder()
             .workers(WORKER_THREADS)
             .label("chuzz-worker")
             .stack_size(WORKER_STACK_BYTES)
-            .build()
+            .build_local(MAX_WORKERS / WORKER_THREADS)
     })
+}
+
+fn start_worker(start: WorkerStart) -> Result<LocalTask, NativeFailure> {
+    static NEXT_LANE: AtomicUsize = AtomicUsize::new(0);
+    let first_lane = NEXT_LANE.fetch_add(1, Ordering::Relaxed) % WORKER_THREADS;
+    let runtime = runtime();
+    let mut factory = move || run_worker(start);
+    for offset in 0..WORKER_THREADS {
+        let lane = (first_lane + offset) % WORKER_THREADS;
+        match runtime.try_spawn_on(lane, factory) {
+            Ok(task) => return Ok(task),
+            Err(rejected) if rejected.reason == LocalAdmissionError::Full => {
+                factory = rejected.factory;
+            }
+            Err(_) => return Err(refused("worker runtime unavailable")),
+        }
+    }
+    Err(refused("worker limit"))
 }
 
 fn refused(message: &str) -> NativeFailure {
@@ -68,6 +89,7 @@ enum ToPage {
     Message(SerializedMessage),
     Error { message: String, filename: String, line: u32, column: u32 },
     Console { level: String, message: String },
+    Closed,
 }
 
 /// The page's inbound queue, shared with every worker thread of that page.
@@ -87,83 +109,68 @@ impl PageInbox {
     }
 }
 
-/// A worker's inbox: messages from the page, the terminate flag and the realm's own wake-ups.
+/// A worker's inbox and the waker for its owner task.
 #[derive(Default)]
 struct WorkerInbox {
     messages: VecDeque<SerializedMessage>,
     terminated: bool,
-    woken: bool,
+    waker: Option<Waker>,
 }
 
 #[derive(Default)]
 struct WorkerSignal {
     inbox: Mutex<WorkerInbox>,
-    ready: Condvar,
 }
 
 impl WorkerSignal {
     fn post(&self, message: SerializedMessage) {
-        if let Ok(mut inbox) = self.inbox.lock() {
+        let waker = {
+            let Ok(mut inbox) = self.inbox.lock() else {
+                return;
+            };
             if inbox.terminated {
                 return;
             }
             inbox.messages.push_back(message);
+            inbox.waker.clone()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
         }
-        self.ready.notify_one();
     }
 
-    fn terminate(&self) {
-        if let Ok(mut inbox) = self.inbox.lock() {
-            inbox.terminated = true;
-            inbox.messages.clear();
+    fn terminate(&self) -> bool {
+        let Ok(mut inbox) = self.inbox.lock() else {
+            return false;
+        };
+        if inbox.terminated {
+            return false;
         }
-        self.ready.notify_one();
+        inbox.terminated = true;
+        inbox.messages.clear();
+        inbox.waker = None;
+        true
     }
 
     fn terminated(&self) -> bool {
         self.inbox.lock().map_or(true, |inbox| inbox.terminated)
     }
 
-    /// Parks until a message, terminate() or a realm wake arrives, or `deadline` passes.
-    fn wait(&self, deadline: Option<Instant>) -> (Vec<SerializedMessage>, bool) {
-        let Ok(mut inbox) = self.inbox.lock() else {
-            return (Vec::new(), true);
+    /// Register readiness and take at most one message under the same lock.
+    fn begin_turn(&self, waker: &Waker, receive: bool) -> Option<(Option<SerializedMessage>, bool)> {
+        let mut inbox = self.inbox.lock().ok()?;
+        if inbox.terminated {
+            return None;
+        }
+        if inbox.waker.as_ref().is_none_or(|old| !old.will_wake(waker)) {
+            inbox.waker = Some(waker.clone());
+        }
+        let message = if receive {
+            inbox.messages.pop_front()
+        } else {
+            None
         };
-        while inbox.messages.is_empty() && !inbox.terminated && !inbox.woken {
-            match deadline {
-                Some(deadline) => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        break;
-                    }
-                    let Ok((next, _)) = self.ready.wait_timeout(inbox, deadline - now) else {
-                        return (Vec::new(), true);
-                    };
-                    inbox = next;
-                }
-                None => {
-                    let Ok(next) = self.ready.wait(inbox) else {
-                        return (Vec::new(), true);
-                    };
-                    inbox = next;
-                }
-            }
-        }
-        inbox.woken = false;
-        (inbox.messages.drain(..).collect(), inbox.terminated)
-    }
-}
-
-impl Wake for WorkerSignal {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        if let Ok(mut inbox) = self.inbox.lock() {
-            inbox.woken = true;
-        }
-        self.ready.notify_one();
+        Some((message, !inbox.messages.is_empty()))
     }
 }
 
@@ -174,6 +181,7 @@ const MAX_SCRIPT_URLS: usize = 16;
 const MAX_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
 
 type ScriptResult = Result<Arc<str>, String>;
+type ScriptLoad = BoxFuture<'static, ScriptResult>;
 
 #[derive(Default)]
 struct WorkerScriptCache {
@@ -183,44 +191,64 @@ struct WorkerScriptCache {
 #[derive(Default)]
 struct ScriptEntries {
     ready: VecDeque<(Url, Arc<str>)>,
-    pending: HashMap<Url, Arc<OnceLock<ScriptResult>>>,
+    pending: HashMap<Url, WeakShared<ScriptLoad>>,
     bytes: usize,
 }
 
 impl WorkerScriptCache {
-    fn load(&self, net: &Arc<NetProvider>, url: &Url) -> ScriptResult {
-        let fetch = || fetch_text(net, url).map(Arc::<str>::from);
+    async fn load(self: &Arc<Self>, net: &Arc<NetProvider>, url: &Url) -> ScriptResult {
         if !matches!(url.scheme(), "http" | "https") {
-            return fetch();
+            return fetch_text(net, url).await.map(Arc::<str>::from);
         }
         let flight = {
             let mut entries = self.entries.lock().unwrap();
             if let Some((_, source)) = entries.ready.iter().find(|(key, _)| key == url) {
                 return Ok(Arc::clone(source));
             }
-            Arc::clone(entries.pending.entry(url.clone()).or_default())
-        };
-        // OnceLock parks only callers loading this URL. Other URLs can fetch concurrently.
-        let result = flight.get_or_init(fetch);
-        let mut entries = self.entries.lock().unwrap();
-        if entries.pending.get(url).is_some_and(|current| Arc::ptr_eq(current, &flight)) {
-            entries.pending.remove(url);
-            if let Ok(source) = result
-                && source.len() <= MAX_SCRIPT_BYTES
-            {
-                while entries.ready.len() >= MAX_SCRIPT_URLS || entries.bytes + source.len() > MAX_SCRIPT_BYTES {
-                    let (_, evicted) = entries.ready.pop_front().unwrap();
-                    entries.bytes -= evicted.len();
+            if let Some(flight) = entries.pending.get(url).and_then(WeakShared::upgrade) {
+                flight
+            } else {
+                // The cache holds weak references so the last caller can cancel a load.
+                entries.pending.retain(|_, flight| flight.upgrade().is_some());
+                let cache = Arc::clone(self);
+                let net = Arc::clone(net);
+                let key = url.clone();
+                let flight = async move {
+                    let result = fetch_text(&net, &key).await.map(Arc::<str>::from);
+                    cache.finish_load(key, &result);
+                    result
                 }
-                entries.bytes += source.len();
-                entries.ready.push_back((url.clone(), Arc::clone(source)));
+                .boxed()
+                .shared();
+                entries
+                    .pending
+                    .insert(url.clone(), flight.downgrade().expect("unpolled script load"));
+                flight
             }
+        };
+        flight.await
+    }
+
+    fn finish_load(&self, url: Url, result: &ScriptResult) {
+        let mut entries = self.entries.lock().unwrap();
+        entries.pending.remove(&url);
+        if let Ok(source) = result
+            && source.len() <= MAX_SCRIPT_BYTES
+        {
+            while entries.ready.len() >= MAX_SCRIPT_URLS
+                || entries.bytes + source.len() > MAX_SCRIPT_BYTES
+            {
+                let (_, evicted) = entries.ready.pop_front().unwrap();
+                entries.bytes -= evicted.len();
+            }
+            entries.bytes += source.len();
+            entries.ready.push_back((url, Arc::clone(source)));
         }
-        result.clone()
     }
 }
 
-// Module loading requires an owned String at the ScriptFetcher boundary.
+// The native module graph loader uses the synchronous ScriptFetcher boundary for
+// the entry and its dependencies. A cache miss can occupy the owner lane.
 struct WorkerModuleScripts {
     cache: Arc<WorkerScriptCache>,
     net: Arc<NetProvider>,
@@ -228,7 +256,9 @@ struct WorkerModuleScripts {
 
 impl blitz_script::ScriptFetcher for WorkerModuleScripts {
     fn fetch(&self, url: &Url) -> Result<String, blitz_script::FetchError> {
-        self.cache.load(&self.net, url).map(|text| text.to_string()).map_err(blitz_script::FetchError::InvalidData)
+        nagoya::block_on(self.cache.load(&self.net, url))
+            .map(|text| text.to_string())
+            .map_err(blitz_script::FetchError::InvalidData)
     }
 }
 
@@ -236,16 +266,21 @@ struct PageWorkers {
     cache: Arc<WorkerScriptCache>,
     net: Arc<NetProvider>,
     inbox: Arc<PageInbox>,
-    workers: RefCell<HashMap<u64, Arc<WorkerSignal>>>,
+    lifetime: Arc<Teardown>,
+    workers: RefCell<HashMap<u64, PageWorker>>,
     next_id: Cell<u64>,
     pump: RefCell<Option<HostHandle>>,
 }
 
-impl Drop for PageWorkers {
+struct PageWorker {
+    signal: Arc<WorkerSignal>,
+    _task: LocalTask,
+}
+
+impl Drop for PageWorker {
     fn drop(&mut self) {
-        for signal in self.workers.borrow().values() {
-            signal.terminate();
-        }
+        self.signal.terminate();
+        // Dropping the task requests owner-side cancellation.
     }
 }
 
@@ -307,6 +342,7 @@ const PAGE_SOURCE: &str = r#"(function (g) {
   function deliver(id, kind, data, message, filename, line, column) {
     var worker = live[id];
     if (kind === 'console') { var log = console[message] || console.log; log.call(console, data); return; }
+    if (kind === 'closed') { delete live[id]; return; }
     if (!worker) return;
     if (kind === 'message') {
       fire(worker, { type: 'message', data: data, origin: '', lastEventId: '', source: null, ports: [], target: worker, currentTarget: worker });
@@ -330,6 +366,7 @@ pub(super) fn install_page(document: &mut EkojitDocument, net: Arc<NetProvider>)
         cache: Arc::default(),
         net,
         inbox: Arc::new(PageInbox { events: Mutex::new(VecDeque::new()), waker: Mutex::new(None) }),
+        lifetime: Arc::clone(&document.inner().teardown),
         workers: RefCell::new(HashMap::new()),
         next_id: Cell::new(1),
         pump: RefCell::new(None),
@@ -360,19 +397,33 @@ fn page_create(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<HostValu
     let url = Url::parse(&href).map_err(|_| refused("invalid worker URL"))?;
     let module = args.get(1).map(text_of).as_deref() == Some("module");
     let name = args.get(2).map(text_of).unwrap_or_default();
-    state.workers.borrow_mut().retain(|_, signal| !signal.terminated());
-    if state.workers.borrow().len() >= MAX_WORKERS {
+    let active = state
+        .workers
+        .borrow()
+        .values()
+        .filter(|worker| !worker.signal.terminated())
+        .count();
+    if active >= MAX_WORKERS {
         return Err(refused("worker limit"));
     }
     let id = state.next_id.get();
-    state.next_id.set(id + 1);
     let signal = Arc::new(WorkerSignal::default());
-    state.workers.borrow_mut().insert(id, Arc::clone(&signal));
-    let start = WorkerStart {
-        id, url, module, name, cache: Arc::clone(&state.cache), net: Arc::clone(&state.net),
-        page: Arc::clone(&state.inbox), signal,
-    };
-    drop(runtime().spawn(async move { run_worker(start) }));
+    let task = start_worker(WorkerStart {
+        id,
+        url,
+        module,
+        name,
+        cache: Arc::clone(&state.cache),
+        net: Arc::clone(&state.net),
+        page: Arc::clone(&state.inbox),
+        signal: Arc::clone(&signal),
+        page_lease: state.lifetime.lease(),
+    })?;
+    state.next_id.set(id + 1);
+    state
+        .workers
+        .borrow_mut()
+        .insert(id, PageWorker { signal, _task: task });
     Ok(HostValue::Number(id as f64))
 }
 
@@ -389,18 +440,16 @@ fn page_post(realm: &mut RealmHost<'_>, _: &[HostValue]) -> Result<HostValue, Na
         Err(failure) => return Err(failure),
     };
     // A terminated worker drops messages silently (the message is still serialized: transfers detach).
-    if let Some(signal) = state.workers.borrow().get(&(id as u64)) {
-        signal.post(message);
+    if let Some(worker) = state.workers.borrow().get(&(id as u64)) {
+        worker.signal.post(message);
     }
     Ok(HostValue::Boolean(true))
 }
 
 fn page_terminate(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<HostValue, NativeFailure> {
     let state = page_state(realm)?;
-    if let Some(HostValue::Number(id)) = args.first()
-        && let Some(signal) = state.workers.borrow_mut().remove(&(*id as u64))
-    {
-        signal.terminate();
+    if let Some(HostValue::Number(id)) = args.first() {
+        drop(state.workers.borrow_mut().remove(&(*id as u64)));
     }
     Ok(HostValue::Undefined)
 }
@@ -437,6 +486,10 @@ pub(super) fn poll_page(realm: &mut RealmHost<'_>, waker: Option<&Waker>) -> Res
                 vec![HostValue::Number(id as f64), utf16("console"), utf16(&message), utf16(&level)]
             }
             _ if !live => continue,
+            ToPage::Closed => {
+                drop(state.workers.borrow_mut().remove(&id));
+                vec![HostValue::Number(id as f64), utf16("closed")]
+            }
             ToPage::Message(message) => match realm.deserialize_message(message) {
                 Ok(data) => vec![HostValue::Number(id as f64), utf16("message"), data],
                 Err(_) => vec![HostValue::Number(id as f64), utf16("messageerror")],
@@ -474,6 +527,35 @@ struct WorkerStart {
     net: Arc<NetProvider>,
     page: Arc<PageInbox>,
     signal: Arc<WorkerSignal>,
+    page_lease: ReleaseLease,
+}
+
+struct WorkerCleanup {
+    document: Option<Box<EkojitDocument>>,
+    page: Arc<PageInbox>,
+    signal: Arc<WorkerSignal>,
+    id: u64,
+    page_lease: Option<ReleaseLease>,
+}
+
+impl Drop for WorkerCleanup {
+    fn drop(&mut self) {
+        let notify_page = self.signal.terminate();
+        if let Some(document) = self.document.take() {
+            let receipt = document.dispose();
+            if !receipt.complete() {
+                // Only the receipt and lease travel to the shared executor.
+                let page_lease = self.page_lease.take();
+                drop(nagoya::spawn(async move {
+                    receipt.released().await;
+                    drop(page_lease);
+                }));
+            }
+        }
+        if notify_page {
+            self.page.push(self.id, ToPage::Closed);
+        }
+    }
 }
 
 struct WorkerScope {
@@ -481,7 +563,7 @@ struct WorkerScope {
     url: Url,
     net: Arc<NetProvider>,
     page: Arc<PageInbox>,
-    closing: AtomicBool,
+    closing: Cell<bool>,
     started: Instant,
     pump: RefCell<Option<HostHandle>>,
 }
@@ -594,14 +676,14 @@ fn scope_post(realm: &mut RealmHost<'_>, _: &[HostValue]) -> Result<HostValue, N
         }
         Err(failure) => return Err(failure),
     };
-    if !scope.closing.load(Ordering::Relaxed) {
+    if !scope.closing.get() {
         scope.page.push(scope.id, ToPage::Message(message));
     }
     Ok(HostValue::Boolean(true))
 }
 
 fn scope_close(realm: &mut RealmHost<'_>, _: &[HostValue]) -> Result<HostValue, NativeFailure> {
-    scope_state(realm)?.closing.store(true, Ordering::Relaxed);
+    scope_state(realm)?.closing.set(true);
     Ok(HostValue::Undefined)
 }
 
@@ -630,22 +712,39 @@ fn scope_import(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<HostVal
     let Ok(url) = Url::parse(&href) else {
         return Ok(HostValue::Null);
     };
-    // importScripts is synchronous: the worker thread waits for the bounded fetch.
-    Ok(fetch_text(&scope.net, &url).map_or(HostValue::Null, |text| utf16(&text)))
+    // importScripts runs synchronously in the guest activation. Until Ekojit
+    // can suspend and resume the intrinsic, the fetch can block this lane.
+    Ok(nagoya::block_on(fetch_text(&scope.net, &url)).map_or(HostValue::Null, |text| utf16(&text)))
 }
 
-fn fetch_text(net: &Arc<NetProvider>, url: &Url) -> Result<String, String> {
-    let net = Arc::clone(net);
+async fn fetch_text(net: &NetProvider, url: &Url) -> Result<String, String> {
     let request = Request::get(url.clone());
-    match nagoya::block_on(async move { nagoya::timeout(SCRIPT_DEADLINE, net.fetch_async(request)).await }) {
+    match nagoya::timeout(SCRIPT_DEADLINE, net.fetch_async(request)).await {
         Ok(Ok((_, bytes))) => Ok(crate::decode::decode_body(&bytes)),
         Ok(Err(error)) => Err(format!("{error:?}")),
         Err(_) => Err(String::from("timed out")),
     }
 }
 
-fn run_worker(start: WorkerStart) {
-    let WorkerStart { id, url, module, name, cache, net, page, signal } = start;
+async fn run_worker(start: WorkerStart) {
+    let WorkerStart {
+        id,
+        url,
+        module,
+        name,
+        cache,
+        net,
+        page,
+        signal,
+        page_lease,
+    } = start;
+    let mut cleanup = WorkerCleanup {
+        document: None,
+        page: Arc::clone(&page),
+        signal: Arc::clone(&signal),
+        id,
+        page_lease: Some(page_lease),
+    };
     let report = |message: String| {
         page.push(id, ToPage::Error { message, filename: url.to_string(), line: 0, column: 0 });
     };
@@ -654,14 +753,18 @@ fn run_worker(start: WorkerStart) {
     } else {
         String::from("<!doctype html>")
     };
-    let config = DocumentConfig { base_url: Some(url.to_string()), ..Default::default() };
-    let mut document = match EkojitDocument::from_html(Arc::from(html), config, NativePageDefect::None) {
-        Ok(document) => document,
+    let lifetime = Teardown::new();
+    let abort = blitz_traits::net::AbortSignal::default();
+    let config = DocumentConfig {
+        base_url: Some(url.to_string()),
+        teardown: Some(Arc::clone(&lifetime)),
+        abort_signal: Some(abort.clone()),
+        ..Default::default()
+    };
+    let document = match EkojitDocument::from_html(Arc::from(html), config, NativePageDefect::None) {
+        Ok(document) => cleanup.document.insert(Box::new(document)).as_mut(),
         Err(error) => return report(format!("worker realm failed to start: {error}")),
     };
-    let waker = Waker::from(Arc::clone(&signal));
-    let wake = crate::net_bridge::PageWake::default();
-    wake.bind(Some(&waker));
     let network = crate::script_host::HostInstallContext {
         net: Arc::clone(&net),
         // Resolve ordinary relative requests from the worker script while
@@ -673,12 +776,12 @@ fn run_worker(start: WorkerStart) {
             net.initiator().document_url().cloned()
         },
         deadline: crate::net_bridge::WORKER_FETCH_DEADLINE,
-        wake,
-        lifetime: blitz_dom::release::Teardown::new(),
-        signal: blitz_traits::net::AbortSignal::default(),
+        wake: crate::net_bridge::PageWake::default(),
+        lifetime,
+        signal: abort,
         session_backing: None,
     };
-    if let Err(error) = crate::page_ekojit_bridge::install_worker_network(&mut document, network, url.as_str()) {
+    if let Err(error) = crate::page_ekojit_bridge::install_worker_network(document, network, url.as_str()) {
         return report(format!("worker network failed to start: {error}"));
     }
     let scope = Rc::new(WorkerScope {
@@ -686,7 +789,7 @@ fn run_worker(start: WorkerStart) {
         url: url.clone(),
         net: Arc::clone(&net),
         page: Arc::clone(&page),
-        closing: AtomicBool::new(false),
+        closing: Cell::new(false),
         started: Instant::now(),
         pump: RefCell::new(None),
     });
@@ -735,13 +838,20 @@ fn run_worker(start: WorkerStart) {
     }
     let mut error_cursor = document.runtime_errors().last().map_or(0, |entry| entry.sequence);
     let mut console_cursor = document.console_entries().last().map_or(0, |entry| entry.sequence);
+    if signal.terminated() {
+        return;
+    }
     if module {
         document.set_script_fetcher(WorkerModuleScripts { cache, net });
         if let Err(error) = document.execute_scripts() {
             report(format!("{error}"));
         }
     } else {
-        match cache.load(&net, &url) {
+        let source = cache.load(&net, &url).await;
+        if signal.terminated() {
+            return;
+        }
+        match source {
             Ok(text) => {
                 if let Err(error) = document.eval_source(Arc::new(PageSource { text, url: Arc::from(url.as_str()) })) {
                     report(format!("{error}"));
@@ -755,23 +865,19 @@ fn run_worker(start: WorkerStart) {
             }
         }
     }
-    let mut queued = VecDeque::new();
-    loop {
-        forward_diagnostics(&document, &page, id, &url, &mut error_cursor, &mut console_cursor);
-        if scope.closing.load(Ordering::Relaxed) {
-            break;
+    forward_diagnostics(document, &page, id, &url, &mut error_cursor, &mut console_cursor);
+    poll_fn(|cx| {
+        if scope.closing.get() {
+            return Poll::Ready(());
         }
-        let deadline = document.next_timer_delay().map(|delay| Instant::now() + delay);
-        let busy = document.has_pending_jobs() || !queued.is_empty();
-        let (messages, terminated) = signal.wait(if busy { Some(Instant::now()) } else { deadline });
-        if terminated {
-            break;
-        }
-        queued.extend(messages);
-        // One message task per turn; microtasks and timers run before the next one.
-        if let Some(message) = queued.pop_front() {
-            let pump = scope.pump.borrow().clone();
-            let Some(pump) = pump else { continue };
+        let Some((message, more_messages)) =
+            signal.begin_turn(cx.waker(), !document.has_pending_jobs())
+        else {
+            return Poll::Ready(());
+        };
+        // Keep the next message queued until the previous turn's checkpoint drains.
+        let pump = scope.pump.borrow().clone();
+        if let (Some(message), Some(pump)) = (message, pump) {
             let delivered = document.with_realm_host(|realm| {
                 let args = match realm.deserialize_message(message) {
                     Ok(data) => [utf16("message"), data],
@@ -782,15 +888,28 @@ fn run_worker(start: WorkerStart) {
             if let Err(failure) = delivered {
                 document.report_runtime_error(format!("{failure:?}"));
             }
-            forward_diagnostics(&document, &page, id, &url, &mut error_cursor, &mut console_cursor);
-            if signal.terminated() {
-                break;
-            }
+            forward_diagnostics(document, &page, id, &url, &mut error_cursor, &mut console_cursor);
         }
-        // Microtasks, due timers and host completions of the worker realm.
-        blitz_dom::Document::poll(&mut document, Some(Context::from_waker(&waker)));
-    }
-    signal.terminate();
+        if signal.terminated() {
+            return Poll::Ready(());
+        }
+
+        // Blitz binds PageWake through the host poll and arms its Nagoya timer
+        // with this context. It also wakes the task when microtasks remain.
+        document.poll_for_settle(
+            Some(Context::from_waker(cx.waker())),
+            !scope.closing.get(),
+        );
+        forward_diagnostics(document, &page, id, &url, &mut error_cursor, &mut console_cursor);
+        if scope.closing.get() {
+            return Poll::Ready(());
+        }
+        if more_messages && !document.has_pending_jobs() {
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
+    })
+    .await;
 }
 
 /// Console and error strings cross to the page as converted data, which has a byte quota: cap them.
