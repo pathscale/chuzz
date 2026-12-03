@@ -554,7 +554,7 @@ impl NetworkHost {
             })
             .filter_map(|(name, value)| value.to_str().ok().map(|value| (name.as_str(), value)))
             .collect::<Vec<_>>();
-        let bytes = response.body.to_vec();
+        let bytes = Vec::from(response.body);
         Ok(NetReply {
             status: response.status.as_u16(),
             status_text: response.status.canonical_reason().unwrap_or("").to_owned(),
