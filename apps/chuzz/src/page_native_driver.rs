@@ -728,6 +728,25 @@ impl PageRuntimeDriver for PageNativeDriver {
             ],
             #[cfg(feature = "native-dispatch-counts")]
             helper_dispatch_histogram: self.document.helper_dispatch_histogram(),
+            #[cfg(feature = "native-dispatch-counts")]
+            constant_helper_dispatches: telemetry.dispatch.constant_helper_dispatches,
+            #[cfg(feature = "native-dispatch-counts")]
+            dispatch_routes: [
+                telemetry.dispatch.call_same_module_successes,
+                telemetry.dispatch.call_ordinary_closures,
+                telemetry.dispatch.call_native_builtins,
+                telemetry.dispatch.call_host,
+                telemetry.dispatch.call_other,
+                telemetry.dispatch.property_own_slot_gets,
+                telemetry.dispatch.property_own_cache_gets,
+                telemetry.dispatch.property_class_cache_gets,
+                telemetry.dispatch.property_index_gets,
+                telemetry.dispatch.property_generic_gets,
+                telemetry.dispatch.property_generic_own_gets,
+                telemetry.dispatch.property_generic_accessor_gets,
+                telemetry.dispatch.property_host_gets,
+                telemetry.dispatch.property_symbol_gets,
+            ],
         })
     }
 
