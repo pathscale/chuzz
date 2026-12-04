@@ -4,7 +4,7 @@
 #include <sys/resource.h>
 
 // proc_listpids returns bytes. Include renderer, GPU, and utility children.
-int snapshot(int root, uint64_t *out, int capacity) {
+static int snapshot_rows(int root, uint64_t *out, int capacity, int width) {
     int ids[512] = {root}, length = 1, count = 0;
     for (int i = 0; i < length; i++) {
         int children[512];
@@ -17,10 +17,19 @@ int snapshot(int root, uint64_t *out, int capacity) {
         struct rusage_info_v4 usage = {0};
         if (proc_pid_rusage(ids[i], RUSAGE_INFO_V4, (rusage_info_t *)&usage)) continue;
         if (count == capacity) return -1;
-        out[count * 3] = ids[i];
-        out[count * 3 + 1] = usage.ri_instructions;
-        out[count * 3 + 2] = usage.ri_phys_footprint;
+        out[count * width] = ids[i];
+        out[count * width + 1] = usage.ri_instructions;
+        out[count * width + 2] = usage.ri_phys_footprint;
+        if (width == 4) out[count * width + 3] = usage.ri_user_time + usage.ri_system_time;
         count++;
     }
     return count;
+}
+
+int snapshot(int root, uint64_t *out, int capacity) {
+    return snapshot_rows(root, out, capacity, 3);
+}
+
+int snapshot_with_cpu(int root, uint64_t *out, int capacity) {
+    return snapshot_rows(root, out, capacity, 4);
 }

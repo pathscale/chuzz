@@ -28,13 +28,14 @@ try {
     const build = Bun.spawnSync(["xcrun", "clang", "-O2", "-dynamiclib",
       join(import.meta.dir, "qa-browser-tree-counter.c"), "-o", lib]);
     if (build.exitCode) throw Error(build.stderr.toString());
-    const counter = dlopen(lib, {snapshot:{args:["i32","ptr","i32"],returns:"i32"}});
-    return (pid: number, rows: BigUint64Array) => counter.symbols.snapshot(pid, ptr(rows), 512);
+    const counter = dlopen(lib, {snapshot_with_cpu:{args:["i32","ptr","i32"],returns:"i32"}});
+    return (pid: number, rows: BigUint64Array) => counter.symbols.snapshot_with_cpu(pid, ptr(rows), 512);
   }
   const snapshot = await loadCounter();
   async function run(engine: string) {
-    const rows = new BigUint64Array(1536);
+    const rows = new BigUint64Array(512 * 4);
     const counts = new Map<number, number>();
+    const cpu = new Map<number, number>();
     let peak = 0;
     let browser: ReturnType<typeof Bun.spawn>;
     function sample() {
@@ -42,18 +43,21 @@ try {
       if (size <= 0) throw Error("Process counters unavailable");
       let footprint = 0;
       for (let i = 0; i < size; i++) {
-        counts.set(Number(rows[3*i]), Number(rows[3*i+1]));
-        footprint += Number(rows[3*i+2]);
+        counts.set(Number(rows[4*i]), Number(rows[4*i+1]));
+        cpu.set(Number(rows[4*i]), Number(rows[4*i+3]));
+        footprint += Number(rows[4*i+2]);
       }
       peak = Math.max(peak, footprint);
-      return { instructions: [...counts.values()].reduce((a,b)=>a+b,0), footprint };
+      return { cpuNs: [...cpu.values()].reduce((a,b)=>a+b,0), instructions: [...counts.values()].reduce((a,b)=>a+b,0), footprint };
     }
-    const done = Promise.withResolvers<{count:number, ms:number, instructions:number, peakBytes:number}>();
+    const done = Promise.withResolvers<{count:number, ms:number, instructions:number, peakBytes:number, cpuMs:number}>();
+    let startCpuNs = 0;
     let start = 0, timer: ReturnType<typeof setInterval>;
     const server = Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req) {
       const path = new URL(req.url).pathname;
       if (path === "/start") {
         const baseline = sample();
+        startCpuNs = baseline.cpuNs;
         start = baseline.instructions;
         peak = baseline.footprint;
         timer = setInterval(sample, 5);
@@ -64,7 +68,7 @@ try {
         try {
           const result = await req.json();
           if (result.count !== 1500 || result.error || (compare && !(result.ms > 0))) throw Error(JSON.stringify(result));
-          done.resolve({count:result.count, ms:result.ms, instructions:end.instructions-start, peakBytes:peak});
+          done.resolve({count:result.count, ms:result.ms, instructions:end.instructions-start, peakBytes:peak, cpuMs:(end.cpuNs-startCpuNs)/1e6});
         } catch (error) { done.reject(error); }
         return new Response("ok");
       }
@@ -94,7 +98,7 @@ try {
       samples[engine].push(result);
       console.log(JSON.stringify({engine,...result}));
     }
-    for (const metric of ["instructions","ms","peakBytes"] as const) {
+    for (const metric of ["instructions","ms","peakBytes","cpuMs"] as const) {
       const median = (engine:"chrome"|"chuzz")=>samples[engine].map(r=>r[metric]).sort((a,b)=>a-b)[1];
       const actual=median("chuzz"),goal=median("chrome");
       console.log(JSON.stringify({metric,actual,goal,pass:actual<=goal}));
