@@ -41,10 +41,36 @@ pub(super) struct Frame {
     pub rgba: Option<Arc<Vec<u8>>>,
 }
 
+pub(super) struct Readback {
+    canvas: u64,
+    generation: u64,
+    buffer: Arc<wgpu::Buffer>,
+}
+
 impl DeviceConnection {
+    pub(super) fn clear_canvas_readback(&self) {
+        let readback = lock(&self.canvas_readback).take();
+        drop(readback);
+    }
+
+    fn release_canvas_readback(&self, canvas: u64) {
+        let mut slot = lock(&self.canvas_readback);
+        if slot
+            .as_ref()
+            .is_some_and(|readback| readback.canvas == canvas)
+        {
+            let readback = slot.take();
+            drop(slot);
+            drop(readback);
+        }
+    }
+
     fn publish_frame(&self, frame: Frame) {
         if let Some(owner) = self.owner.upgrade() {
             let mut owner = lock(&owner);
+            if self.lost.load(Ordering::Acquire) && frame.rgba.is_some() {
+                return;
+            }
             match &frame.rgba {
                 Some(rgba) => {
                     let image = Arc::new(RasterImageData::new(
@@ -88,12 +114,12 @@ impl DeviceConnection {
                 return Err(GpuError::validation("invalid canvas viewFormats"));
             }
         }
-        let bytes = u64::from(configuration.width) * u64::from(configuration.height) * 4;
-        if bytes > ALLOCATION_LIMIT {
-            return Err(GpuError::validation(
-                "WebGPU canvas allocation limit reached in chuzz",
-            ));
-        }
+        let bytes = (u64::from(configuration.width) * u64::from(configuration.height))
+            .checked_mul(4)
+            .filter(|&bytes| bytes <= ALLOCATION_LIMIT)
+            .ok_or_else(|| {
+                GpuError::validation("WebGPU canvas allocation limit reached in chuzz")
+            })?;
         {
             let mut resources = self.resources();
             if !resources.canvases.contains_key(&canvas) && resources.canvases.len() >= 64 {
@@ -102,6 +128,7 @@ impl DeviceConnection {
             resources.release_canvas(canvas);
             resources.canvases.insert(canvas, configuration.clone());
         }
+        self.release_canvas_readback(canvas);
         // Install a raster with the drawing-buffer dimensions immediately.
         // This supplies the replaced-element image path before the first submit.
         let mut rgba = vec![0; bytes as usize];
@@ -123,6 +150,7 @@ impl DeviceConnection {
     pub(super) fn unconfigure_canvas(&self, canvas: u64, args: Value) -> Result<Value, GpuError> {
         let generation: u64 = decode(args)?;
         self.resources().release_canvas(canvas);
+        self.release_canvas_readback(canvas);
         self.publish_frame(Frame {
             canvas,
             generation,
@@ -186,9 +214,13 @@ impl DeviceConnection {
                 .cloned()
                 .filter(|configuration| configuration.generation == present.generation)
                 .ok_or_else(|| GpuError::validation("GPUCanvasContext is not configured"))?;
+            if !resources.textures.get(&handle).is_some_and(|entry| {
+                entry.canvas == Some((present.canvas, present.generation))
+            }) {
+                return Err(GpuError::validation("invalid canvas current texture"));
+            }
             let entry = resources
                 .remove_texture(handle)
-                .filter(|entry| entry.canvas == Some((present.canvas, present.generation)))
                 .ok_or_else(|| GpuError::validation("invalid canvas current texture"))?;
             (entry, configuration)
         };
@@ -198,8 +230,10 @@ impl DeviceConnection {
         let row = width
             .checked_mul(4)
             .ok_or_else(|| GpuError::validation("canvas row overflow"))?;
-        let padded =
-            row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = row
+            .div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            .checked_mul(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            .ok_or_else(|| GpuError::validation("canvas row overflow"))?;
         let bytes = u64::from(padded) * u64::from(height);
         if bytes == 0 || bytes > ALLOCATION_LIMIT {
             return Err(GpuError::validation(
@@ -207,13 +241,26 @@ impl DeviceConnection {
             ));
         }
 
+        // The ordered worker owns the buffer until the copy and map finish.
+        // Cancellation or any failure drops it without returning it to the slot.
+        let cached = lock(&self.canvas_readback).take();
+        let reusable = cached.filter(|readback| {
+            readback.canvas == present.canvas
+                && readback.generation == present.generation
+                && readback.buffer.size() == bytes
+        });
         let buffer = checked(&self.device, || {
-            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("chuzz canvas readback"),
-                size: bytes,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
+            let buffer = reusable.map_or_else(
+                || {
+                    Arc::new(self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("chuzz canvas readback"),
+                        size: bytes,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    }))
+                },
+                |readback| readback.buffer,
+            );
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -241,12 +288,14 @@ impl DeviceConnection {
                 },
             );
             self.submit_gpu([encoder.finish()]);
-            Arc::new(buffer)
+            buffer
         })
         .await?;
         let rgba = map_read_with(&self.device, Arc::clone(&buffer), 0..bytes, |readback| {
             let mut rgba = Vec::with_capacity(row as usize * height as usize);
             let bgra = configuration.format == "bgra8unorm";
+            // Only copied texels leave this private buffer. Row padding
+            // and the trailing alignment bytes never enter the raster.
             for source in readback.chunks_exact(padded as usize) {
                 for pixel in source[..row as usize].as_chunks::<4>().0 {
                     let mut pixel = [pixel[0], pixel[1], pixel[2], pixel[3]];
@@ -274,8 +323,27 @@ impl DeviceConnection {
             rgba
         })
         .await?;
-        buffer.unmap();
+        checked(&self.device, || buffer.unmap()).await?;
         texture.destroy();
+        if !self
+            .resources()
+            .canvases
+            .get(&present.canvas)
+            .is_some_and(|current| current.generation == present.generation)
+        {
+            return Err(GpuError::validation("GPUCanvasContext is not configured"));
+        }
+        {
+            let mut slot = lock(&self.canvas_readback);
+            if self.lost.load(Ordering::Acquire) {
+                return Err(GpuError::validation("GPUDevice is lost or destroyed"));
+            }
+            *slot = Some(Readback {
+                canvas: present.canvas,
+                generation: present.generation,
+                buffer,
+            });
+        }
         self.publish_frame(Frame {
             canvas: present.canvas,
             generation: present.generation,

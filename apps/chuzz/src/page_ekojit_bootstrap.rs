@@ -718,6 +718,8 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
         gpuCommand(device.__gpuHandle, 'submit', 0, gpuList(commands).map(function (command) { return command.__gpuHandle; }), true);
         gpuCanvasContexts.forEach(function (context) {
           if (context.__chuzzDevice === device && context.__chuzzCurrentTexture) {
+            context.__chuzzSyncSize();
+            if (!context.__chuzzCurrentTexture) { return; }
             gpuCommand(device.__gpuHandle, 'present', context.__chuzzCurrentTexture.__gpuHandle, { canvas: context.__chuzzCanvasHandle, generation: context.__chuzzGeneration }, true);
             context.__chuzzCurrentTexture = null;
           }
@@ -903,13 +905,16 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
       context.__chuzzGpuWrapped = true; context.__chuzzCanvasHandle = Number(handle);
       if (canvas) { canvas.__chuzzWebGpuContext = context; }
       if (typeof gpuContextsByCanvas !== 'undefined') { gpuContextsByCanvas.set(Number(handle), context); }
+      var configuredWidth, configuredHeight;
       context.configure = function (configuration) {
         configuration = configuration || {};
         var device = configuration.device;
         if (!device || !device.__gpuHandle) { throw new TypeError('GPUCanvasConfiguration.device is required'); }
         var dimensions = canvasBufferSize(canvas, context), width = dimensions[0], height = dimensions[1];
         if (!Number.isFinite(width) || !Number.isFinite(height) || width < 0 || height < 0) { throw new TypeError('invalid canvas drawing buffer size'); }
+        if (context.__chuzzDevice && context.__chuzzDevice !== device) { context.unconfigure(); }
         context.__chuzzCurrentTexture = null;
+        configuredWidth = width; configuredHeight = height;
         context.__chuzzDevice = device; context.__chuzzGeneration = (context.__chuzzGeneration || 0) + 1;
         context.__chuzzConfiguration = { device: device, format: configuration.format || gpu.getPreferredCanvasFormat(), usage: configuration.usage == null ? GPUTextureUsage.RENDER_ATTACHMENT : configuration.usage, alphaMode: configuration.alphaMode || 'premultiplied', viewFormats: configuration.viewFormats || [] };
         gpuCommand(device.__gpuHandle, 'configure', context.__chuzzCanvasHandle, { generation: context.__chuzzGeneration, format: context.__chuzzConfiguration.format, usage: context.__chuzzConfiguration.usage, alphaMode: context.__chuzzConfiguration.alphaMode, viewFormats: context.__chuzzConfiguration.viewFormats, width: width, height: height }, true);
@@ -921,6 +926,13 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
         gpuCommand(context.__chuzzDevice.__gpuHandle, 'unconfigure', context.__chuzzCanvasHandle, context.__chuzzGeneration + 1, true);
         context.__chuzzDevice = null; context.__chuzzConfiguration = null; context.__chuzzCurrentTexture = null;
       };
+      context.__chuzzSyncSize = function (dimensions) {
+        if (!context.__chuzzConfiguration) { return; }
+        dimensions = dimensions || canvasBufferSize(canvas, context);
+        if (dimensions[0] !== configuredWidth || dimensions[1] !== configuredHeight) {
+          context.configure(context.__chuzzConfiguration);
+        }
+      };
       context.getConfiguration = function () { return context.__chuzzConfiguration || null; };
       var currentWidth, currentHeight;
       context.getCurrentTexture = function () {
@@ -928,6 +940,7 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
         if (!device || !config) { throw new TypeError('GPUCanvasContext is not configured'); }
         var dimensions = canvasBufferSize(canvas, context), width = dimensions[0], height = dimensions[1];
         if (!Number.isFinite(width) || !Number.isFinite(height) || width < 0 || height < 0) { throw new TypeError('invalid canvas drawing buffer size'); }
+        context.__chuzzSyncSize(dimensions);
         var args = { canvas: context.__chuzzCanvasHandle, generation: context.__chuzzGeneration, width: width, height: height };
         var current = context.__chuzzCurrentTexture;
         if (current && width === currentWidth && height === currentHeight) {

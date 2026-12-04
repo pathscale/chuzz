@@ -83,6 +83,7 @@ fn compressed_tail_mips_write_and_copy_through_webgpu_paths() {
             queue: Arc::new(queue),
             lost: Arc::new(AtomicBool::new(false)),
             loss_reason: Arc::new(Mutex::new(None)),
+            canvas_readback: Mutex::new(None),
             scopes: Mutex::new(Vec::new()),
             resources: Mutex::new(Resources::default()),
             inspection: Mutex::new(inspector::DeviceState::new(report)),

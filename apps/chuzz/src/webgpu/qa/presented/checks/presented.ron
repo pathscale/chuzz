@@ -15,4 +15,8 @@
         id: "data-presented-recapture", group: "webgpu", what: "capturing a presented canvas does not consume its pixels",
         subject: "canvas:#data", expect: GpuTextureInk, outcome_timeout_ms: 5000,
     ),
+    (
+        id: "canvas-readback-lifecycle", group: "webgpu", what: "repeated padded frames preserve every pixel across resize, unconfigure, reconfigure and device destruction",
+        click: Some("#readback"), subject: "READY: canvas readback lifecycle", expect: PaintsNamed, outcome_timeout_ms: 30000,
+    ),
 ]
