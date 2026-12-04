@@ -1,0 +1,7 @@
+[
+    (
+        id: "staged-buffer-lifetime", group: "webgpu",
+        what: "a recorded GPU copy reads the correct bytes after collection of the source wrapper",
+        subject: "Staged copy passed", expect: PaintsNamed, outcome_timeout_ms: 8000,
+    ),
+]
