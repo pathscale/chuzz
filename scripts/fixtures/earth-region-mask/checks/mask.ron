@@ -1,0 +1,7 @@
+[
+    (
+        id: "earth-region-mask", group: "javascript",
+        what: "region mask wraps longitude, clamps latitude, and yields once per row",
+        subject: "PASS", expect: PaintsNamed, outcome_timeout_ms: 5000,
+    ),
+]

@@ -1,0 +1,42 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Earth region mask</title>
+<p id="result">pending</p>
+<script>
+// Four-column version of the v143 continent worker's mask expansion.
+function* expandMask(input, width) {
+  const output = new Uint8Array(input.length);
+  for (let row = 0; row < input.length; row += width) {
+    yield;
+    const above = row === 0 ? row : row - width;
+    const below = row + width === input.length ? row : row + width;
+    const last = width - 1;
+    const first = input[above] | input[row] | input[below];
+    let left = input[above + last] | input[row + last] | input[below + last];
+    let center = first;
+    for (let col = 1; col < width; col++) {
+      const right = input[above + col] | input[row + col] | input[below + col];
+      output[row + col - 1] = left | center | right;
+      left = center;
+      center = right;
+    }
+    output[row + last] = left | center | first;
+  }
+  return output;
+}
+
+const cursor = expandMask(new Uint8Array([1,0,0,0, 0,0,0,0, 0,0,2,0]), 4);
+let step = cursor.next();
+let rows = 0;
+while (!step.done && rows < 4) {
+  rows++;
+  step = cursor.next();
+}
+const expected = [1,1,0,1, 1,3,2,3, 0,2,2,2];
+if (rows !== 3 || !step.done || !(step.value instanceof Uint8Array) ||
+    step.value.length !== expected.length) throw Error("Wrong region mask shape");
+for (let i = 0; i < expected.length; i++) {
+  if (step.value[i] !== expected[i]) throw Error("Wrong region mask at " + i);
+}
+document.querySelector("#result").textContent = "PASS";
+</script>
