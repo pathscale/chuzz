@@ -16,6 +16,8 @@ use peniko::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::script_host::HostError;
+
 use super::{Bridge, lock};
 
 mod backing;
@@ -387,38 +389,37 @@ fn image_data(source: &Image, inputs: &[Arc<Vec<u8>>]) -> Result<ImageData> {
     })
 }
 
-fn resolve_native_image(host: &Host, source: &mut Image) -> Result<()> {
+fn resolve_native_image(host: &Host, source: &mut Image) -> Result<bool> {
     let handles = [source.video, source.bitmap, source.native];
     if handles.iter().filter(|handle| handle.is_some()).count() != 1 {
         return Err("invalid native canvas image descriptor".to_owned());
     }
-    let image = if let Some(handle) = source.video {
+    let (image, origin_clean) = if let Some(handle) = source.video {
         let frame = host.bridge.state().media_frames.take(handle)?;
-        raster_image(&frame.image)
+        (raster_image(&frame.image), false)
     } else if let Some(handle) = source.bitmap {
-        let image = host
-            .bridge
-            .state()
+        let state = host.bridge.state();
+        let entry = state
             .images
             .bitmaps
             .get(&handle)
-            .cloned()
             .ok_or("ImageBitmap is closed or invalid")?;
-        raster_image(&image)
+        (raster_image(&entry.image), entry.origin_clean)
     } else {
         let handle = source
             .native
             .ok_or("invalid native canvas image descriptor")?;
-        lock(&host.sources)
+        let image = lock(&host.sources)
             .get(&handle)
             .cloned()
-            .ok_or("native canvas image is unavailable")?
+            .ok_or("native canvas image is unavailable")?;
+        (image, false)
     };
     if image.width != source.width || image.height != source.height {
         return Err("native canvas image dimensions changed".to_owned());
     }
     source.resolved = Some(image);
-    Ok(())
+    Ok(origin_clean)
 }
 
 /// The pixel-aligned part of `source` covering `x0..x1` by `y0..y1`, as a
@@ -592,6 +593,7 @@ struct Clip {
 struct Canvas {
     width: u32,
     height: u32,
+    origin_clean: bool,
     backing: backing::Backing,
     image: Option<ImageData>,
     image_cache: Arc<Mutex<ImageCache>>,
@@ -612,6 +614,7 @@ impl Canvas {
         Ok(Self {
             width,
             height,
+            origin_clean: true,
             backing: backing::Backing::new(width, height),
             image: None,
             image_cache,
@@ -1407,6 +1410,33 @@ pub(super) fn native_source(host: &Host, id: u64) -> Option<Arc<RasterImageData>
     })
 }
 
+pub(super) fn external_snapshot(
+    host: &Host,
+    id: u64,
+    width: u32,
+    height: u32,
+) -> std::result::Result<Arc<RasterImageData>, HostError> {
+    let mut canvases = lock(&host.canvases);
+    let canvas = canvases
+        .get_mut(&id)
+        .filter(|canvas| canvas.width == width && canvas.height == height)
+        .ok_or_else(|| {
+            HostError::new("InvalidStateError", "native 2D canvas is unavailable or resized")
+        })?;
+    if !canvas.origin_clean {
+        return Err(HostError::new("SecurityError", "2D canvas is not origin-clean"));
+    }
+    if width == 0 || height == 0 {
+        return Err(HostError::new("InvalidStateError", "2D canvas has no pixels"));
+    }
+    // The backing caches straight sRGB RGBA, shared with paint until a write.
+    Ok(Arc::new(RasterImageData::new(
+        width,
+        height,
+        canvas.backing.snapshot(),
+    )))
+}
+
 fn execute(host: &Host, request: &mut Request, inputs: &[Arc<Vec<u8>>]) -> Result<CanvasReply> {
     let size = byte_count(request.width, request.height)?;
     let mut canvases = lock(&host.canvases);
@@ -1435,6 +1465,7 @@ fn execute(host: &Host, request: &mut Request, inputs: &[Arc<Vec<u8>>]) -> Resul
         );
     }
     for command in &mut request.commands {
+        let mut origin_clean = true;
         if let Some(image) = command
             .brush
             .as_mut()
@@ -1444,21 +1475,25 @@ fn execute(host: &Host, request: &mut Request, inputs: &[Arc<Vec<u8>>]) -> Resul
                 // Resolve at this command, not at the beginning of the batch.
                 // For self-draw this flushes the preceding commands and pins
                 // the old allocation while execute draws the new contents.
-                image.resolved = Some(
-                    canvases
-                        .get_mut(&source)
-                        .ok_or("native source canvas was released")?
-                        .source_image(),
-                );
+                let source = canvases
+                    .get_mut(&source)
+                    .ok_or("native source canvas was released")?;
+                origin_clean = source.origin_clean;
+                image.resolved = Some(source.source_image());
             } else if image.video.is_some() || image.bitmap.is_some() || image.native.is_some() {
-                resolve_native_image(host, image)?;
+                origin_clean = resolve_native_image(host, image)?;
+            } else {
+                // Pattern buffers can come from a legacy scratch-canvas read.
+                // Only putImageData is explicitly a caller-provided pixel write.
+                origin_clean = command.op == "putImageData";
             }
             image_data(image, inputs)?;
         }
-        canvases
+        let canvas = canvases
             .get_mut(&request.id)
-            .ok_or("invalid canvas")?
-            .execute(command, inputs, &host.fonts)?;
+            .ok_or("invalid canvas")?;
+        canvas.execute(command, inputs, &host.fonts)?;
+        canvas.origin_clean &= origin_clean;
     }
     let canvas = canvases.get_mut(&request.id).ok_or("invalid canvas")?;
     match request.action.as_str() {

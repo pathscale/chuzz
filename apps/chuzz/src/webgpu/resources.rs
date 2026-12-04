@@ -239,7 +239,6 @@ impl DeviceConnection {
             "createTexture" => self.create_texture(handle, args, None).await,
             "createView" => self.create_view(handle, args).await,
             "writeTexture" => self.write_texture(args).await,
-            "copyExternalImageToTexture" => self.copy_external_image(args).await,
             "destroyTexture" => {
                 let entry = self.resources().remove_texture(handle);
                 if let Some(entry) = entry {

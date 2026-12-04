@@ -698,10 +698,11 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
       queue.copyExternalImageToTexture = function (source, destination, size) {
         if (!source || !destination || !destination.texture || !size) { throw new TypeError('invalid external image copy arguments'); }
         var image = source.source || source;
-        if (!image.__gpuImageSource) { throw new TypeError('external image source is not a native ImageBitmap'); }
+        var descriptor = canvas2dBridge.externalSource(image) || image.__gpuImageSource;
+        if (!descriptor) { throw new TypeError('external image source is not a native ImageBitmap or 2D canvas'); }
         var target = textureCopy(destination);
         var args = {
-          source: image.__gpuImageSource,
+          source: descriptor,
           sourceOrigin: gpuOrigin(source.origin, 2),
           flipY: !!source.flipY,
           texture: target.texture,
@@ -1020,8 +1021,7 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
       var twoD = canvas && (canvas.__chuzz2dContext || native2dContexts.get(Number(canvasHandle)));
       if (twoD) {
         var size = canvasDimensions(canvas);
-        var pixels = __chuzzCopyBytes(canvasRequest({ action: 'snapshot', id: Number(canvasHandle), width: size[0], height: size[1] }, []));
-        return { width: size[0], height: size[1], image: { index: 0 }, inputs: [pixels] };
+        return { width: size[0], height: size[1], image: { canvas: Number(canvasHandle) }, inputs: [] };
       }
       if (source.__chuzzNativeImageHandle != null) {
         var imageWidth = Number(source.width), imageHeight = Number(source.height);
@@ -1054,6 +1054,7 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
           if (image.image.index != null) { descriptor.index = image.image.index; }
           if (image.image.bitmap != null) { descriptor.bitmap = image.image.bitmap; }
           if (image.image.native != null) { descriptor.native = image.image.native; }
+          if (image.image.canvas != null) { descriptor.canvas = image.image.canvas; }
           var command = {
             op: 'drawImage', n: values, state: canvasDrawState(context),
             brush: { kind: 'pattern', matrix: [1, 0, 0, 1, 0, 0], repetition: 'no-repeat', image: descriptor }
@@ -1095,8 +1096,9 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
       return null;
     };
     var nativeCanvasContextFactory = g.__chuzzCreateCanvasContext;
-    g.__chuzzCanvas2DBridge = {
+    var canvas2dBridge = g.__chuzzCanvas2DBridge = {
       request: canvasRequest,
+      externalSource: function () { return null; },
       copyBytes: function (value) { return new Uint8Array(__chuzzCopyBytes(value)); },
       copyBytesForInput: function (value) { return new Uint8Array(__chuzzCopyBytes(value)); },
       drawImage: function (context, source, args) {

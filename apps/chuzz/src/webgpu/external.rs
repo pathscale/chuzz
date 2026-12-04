@@ -6,9 +6,15 @@ use super::buffer::map_read;
 use super::resources::{ALLOCATION_LIMIT, checked, decode};
 use super::*;
 
+#[derive(Clone)]
+pub(super) struct BitmapEntry {
+    pub image: Arc<RasterImageData>,
+    pub origin_clean: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Images {
-    pub bitmaps: HashMap<u64, Arc<RasterImageData>>,
+    pub bitmaps: HashMap<u64, BitmapEntry>,
     pub(super) snapshots: HashMap<u64, Arc<RasterImageData>>,
     pub canvases: HashMap<u64, (u64, Arc<RasterImageData>)>,
     pub paint: HashMap<u64, Arc<RasterImageData>>,
@@ -40,6 +46,12 @@ pub(super) enum Source {
     Canvas {
         canvas: u64,
         generation: u64,
+        width: u32,
+        height: u32,
+    },
+    #[serde(rename = "canvas2d")]
+    Canvas2d {
+        canvas: u64,
         width: u32,
         height: u32,
     },
@@ -87,11 +99,11 @@ struct Copy {
 }
 
 fn byte_count(width: u32, height: u32) -> Result<usize, GpuError> {
-    let count = u64::from(width) * u64::from(height) * 4;
-    if width == 0 || height == 0 || count > ALLOCATION_LIMIT {
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels == 0 || pixels > ALLOCATION_LIMIT / 4 {
         return Err(GpuError::validation("invalid or oversized image in chuzz"));
     }
-    Ok(count as usize)
+    Ok((pixels * 4) as usize)
 }
 
 fn might_be_svg(bytes: &[u8]) -> bool {
@@ -261,12 +273,24 @@ impl Bridge {
         self.enqueue(request);
     }
 
+    fn bitmap_entry(&self, handle: u64) -> Result<BitmapEntry, GpuError> {
+        self.state()
+            .images
+            .bitmaps
+            .get(&handle)
+            .cloned()
+            .ok_or_else(|| GpuError::validation("ImageBitmap is closed or invalid"))
+    }
+
     pub(super) async fn resolve_source(
         &self,
         source: Source,
         operation: &'static str,
     ) -> Result<Arc<RasterImageData>, GpuError> {
         match source {
+            Source::Canvas2d { .. } => Err(GpuError::validation(
+                "2D canvas requires a native external image snapshot",
+            )),
             Source::Video { handle } => {
                 let frames = Arc::clone(&self.state().media_frames);
                 // Consume the handle without exposing pixels until provenance is tracked.
@@ -275,13 +299,7 @@ impl Bridge {
                     "video pixel extraction requires origin-clean tracking",
                 ))
             }
-            Source::Bitmap { handle } => self
-                .state()
-                .images
-                .bitmaps
-                .get(&handle)
-                .cloned()
-                .ok_or_else(|| GpuError::validation("ImageBitmap is closed or invalid")),
+            Source::Bitmap { handle } => Ok(self.bitmap_entry(handle)?.image),
             Source::Element { handle } => self
                 .state()
                 .images
@@ -350,15 +368,15 @@ impl Bridge {
     pub(super) async fn execute_image(&self, id: u64, command: Command) -> Result<Value, GpuError> {
         match command.op.as_str() {
             "closeImage" => {
-                let (image, cache) = {
+                let (entry, cache) = {
                     let mut state = self.state();
                     (
                         state.images.bitmaps.remove(&command.handle),
                         Arc::clone(&state.images.image_cache),
                     )
                 };
-                if let Some(image) = image {
-                    lock(&cache).remove(image.data.id());
+                if let Some(entry) = entry {
+                    lock(&cache).remove(entry.image.data.id());
                 }
                 Ok(Value::Null)
             }
@@ -374,8 +392,23 @@ impl Bridge {
                     .source
                     .take()
                     .ok_or_else(|| GpuError::validation("createImageBitmap requires a source"))?;
-                let source = self.resolve_source(source, "createImageBitmap").await?;
-                let image = bitmap(source, &options)?;
+                let BitmapEntry {
+                    image,
+                    origin_clean,
+                } = match source {
+                    Source::Bitmap { handle } => self.bitmap_entry(handle)?,
+                    source => {
+                        let origin_clean = matches!(
+                            source,
+                            Source::Pixels { .. } | Source::Encoded { node: None, .. }
+                        );
+                        BitmapEntry {
+                            image: self.resolve_source(source, "createImageBitmap").await?,
+                            origin_clean,
+                        }
+                    }
+                };
+                let image = bitmap(image, &options)?;
                 let mut state = self.state();
                 if !state.in_flight.get(&id).is_some_and(host::Flight::live) {
                     return Err(GpuError::internal("image request expired in chuzz"));
@@ -384,7 +417,7 @@ impl Bridge {
                     .images
                     .bitmaps
                     .values()
-                    .map(|image| image.data.len() as u64)
+                    .map(|entry| entry.image.data.len() as u64)
                     .sum::<u64>();
                 if command.handle == 0
                     || state.images.bitmaps.contains_key(&command.handle)
@@ -409,7 +442,13 @@ impl Bridge {
                     "height": image.height,
                     "data": data,
                 });
-                state.images.bitmaps.insert(command.handle, image);
+                state.images.bitmaps.insert(
+                    command.handle,
+                    BitmapEntry {
+                        image,
+                        origin_clean,
+                    },
+                );
                 Ok(value)
             }
             member => Err(GpuError::validation(format!(
@@ -619,7 +658,11 @@ impl DeviceConnection {
         )))
     }
 
-    pub(super) async fn copy_external_image(&self, args: Value) -> Result<Value, GpuError> {
+    pub(super) async fn copy_external_image(
+        &self,
+        args: Value,
+        snapshot: Option<Arc<RasterImageData>>,
+    ) -> Result<Value, GpuError> {
         let copy: Copy = decode(args)?;
         if copy.color_space != "srgb" {
             return Err(GpuError::validation(format!(
@@ -636,9 +679,16 @@ impl DeviceConnection {
             .owner
             .upgrade()
             .ok_or_else(|| GpuError::internal("image document was destroyed"))?;
-        let image = Bridge(owner)
-            .resolve_source(copy.source, "copyExternalImageToTexture")
-            .await?;
+        let bridge = Bridge(owner);
+        let image = match snapshot {
+            Some(image) => image,
+            None => bridge
+                .resolve_source(copy.source, "copyExternalImageToTexture")
+                .await?,
+        };
+        if image.data.len() != byte_count(image.width, image.height)? {
+            return Err(GpuError::validation("invalid external image byte length"));
+        }
         let [width, height, _] = copy.size;
         let [x, y] = copy.source_origin;
         if x > image.width
