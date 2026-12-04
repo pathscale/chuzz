@@ -389,8 +389,32 @@ fn send(host: &mut dyn ChuzzScriptHost, args: &[HostValue]) -> Result<HostValue,
     } else {
         None
     };
+    let mut snapshot = None;
+    if command
+        .pointer("/command/op")
+        .and_then(serde_json::Value::as_str)
+        == Some("copyExternalImageToTexture")
+        && let Some(source) = command.pointer("/command/args/source")
+        && source.get("kind").and_then(serde_json::Value::as_str) == Some("canvas2d")
+    {
+        // Capture at the queue call, before script can draw again or resize.
+        let external::Source::Canvas2d {
+            canvas,
+            width,
+            height,
+        } = serde_json::from_value(source.clone())
+            .map_err(|error| type_error(error.to_string()))?
+        else {
+            return Err(type_error("invalid native 2D canvas source"));
+        };
+        let object = host_object(host)?;
+        let native = object
+            .downcast_ref::<NativeHost>()
+            .expect("checked WebGPU host type");
+        snapshot = Some(canvas2d::external_snapshot(&native.canvas, canvas, width, height)?);
+    }
     // Resource commands carry opaque guards in args[2] until admission finishes.
-    let result = native_bridge(host)?.handle(command);
+    let result = native_bridge(host)?.handle(command, snapshot);
     if let Some((name, bytes)) = profile {
         crate::profile::span(crate::profile::Kind::Gpu, &name, started, bytes as u64, uploads.len() as u64);
     }

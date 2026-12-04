@@ -19,4 +19,12 @@
         id: "canvas-readback-lifecycle", group: "webgpu", what: "repeated padded frames preserve every pixel across resize, unconfigure, reconfigure and device destruction",
         click: Some("#readback"), subject: "READY: canvas readback lifecycle", expect: PaintsNamed, outcome_timeout_ms: 30000,
     ),
+    (
+        id: "external-presented-recapture", group: "webgpu", what: "the external image canvas remains capturable after its first capture",
+        subject: "canvas:#external", expect: GpuTextureInk, outcome_timeout_ms: 5000,
+    ),
+    (
+        id: "external-recaptured-texels", group: "webgpu", what: "the external image canvas retains its pre-mutation texels after recapture",
+        click: Some("#verify-recapture"), subject: "READY: external recapture preserves texels", expect: PaintsNamed, outcome_timeout_ms: 5000,
+    ),
 ]

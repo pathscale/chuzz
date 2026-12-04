@@ -185,6 +185,12 @@ pub(super) const SOURCE: &str = r#"(function (g) {
     return ctx;
   }
   function create(canvas) { var id=handle(canvas), old=contexts.get(id);if(old&&old.canvas===canvas)return old;var c=api(canvas);contexts.set(id,c);canvas.__chuzz2dContext=c;bridge.request({action:'reset',id:id,width:Number(canvas.width),height:Number(canvas.height)},[]);return c; }
+  bridge.externalSource=function(canvas){
+    var id=Number(canvas.__chuzzCanvasHandle), context=contexts.get(id);
+    if(!context||context.canvas!==canvas)return null;
+    var size=dimensions(canvas);
+    return {kind:'canvas2d',canvas:id,width:size[0],height:size[1]};
+  };
   g.__chuzzCreateCanvasContext=function(canvas,kind,options){kind=String(kind).toLowerCase();if(kind==='2d'){if(canvas.__chuzzContextKind&&canvas.__chuzzContextKind!=='2d')return null;canvas.__chuzzContextKind='2d';return canvas.__chuzz2dContext||create(canvas);}if(typeof bridge.createOther==='function')return bridge.createOther(canvas,kind,options);return null;};
   g.__chuzzCanvasResize=function(canvas){var id=Number(canvas.__chuzzCanvasHandle),c=contexts.get(id),w=Number(canvas.width),h=Number(canvas.height);if(!Number.isSafeInteger(id)||id<=0||!Number.isSafeInteger(w)||!Number.isSafeInteger(h)||w<0||h<0||w>MAX_SIDE||h>MAX_SIDE||w*h*4>MAX_BYTES)throw new RangeError('canvas dimensions exceed native limits');if(c){resets.get(id)();}};
   g.__chuzzCanvasDataURL=function(canvas,type){if(canvas.__chuzzContextKind&&canvas.__chuzzContextKind!=='2d')return 'data:,';return (canvas.__chuzz2dContext||create(canvas)).toDataURL(type);};

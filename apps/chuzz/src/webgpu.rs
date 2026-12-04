@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use blitz_dom::net::JxlDecodeBudget;
+use blitz_dom::node::RasterImageData;
 use serde_json::{Map, Value, json};
 
 mod binary;
@@ -189,6 +190,8 @@ enum Request {
         bytes: binary::Lease,
         #[serde(skip)]
         resource_identity: Option<ResourceIdentity>,
+        #[serde(skip)]
+        external_snapshot: Option<Arc<RasterImageData>>,
     },
     #[serde(skip)]
     ReleaseResource {
@@ -333,14 +336,18 @@ impl DeviceConnection {
         );
     }
 
-    async fn execute(&self, command: Command) -> Result<Value, GpuError> {
+    async fn execute(
+        &self,
+        command: Command,
+        external_snapshot: Option<Arc<RasterImageData>>,
+    ) -> Result<Value, GpuError> {
         self.begin_inspection_call(&command);
         if let Some(result) = self.inspection_command(&command) {
             self.end_inspection_call();
             return result;
         }
         let presenting = command.op == "present";
-        let result = self.execute_inner(command).await;
+        let result = self.execute_inner(command, external_snapshot).await;
         if presenting && result.is_ok() {
             self.inspection_flush(true);
         }
@@ -348,7 +355,11 @@ impl DeviceConnection {
         result
     }
 
-    async fn execute_inner(&self, command: Command) -> Result<Value, GpuError> {
+    async fn execute_inner(
+        &self,
+        command: Command,
+        external_snapshot: Option<Arc<RasterImageData>>,
+    ) -> Result<Value, GpuError> {
         match command.op.as_str() {
             "destroy" => {
                 self.inspection_flush(false);
@@ -390,6 +401,11 @@ impl DeviceConnection {
             _ => {
                 if self.lost.load(Ordering::Acquire) {
                     return Err(GpuError::validation("GPUDevice is lost or destroyed"));
+                }
+                if command.op == "copyExternalImageToTexture" {
+                    return self
+                        .copy_external_image(command.args, external_snapshot)
+                        .await;
                 }
                 self.execute_resource(command).await
             }
@@ -577,13 +593,23 @@ impl Bridge {
         lock(&self.0)
     }
 
-    fn handle(&self, mut message: Value) -> Result<Option<ResourceGuard>, serde_json::Error> {
+    fn handle(
+        &self,
+        mut message: Value,
+        snapshot: Option<Arc<RasterImageData>>,
+    ) -> Result<Option<ResourceGuard>, serde_json::Error> {
         // The internally tagged Request decoder buffers its fields. Move the
         // owned argument tree out first so large command batches bypass that copy.
         let command_args = message.pointer_mut("/command/args").map(Value::take);
         let mut request = serde_json::from_value::<Request>(message)?;
         let id = request.id().expect("page request has an ID");
-        if let Request::Command { command, bytes, .. } = &mut request {
+        if let Request::Command {
+            command,
+            bytes,
+            external_snapshot,
+            ..
+        } = &mut request {
+            *external_snapshot = snapshot;
             if let Some(args) = command_args {
                 command.args = args;
             }
@@ -757,6 +783,7 @@ impl Bridge {
                 command,
                 bytes,
                 resource_identity,
+                external_snapshot,
                 ..
             } => {
                 let _bytes = bytes;
@@ -776,7 +803,7 @@ impl Bridge {
                     flight.inspection = Some(call);
                 }
                 let handle = command.handle;
-                let result = device.execute(command).await;
+                let result = device.execute(command, external_snapshot).await;
                 if result.is_ok() && let Some(identity) = resource_identity {
                     let resources = device.resources();
                     match identity {

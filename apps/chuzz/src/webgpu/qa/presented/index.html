@@ -7,6 +7,8 @@
 <button id="readback">Exercise canvas readback</button>
 <p id="result" role="status">Waiting</p>
 <p id="readback-result" role="status">Waiting</p>
+<button id="verify-recapture" disabled>Verify recaptured texels</button>
+<p id="recapture-result" role="status"></p>
 <canvas id="data" width="32" height="32"></canvas>
 <canvas id="external" width="32" height="32"></canvas>
 <canvas id="readback-canvas" width="67" height="3"></canvas>
@@ -72,7 +74,27 @@
   };
 
   const result = document.getElementById('result');
+  const verifyRecapture = document.getElementById('verify-recapture');
+  const recaptureResult = document.getElementById('recapture-result');
+  const probe = document.createElement('canvas');
+  probe.width = 32; probe.height = 32;
+  const probePaint = probe.getContext('2d');
+  function hasExpectedTexels(name) {
+    probePaint.clearRect(0, 0, 32, 32);
+    probePaint.drawImage(document.getElementById(name), 0, 0);
+    const pixel = probePaint.getImageData(16, 16, 1, 1).data;
+    return pixel[0] > 240 && pixel[1] >= 24 && pixel[1] <= 40 && pixel[2] <= 24 && pixel[3] === 255;
+  }
+  verifyRecapture.onclick = () => {
+    try {
+      recaptureResult.textContent = hasExpectedTexels('external')
+        ? 'READY: external recapture preserves texels'
+        : 'FAIL: external recapture changed texels';
+    } catch (error) { recaptureResult.textContent = 'FAIL: ' + error.message; }
+  };
   document.getElementById('run').onclick = async () => {
+    verifyRecapture.setAttribute('disabled', '');
+    recaptureResult.textContent = '';
     try {
       const adapter = await navigator.gpu.requestAdapter();
       const device = await adapter.requestDevice();
@@ -108,6 +130,7 @@
           const paint = source.getContext('2d');
           paint.fillStyle = '#ff2010'; paint.fillRect(0, 0, 2, 2);
           device.queue.copyExternalImageToTexture({ source }, { texture }, [2, 2]);
+          paint.fillStyle = '#00ff00'; paint.fillRect(0, 0, 2, 2);
         }
         const context = document.getElementById(name).getContext('webgpu');
         context.configure({ device, format, alphaMode: 'opaque' });
@@ -128,16 +151,11 @@
       }
       // Stop drawing and allow presentation deliveries to leave the host queue.
       // Copying to 2D also verifies actual sampled pixels before inspector capture.
-      const probe = document.createElement('canvas');
-      probe.width = 32; probe.height = 32;
-      const paint = probe.getContext('2d');
       for (const name of ['data', 'external']) {
         let valid = false;
         for (let attempt = 0; attempt < 80; attempt++) {
           await new Promise(resolve => setTimeout(resolve, 25));
-          paint.drawImage(document.getElementById(name), 0, 0);
-          const pixel = paint.getImageData(16, 16, 1, 1).data;
-          if (pixel[0] > 240 && pixel[1] >= 24 && pixel[1] <= 40 && pixel[2] <= 24 && pixel[3] === 255) {
+          if (hasExpectedTexels(name)) {
             valid = true; break;
           }
         }
@@ -145,6 +163,7 @@
       }
       await new Promise(resolve => setTimeout(resolve, 250));
       if (errors.length) throw new Error(errors.join('; '));
+      verifyRecapture.removeAttribute('disabled');
       result.textContent = 'READY: sampled textures presented';
     } catch (error) { result.textContent = 'FAIL: ' + error.message; }
   };
