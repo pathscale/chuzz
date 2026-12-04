@@ -140,7 +140,7 @@ pub(super) fn from_html(
 #[derive(Clone)]
 pub(super) struct Host {
     canvases: Arc<Mutex<HashMap<u64, Canvas>>>,
-    sources: Arc<Mutex<HashMap<u64, ImageData>>>,
+    sources: Arc<Mutex<HashMap<u64, Arc<RasterImageData>>>>,
     image_cache: Arc<Mutex<ImageCache>>,
     transferred: Arc<Mutex<u64>>,
     fonts: Fonts,
@@ -409,11 +409,8 @@ fn resolve_native_image(host: &Host, source: &mut Image) -> Result<bool> {
         let handle = source
             .native
             .ok_or("invalid native canvas image descriptor")?;
-        let image = lock(&host.sources)
-            .get(&handle)
-            .cloned()
-            .ok_or("native canvas image is unavailable")?;
-        (image, false)
+        let image = native_source(host, handle).ok_or("native canvas image is unavailable")?;
+        (raster_image(&image), false)
     };
     if image.width != source.width || image.height != source.height {
         return Err("native canvas image dimensions changed".to_owned());
@@ -1392,22 +1389,20 @@ pub(super) fn native_set_source(
     {
         return Err("native canvas source allocation limit reached".to_owned());
     }
-    if let Some(previous) = sources.insert(id, raster_image(&image))
-        && previous.data.id() != image.data.id()
+    let dimensions = (image.width, image.height);
+    let data_id = image.data.id();
+    if let Some(previous) = sources.insert(id, image)
+        && previous.data.id() != data_id
     {
         lock(&host.image_cache).remove(previous.data.id());
     }
-    Ok((image.width, image.height))
+    Ok(dimensions)
 }
 
 pub(super) fn native_source(host: &Host, id: u64) -> Option<Arc<RasterImageData>> {
-    lock(&host.sources).get(&id).map(|image| {
-        Arc::new(RasterImageData::new(
-            image.width,
-            image.height,
-            Arc::new(image.data.data().to_vec()),
-        ))
-    })
+    // Sources are immutable. Share the original pixels and Blob identity with
+    // readback and GPU requests instead of allocating a new raster per lookup.
+    lock(&host.sources).get(&id).cloned()
 }
 
 pub(super) fn external_snapshot(
@@ -1538,4 +1533,41 @@ pub(super) fn encode_pixels(width: u32, height: u32, pixels: &[u8]) -> Result<Ve
         writer.finish().map_err(|error| error.to_string())?;
     }
     Ok(png)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_sources_share_pixels_and_keep_old_snapshots_alive() {
+        let host = native_host(Bridge::default());
+        let original = Arc::new(RasterImageData::new(2, 2, Arc::new(vec![7; 16])));
+        assert_eq!(
+            native_set_source(&host, 1, Arc::clone(&original)),
+            Ok((2, 2))
+        );
+
+        let snapshot = native_source(&host, 1).unwrap();
+        let second = native_source(&host, 1).unwrap();
+        assert!(Arc::ptr_eq(&original, &snapshot));
+        assert!(Arc::ptr_eq(&snapshot, &second));
+
+        let replacement = Arc::new(RasterImageData::new(2, 2, Arc::new(vec![9; 16])));
+        assert_eq!(
+            native_set_source(&host, 1, Arc::clone(&replacement)),
+            Ok((2, 2))
+        );
+        assert!(Arc::ptr_eq(&native_source(&host, 1).unwrap(), &replacement));
+        assert_eq!(snapshot.data.data(), &[7; 16]);
+
+        native_execute(
+            &host,
+            serde_json::json!({"action": "release", "id": 1}),
+            vec![],
+        )
+        .unwrap();
+        assert!(native_source(&host, 1).is_none());
+        assert_eq!(snapshot.data.data(), &[7; 16]);
+    }
 }
