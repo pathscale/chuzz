@@ -206,6 +206,11 @@ fn install_native_canvas_handles(document: &mut EkojitDocument) -> Result<(), St
       }
       return hasAssigned ? assigned : defaultValue;
     }
+    function resized() {
+      var context = canvas.__chuzzWebGpuContext;
+      if (context && context.__chuzzSyncSize) { context.__chuzzSyncSize(); }
+      if (typeof g.__chuzzCanvasResize === 'function') { g.__chuzzCanvasResize(canvas); }
+    }
     function set(value) {
       value = Number(value);
       var numeric = Number.isFinite(value) ? (Math.trunc(value) >>> 0) : 0;
@@ -213,13 +218,13 @@ fn install_native_canvas_handles(document: &mut EkojitDocument) -> Result<(), St
         try {
           canvas.setAttribute(name, String(numeric));
           hasAssigned = false;
-          if (typeof g.__chuzzCanvasResize === 'function') { g.__chuzzCanvasResize(canvas); }
+          resized();
           return;
         } catch (_) {}
       }
       assigned = numeric;
       hasAssigned = true;
-      if (typeof g.__chuzzCanvasResize === 'function') { g.__chuzzCanvasResize(canvas); }
+      resized();
     }
     // A canvas reached first through the prototype (parsed markup, innerHTML, cloneNode)
     // may already carry a size the page assigned as a plain property. Keep it.

@@ -4,10 +4,73 @@
 <title>Presented texture capture</title>
 <style>body { background: #182335; color: white; } canvas { width: 128px; height: 128px; }</style>
 <button id="run">Render sampled textures</button>
+<button id="readback">Exercise canvas readback</button>
 <p id="result" role="status">Waiting</p>
+<p id="readback-result" role="status">Waiting</p>
 <canvas id="data" width="32" height="32"></canvas>
 <canvas id="external" width="32" height="32"></canvas>
+<canvas id="readback-canvas" width="67" height="3"></canvas>
 <script type="module">
+  const readbackResult = document.getElementById('readback-result');
+  document.getElementById('readback').onclick = async () => {
+    const canvas = document.getElementById('readback-canvas');
+    const context = canvas.getContext('webgpu');
+    const probe = document.createElement('canvas');
+    const paint = probe.getContext('2d');
+    try {
+      const adapter = await navigator.gpu.requestAdapter();
+      const device = await adapter.requestDevice();
+      const errors = [];
+      device.addEventListener('uncapturederror', event => errors.push(event.error.message));
+      const config = { device, format: 'bgra8unorm', alphaMode: 'opaque' };
+      context.configure(config);
+      function expectPixels(color) {
+        probe.width = canvas.width;
+        probe.height = canvas.height;
+        paint.clearRect(0, 0, probe.width, probe.height);
+        paint.drawImage(canvas, 0, 0);
+        const pixels = paint.getImageData(0, 0, probe.width, probe.height).data;
+        if (!pixels.every((byte, i) => byte === color[i % 4])) {
+          throw new Error('unexpected pixels at ' + probe.width + 'x' + probe.height);
+        }
+      }
+      async function frame(r, g, b) {
+        device.pushErrorScope('validation');
+        const encoder = device.createCommandEncoder();
+        const pass = encoder.beginRenderPass({ colorAttachments: [{
+          view: context.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store',
+          clearValue: { r, g, b, a: 1 }
+        }] });
+        pass.end();
+        device.queue.submit([encoder.finish()]);
+        const error = await device.popErrorScope();
+        if (error) throw error;
+        await device.queue.onSubmittedWorkDone();
+        expectPixels([r * 255, g * 255, b * 255, 255]);
+      }
+      await frame(1, 0, 0);
+      await frame(0, 1, 0);
+      await frame(0, 0, 1);
+      canvas.width = 3;
+      canvas.height = 2;
+      await frame(1, 0, 1);
+      await frame(0, 1, 1);
+      context.unconfigure();
+      let rejected = false;
+      try { context.getCurrentTexture(); } catch (error) { rejected = error instanceof TypeError; }
+      if (!rejected) throw new Error('unconfigured canvas accepted a texture request');
+      context.configure(config);
+      await device.queue.onSubmittedWorkDone();
+      expectPixels([0, 0, 0, 255]);
+      await frame(1, 1, 0);
+      await frame(0, 0, 1);
+      device.destroy();
+      await device.lost;
+      if (errors.length) throw new Error(errors.join('; '));
+      readbackResult.textContent = 'READY: canvas readback lifecycle';
+    } catch (error) { readbackResult.textContent = 'FAIL: ' + error.message; }
+  };
+
   const result = document.getElementById('result');
   document.getElementById('run').onclick = async () => {
     try {

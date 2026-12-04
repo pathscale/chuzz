@@ -302,6 +302,7 @@ struct DeviceConnection {
     loss_reason: Arc<Mutex<Option<String>>>,
     scopes: Mutex<Vec<ErrorScope>>,
     resources: Mutex<Resources>,
+    canvas_readback: Mutex<Option<canvas::Readback>>,
     inspection: Mutex<inspector::DeviceState>,
 }
 
@@ -351,15 +352,12 @@ impl DeviceConnection {
         match command.op.as_str() {
             "destroy" => {
                 self.inspection_flush(false);
+                self.clear_canvas_readback();
                 // Removing resources also releases mapped allocations and views.
                 let resources = std::mem::take(&mut *self.resources());
                 drop(resources);
                 self.device.destroy();
-                post_loss(
-                    &self.owner,
-                    self.id,
-                    &self.lost,
-                    &self.loss_reason,
+                self.mark_lost(
                     "destroyed",
                     "GPUDevice.destroy() was called".to_owned(),
                 );
@@ -401,6 +399,7 @@ impl DeviceConnection {
 
 impl Drop for DeviceConnection {
     fn drop(&mut self) {
+        self.clear_canvas_readback();
         self.device.destroy();
     }
 }
@@ -549,6 +548,20 @@ fn post_loss(
         device,
         json!({"type": "lost", "reason": reason, "message": message}),
     );
+}
+
+impl DeviceConnection {
+    fn mark_lost(&self, reason: &str, message: String) {
+        post_loss(
+            &self.owner,
+            self.id,
+            &self.lost,
+            &self.loss_reason,
+            reason,
+            message,
+        );
+        self.clear_canvas_readback();
+    }
 }
 
 impl Bridge {
@@ -945,6 +958,7 @@ impl Bridge {
             loss_reason: Arc::new(Mutex::new(None)),
             scopes: Mutex::new(Vec::new()),
             resources: Mutex::new(Resources::default()),
+            canvas_readback: Mutex::new(None),
             inspection: Mutex::new(inspector::DeviceState::new(inspection)),
         });
         {
@@ -962,6 +976,7 @@ impl Bridge {
         let owner = connection.owner.clone();
         let lost = Arc::clone(&connection.lost);
         let loss_reason = Arc::clone(&connection.loss_reason);
+        let weak = Arc::downgrade(&connection);
         connection
             .device
             .set_device_lost_callback(move |reason, message| {
@@ -970,6 +985,9 @@ impl Bridge {
                     wgpu::DeviceLostReason::Unknown => "unknown",
                 };
                 post_loss(&owner, id, &lost, &loss_reason, reason, message);
+                if let Some(connection) = weak.upgrade() {
+                    connection.clear_canvas_readback();
+                }
             });
         let weak = Arc::downgrade(&connection);
         connection
