@@ -1,0 +1,96 @@
+// bun scripts/qa-shader-graph.ts [--compare]
+// QA_HOST_BIN selects Chuzz. CHROME_BIN selects installed Chrome for the A/B.
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const compare = Bun.argv.includes("--compare");
+const temp = await mkdtemp(join(tmpdir(), "shader-graph-qa-"));
+const fixture = await Bun.file(join(import.meta.dir, "fixtures/shader-graph-traversal.js")).text();
+try {
+  async function loadCounter() {
+    const {dlopen, ptr} = await import("bun:ffi");
+    const lib = join(temp, "counter.dylib");
+    const build = Bun.spawnSync(["xcrun", "clang", "-O2", "-dynamiclib",
+      join(import.meta.dir, "qa-browser-tree-counter.c"), "-o", lib]);
+    if (build.exitCode) throw Error(build.stderr.toString());
+    const counter = dlopen(lib, {snapshot:{args:["i32","ptr","i32"],returns:"i32"}});
+    return (pid: number, rows: BigUint64Array) => counter.symbols.snapshot(pid, ptr(rows), 512);
+  }
+  const snapshot = compare ? await loadCounter() : undefined;
+  async function run(engine: string) {
+    const rows = new BigUint64Array(1536);
+    const counts = new Map<number, number>();
+    let peak = 0;
+    let browser: ReturnType<typeof Bun.spawn>;
+    function sample() {
+      if (!snapshot) return {instructions:0, footprint:0};
+      const size = snapshot(browser.pid, rows);
+      if (size <= 0) throw Error("Process counters unavailable");
+      let footprint = 0;
+      for (let i = 0; i < size; i++) {
+        counts.set(Number(rows[3*i]), Number(rows[3*i+1]));
+        footprint += Number(rows[3*i+2]);
+      }
+      peak = Math.max(peak, footprint);
+      return { instructions: [...counts.values()].reduce((a,b)=>a+b,0), footprint };
+    }
+    const done = Promise.withResolvers<{count:number, ms:number, instructions:number, peakBytes:number}>();
+    let start = 0, timer: ReturnType<typeof setInterval>;
+    const server = Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req) {
+      const path = new URL(req.url).pathname;
+      if (path === "/start") {
+        const baseline = sample();
+        start = baseline.instructions;
+        peak = baseline.footprint;
+        if (snapshot) timer = setInterval(sample, 5);
+        return new Response("go");
+      }
+      if (path === "/done") {
+        const end = sample();
+        try {
+          const result = await req.json();
+          if (result.count !== 1500 || result.error || (compare && !(result.ms > 0))) throw Error(JSON.stringify(result));
+          done.resolve({count:result.count, ms:result.ms, instructions:end.instructions-start, peakBytes:peak});
+        } catch (error) { done.reject(error); }
+        return new Response("ok");
+      }
+      return new Response('<script>'+fixture+`
+        fetch("/start").then(()=>{let result;try{const begin=performance.now();const count=runTraversal();
+        result={count,ms:performance.now()-begin}}catch(e){result={error:String(e)}}
+        return fetch("/done",{method:"POST",body:JSON.stringify(result)})});
+      </script>`,{headers:{"Content-Type":"text/html"}});
+    }});
+    const chrome = engine === "chrome";
+    const profile = await mkdtemp(join(temp,"profile-"));
+    const host = chrome ? Bun.env.CHROME_BIN ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+      : Bun.env.QA_HOST_BIN ?? join(import.meta.dir,"../target/release/chuzz-headless");
+    try {
+      browser = Bun.spawn([host,...(chrome ? ["--headless=new","--no-first-run","--no-default-browser-check",
+        "--disable-background-networking","--disable-component-update","--user-data-dir="+profile] : []),
+        server.url.href],{stdout:"ignore",stderr:"inherit"});
+      const timeout = setTimeout(()=>done.reject(Error("Shader traversal timed out")),30000);
+      try {
+        return await Promise.race([done.promise,browser.exited.then(code=>{throw Error("Early exit "+code)})]);
+      } finally { clearTimeout(timeout);clearInterval(timer!);browser.kill();await browser.exited; }
+    } finally { server.stop(true); }
+  }
+  if (!compare) {
+    const result = await run("chuzz");
+    console.log("PASS shader graph traversal:", result.count, "verified visits");
+  }
+  else {
+    const samples = {chrome: [] as Awaited<ReturnType<typeof run>>[], chuzz: [] as Awaited<ReturnType<typeof run>>[]};
+    for (const engine of ["chrome","chuzz","chuzz","chrome","chrome","chuzz"] as const) {
+      const result = await run(engine);
+      samples[engine].push(result);
+      console.log(JSON.stringify({engine,...result}));
+    }
+    for (const metric of ["instructions","ms","peakBytes"] as const) {
+      const median = (engine:"chrome"|"chuzz")=>samples[engine].map(r=>r[metric]).sort((a,b)=>a-b)[1];
+      const actual=median("chuzz"),goal=median("chrome");
+      console.log(JSON.stringify({metric,actual,goal,pass:actual<=goal}));
+      if (actual>goal) process.exitCode=1;
+    }
+  }
+} finally {await rm(temp,{recursive:true,force:true,maxRetries:5,retryDelay:100});}

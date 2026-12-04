@@ -121,6 +121,11 @@ jobs:
             --features capture,javascript,scrollbars,webp,system-fonts \
             --test serves_inspection
 
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Check shader graph traversal on the packaged engine
+        run: bun scripts/qa-shader-graph.ts
+
       - name: Verify the release archive
         run: |
           cd target/headless-release
