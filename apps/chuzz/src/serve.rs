@@ -2268,7 +2268,12 @@ fn serve_page(
                     if !policy.bot_child =>
                 {
                     match crate::webgpu::inspect_gpu(&mut document) {
-                        Ok(report) => DebugResponse::WebGpu(report),
+                        Ok(report) => {
+                            for totals in crate::webgpu::gpu_allocation_totals(&document) {
+                                trace_line(format_args!("gpu-allocation {totals}"));
+                            }
+                            DebugResponse::WebGpu(report)
+                        }
                         Err(error) => DebugResponse::Error(error),
                     }
                 }
