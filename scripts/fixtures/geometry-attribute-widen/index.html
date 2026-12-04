@@ -1,0 +1,29 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Geometry attribute widening</title>
+<p id="result">pending</p>
+<script>
+function widen(attribute) {
+  const output = new Uint32Array(attribute.length);
+  for (let i = 0; i < attribute.length; i++) output[i] = attribute[i];
+  return output;
+}
+
+function check(Type, initial, expected) {
+  const storage = new Type(initial.length + 2);
+  storage.fill(7);
+  const attribute = storage.subarray(1, storage.length - 1);
+  attribute.set(initial);
+  const converted = widen(attribute);
+  const upload = new Uint32Array(converted.length);
+  upload.set(converted);
+  return upload.length === expected.length &&
+    expected.every((value, i) => upload[i] === value) &&
+    storage[0] === 7 && storage[storage.length - 1] === 7;
+}
+
+const signed = check(Int16Array, [-32768, -1, 0, 32767], [4294934528, 4294967295, 0, 32767]);
+const unsigned = check(Uint16Array, [0, 32767, 32768, 65535], [0, 32767, 32768, 65535]);
+const empty = check(Uint16Array, [], []);
+document.querySelector("#result").textContent = signed && unsigned && empty ? "PASS" : "FAIL";
+</script>
