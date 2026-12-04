@@ -253,6 +253,24 @@ fn intrinsic_trampoline(
         .ok_or_else(|| refused("intrinsic name is unavailable"))?
         .to_owned();
     let state = bridge_state(realm)?;
+    if name == crate::webgpu::native_host::PUT_BYTES_INTRINSIC
+        && let Some((EkojitValue::Bytes(bytes), range)) = args.split_first()
+        && std::ptr::fn_addr_eq(
+            state.host.borrow().registered_intrinsic(&name).map_err(host_error)?,
+            crate::webgpu::native_host::put_bytes_intrinsic as crate::script_host::HostIntrinsic,
+        )
+    {
+        let range = range
+            .iter()
+            .map(|value| to_chuzz(realm, &state, value))
+            .collect::<Result<Vec<_>, _>>()?;
+        let result = {
+            let host = state.host.borrow();
+            crate::webgpu::native_host::stage_upload(&*host, Ok(bytes.as_slice()), &range)
+                .map_err(host_error)?
+        };
+        return to_ekojit(realm, &state, &result);
+    }
     let args = args
         .iter()
         .map(|value| to_chuzz(realm, &state, value))

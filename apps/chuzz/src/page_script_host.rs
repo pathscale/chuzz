@@ -289,14 +289,17 @@ impl ChuzzPageRuntimeHost {
         name: &str,
         args: &[HostValue],
     ) -> Result<HostValue, HostError> {
+        let callback = self.registered_intrinsic(name)?;
+        callback(self, args)
+    }
+
+    pub(crate) fn registered_intrinsic(&self, name: &str) -> Result<HostIntrinsic, HostError> {
         self.ensure_live()?;
-        let (_, callback) = self
-            .state
+        self.state
             .intrinsics
             .get(name)
-            .copied()
-            .ok_or_else(|| HostError::new("TypeError", "unknown native intrinsic"))?;
-        callback(self, args)
+            .map(|(_, callback)| *callback)
+            .ok_or_else(|| HostError::new("TypeError", "unknown native intrinsic"))
     }
 
     pub fn retain_callback(

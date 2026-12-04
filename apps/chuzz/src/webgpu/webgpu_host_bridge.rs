@@ -11,6 +11,7 @@ use crate::script_host::{
 const STATE_KEY: &str = "chuzz.webgpu";
 const MAX_ID: u64 = 9_007_199_254_740_991;
 const RESOURCE_LIMIT: usize = 8192;
+pub(crate) const PUT_BYTES_INTRINSIC: &str = "__chuzzGpuPutBytes";
 
 fn subscribe(host: &mut dyn ChuzzScriptHost, args: &[HostValue]) -> Result<HostValue, HostError> {
     let callback = match args.first() {
@@ -282,21 +283,27 @@ fn materialize_output(bridge: &Bridge, value: serde_json::Value) -> Result<HostV
     }
 }
 
-fn put_bytes_intrinsic(
+pub(crate) fn put_bytes_intrinsic(
     host: &mut dyn ChuzzScriptHost,
     args: &[HostValue],
 ) -> Result<HostValue, HostError> {
-    let HostValue::Buffer(buffer) = args
-        .first()
-        .ok_or_else(|| type_error("expected an ArrayBuffer"))?
-    else {
+    let Some((HostValue::Buffer(buffer), range)) = args.split_first() else {
         return Err(type_error("expected an ArrayBuffer"));
     };
-    let offset = integer_arg(args, 1, "invalid WebGPU byte range")?;
-    let length = integer_arg(args, 2, "invalid WebGPU byte range")?;
     let bytes = buffer
         .as_bytes()
-        .map_err(|_| type_error("detached WebGPU upload"))?;
+        .map_err(|_| type_error("detached WebGPU upload"));
+    stage_upload(host, bytes, range)
+}
+
+pub(crate) fn stage_upload(
+    host: &dyn ChuzzScriptHost,
+    bytes: Result<&[u8], HostError>,
+    range: &[HostValue],
+) -> Result<HostValue, HostError> {
+    let offset = integer_arg(range, 0, "invalid WebGPU byte range")?;
+    let length = integer_arg(range, 1, "invalid WebGPU byte range")?;
+    let bytes = bytes?;
     let end = offset
         .checked_add(length)
         .filter(|end| *end <= bytes.len() as u64)
@@ -583,7 +590,7 @@ pub fn install(
     host.set_state(STATE_KEY, HostObject::new(NativeHost { bridge, canvas }))?;
 
     let intrinsics: [(&'static str, u8, HostIntrinsic); 12] = [
-        ("__chuzzGpuPutBytes", 3, put_bytes_intrinsic),
+        (PUT_BYTES_INTRINSIC, 3, put_bytes_intrinsic),
         ("__chuzzGpuTakeBytes", 1, take_bytes),
         ("__chuzzGpuReleaseBytes", 1, release_bytes),
         ("__chuzzGpuDiscardBytes", 1, discard_bytes),
