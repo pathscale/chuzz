@@ -279,6 +279,7 @@ wgpu = { version = "^29", default-features = false, features = [
 
 [target.'cfg(target_os = "macos")'.dependencies]
 backend-se = { workspace = true, optional = true }
+objc2-metal = { version = "^0.3.2", default-features = false, features = ["MTLDevice"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))'.dependencies]
 # Device output only. This release uses CoreAudio C bindings without objc2.

@@ -201,7 +201,7 @@ fn host_object(host: &dyn ChuzzScriptHost) -> Result<HostObject, HostError> {
     Ok(object)
 }
 
-fn native_bridge(host: &dyn ChuzzScriptHost) -> Result<Bridge, HostError> {
+pub(super) fn native_bridge(host: &dyn ChuzzScriptHost) -> Result<Bridge, HostError> {
     let object = host_object(host)?;
     Ok(object
         .downcast_ref::<NativeHost>()

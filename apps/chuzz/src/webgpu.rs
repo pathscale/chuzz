@@ -45,6 +45,12 @@ pub(crate) fn inspect_gpu(
     inspector::inspect_document(document)
 }
 
+pub(crate) fn gpu_allocation_totals(document: &crate::page_document::PageDocument) -> Vec<Value> {
+    native_host::native_bridge(&*document.host())
+        .map(|bridge| bridge.backend_allocation_totals())
+        .unwrap_or_default()
+}
+
 pub(crate) fn capture_gpu(
     document: &mut crate::page_document::PageDocument,
     target: &str,

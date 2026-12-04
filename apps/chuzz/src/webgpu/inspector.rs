@@ -415,6 +415,50 @@ impl Bridge {
         }
     }
 
+    pub(super) fn backend_allocation_totals(&self) -> Vec<Value> {
+        let mut devices = self.state().devices.values().cloned().collect::<Vec<_>>();
+        devices.sort_by_key(|connection| connection.id);
+        #[cfg(target_os = "macos")]
+        let mut metal_devices = std::collections::BTreeSet::new();
+        let mut totals = Vec::new();
+        for connection in devices {
+            let backend = lock(&connection.inspection).device.backend.clone();
+            #[cfg(target_os = "macos")]
+            if backend == "metal" {
+                use objc2_metal::MTLDevice as _;
+
+                // SAFETY: The guard is held for the read-only Metal queries.
+                if let Some(device) = unsafe { connection.device.as_hal::<wgpu::hal::api::Metal>() }
+                {
+                    let native = device.raw_device();
+                    let registry_id = native.registryID();
+                    // Multiple page devices can share this native Metal total.
+                    if metal_devices.insert(registry_id) {
+                        totals.push(json!({
+                            "backend": "metal",
+                            "scope": "native-metal-device",
+                            "registryId": registry_id,
+                            "estimatedCurrentAllocatedBytes": native.currentAllocatedSize(),
+                        }));
+                    }
+                }
+                continue;
+            }
+            if let Some(allocator) = connection.device.generate_allocator_report() {
+                totals.push(json!({
+                    "backend": backend,
+                    "scope": "wgpu-device-allocator",
+                    "device": connection.id,
+                    "liveAllocatedBytes": allocator.total_allocated_bytes,
+                    "reservedBytes": allocator.total_reserved_bytes,
+                    "liveAllocations": allocator.allocations.len(),
+                    "reservedBlocks": allocator.blocks.len(),
+                }));
+            }
+        }
+        totals
+    }
+
     pub(super) fn inspect(&self) -> WebGpuReport {
         let (session, devices) = {
             let state = self.state();
