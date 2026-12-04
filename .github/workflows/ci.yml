@@ -121,10 +121,14 @@ jobs:
             --features capture,javascript,scrollbars,webp,system-fonts \
             --test serves_inspection
 
-      - uses: oven-sh/setup-bun@v2
+      - name: Install the native QA harness
+        run: cargo install ps-qa --version ^0.9.4
 
       - name: Check shader graph traversal on the packaged engine
-        run: bun scripts/qa-shader-graph.ts
+        run: |
+          ps-qa qa-hosted --host "$PWD/target/release/chuzz-headless" \
+            --page "$PWD/scripts/fixtures/shader-graph/index.html" \
+            --checks scripts/fixtures/shader-graph/checks
 
       - name: Verify the release archive
         run: |

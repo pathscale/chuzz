@@ -5,8 +5,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const compare = Bun.argv.includes("--compare");
+const page = join(import.meta.dir, "fixtures/shader-graph");
+if (!compare) {
+  const qa = Bun.env.PS_QA_BIN ?? "ps-qa";
+  const host = Bun.env.QA_HOST_BIN ?? join(import.meta.dir, "../target/release/chuzz-headless");
+  const scratch = await mkdtemp(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "shader-qa-"));
+  let code;
+  try {
+    const verdict = Bun.spawnSync([qa, "qa-hosted", "--app", join(import.meta.dir, "..", "ps-qa.ron"), "--host", host,
+    "--page", join(page, "index.html"), "--checks", join(page, "checks")],
+    { stdout: "inherit", stderr: "inherit", env: {...Bun.env, CHUZZ_CONTROL_DIR:scratch, CHUZZ_CACHE_DIR:scratch, CHUZZ_PROFILE_DIR:scratch} });
+    code = verdict.exitCode ?? 1;
+  } finally { await rm(scratch,{recursive:true,force:true}); }
+  process.exit(code);
+}
 const temp = await mkdtemp(join(tmpdir(), "shader-graph-qa-"));
-const fixture = await Bun.file(join(import.meta.dir, "fixtures/shader-graph-traversal.js")).text();
+const fixture = await Bun.file(join(page, "traversal.js")).text();
 try {
   async function loadCounter() {
     const {dlopen, ptr} = await import("bun:ffi");
@@ -17,14 +31,13 @@ try {
     const counter = dlopen(lib, {snapshot:{args:["i32","ptr","i32"],returns:"i32"}});
     return (pid: number, rows: BigUint64Array) => counter.symbols.snapshot(pid, ptr(rows), 512);
   }
-  const snapshot = compare ? await loadCounter() : undefined;
+  const snapshot = await loadCounter();
   async function run(engine: string) {
     const rows = new BigUint64Array(1536);
     const counts = new Map<number, number>();
     let peak = 0;
     let browser: ReturnType<typeof Bun.spawn>;
     function sample() {
-      if (!snapshot) return {instructions:0, footprint:0};
       const size = snapshot(browser.pid, rows);
       if (size <= 0) throw Error("Process counters unavailable");
       let footprint = 0;
@@ -43,7 +56,7 @@ try {
         const baseline = sample();
         start = baseline.instructions;
         peak = baseline.footprint;
-        if (snapshot) timer = setInterval(sample, 5);
+        timer = setInterval(sample, 5);
         return new Response("go");
       }
       if (path === "/done") {
@@ -75,11 +88,6 @@ try {
       } finally { clearTimeout(timeout);clearInterval(timer!);browser.kill();await browser.exited; }
     } finally { server.stop(true); }
   }
-  if (!compare) {
-    const result = await run("chuzz");
-    console.log("PASS shader graph traversal:", result.count, "verified visits");
-  }
-  else {
     const samples = {chrome: [] as Awaited<ReturnType<typeof run>>[], chuzz: [] as Awaited<ReturnType<typeof run>>[]};
     for (const engine of ["chrome","chuzz","chuzz","chrome","chrome","chuzz"] as const) {
       const result = await run(engine);
@@ -92,5 +100,4 @@ try {
       console.log(JSON.stringify({metric,actual,goal,pass:actual<=goal}));
       if (actual>goal) process.exitCode=1;
     }
-  }
 } finally {await rm(temp,{recursive:true,force:true,maxRetries:5,retryDelay:100});}

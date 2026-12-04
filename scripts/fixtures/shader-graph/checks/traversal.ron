@@ -1,0 +1,8 @@
+[
+    (
+        id: "shader-graph-traversal", group: "javascript",
+        what: "the shader graph preserves child identity, enumeration order, indices and filtering across 300 traversals",
+        click: Some("#run"), subject: "Verified visits: 1500", expect: PaintsNamed,
+        outcome_timeout_ms: 5000,
+    ),
+]
