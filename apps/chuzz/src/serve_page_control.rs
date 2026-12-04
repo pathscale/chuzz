@@ -207,15 +207,15 @@ impl Receiver {
                         || self.page_turn_time.get() >= PAGE_TURN_BUDGET)
                         && let Some(request) = self.pop_control()
                     {
-                        return Ok(request);
+                        return ("control_at_page_cap", Ok(request));
                     }
                     if self.ready.page.swap(false, Ordering::AcqRel) {
                         self.consecutive_page_turns.set(turns.saturating_add(1));
-                        return Err(RecvTimeoutError::Timeout);
+                        return ("page_wake", Err(RecvTimeoutError::Timeout));
                     }
                 }
                 if let Some(request) = self.pop_control() {
-                    return Ok(request);
+                    return ("control", Ok(request));
                 }
                 if !self
                     .ready
@@ -224,7 +224,7 @@ impl Receiver {
                     .unwrap_or_else(|poison| poison.into_inner())
                     .producer_open
                 {
-                    return Err(RecvTimeoutError::Disconnected);
+                    return ("disconnected", Err(RecvTimeoutError::Disconnected));
                 }
                 // Await even when enable reserved a permit. Polling consumes
                 // it; dropping an unpolled reservation returns the permit and
@@ -232,14 +232,19 @@ impl Receiver {
                 notification.await;
             }
         };
-        crate::profile::block_on("rust.wait.headless_receive", async {
+        let started = super::scheduler_now();
+        let (wake_reason, result) = crate::profile::block_on("rust.wait.headless_receive", async {
             match timeout {
                 Some(timeout) => nagoya::timeout(timeout, next)
                     .await
-                    .unwrap_or(Err(RecvTimeoutError::Timeout)),
+                    .unwrap_or(("deadline_expired", Err(RecvTimeoutError::Timeout))),
                 None => next.await,
             }
-        })
+        });
+        if let Some(start) = started {
+            super::trace_headless_receive(wake_reason, start, timeout, std::time::Instant::now());
+        }
+        result
     }
     pub(super) fn try_recv(&self) -> Result<DocumentRequest, TryRecvError> {
         if let Some(request) = self.pop_control() {

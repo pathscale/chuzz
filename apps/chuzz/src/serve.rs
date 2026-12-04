@@ -233,6 +233,23 @@ pub(crate) fn scheduler_event(
     }
 }
 
+fn trace_headless_receive(
+    wake_reason: &str,
+    start: Instant,
+    timeout: Option<Duration>,
+    end: Instant,
+) {
+    if let Some(Some(epoch)) = SCHEDULER_EPOCH.get() {
+        let start_ns = start.duration_since(*epoch).as_nanos();
+        let requested_deadline_ns = timeout.map(|timeout| start_ns + timeout.as_nanos());
+        let end_ns = end.duration_since(*epoch).as_nanos();
+        trace_line(format_args!(
+            "scheduler rust.wait.headless_receive wake_reason={wake_reason} start_ns={start_ns} requested_deadline_ns={requested_deadline_ns:?} end_ns={end_ns} elapsed_ns={}",
+            end.duration_since(start).as_nanos()
+        ));
+    }
+}
+
 pub(crate) struct SchedulerSpan {
     event: &'static str,
     id: u64,
