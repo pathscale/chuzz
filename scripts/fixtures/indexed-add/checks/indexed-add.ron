@@ -1,0 +1,7 @@
+[
+    (
+        id: "indexed-add-semantics", group: "javascript",
+        what: "indexed arithmetic preserves prototype lookup, coercion order and exception identity",
+        subject: "PASS", expect: PaintsNamed, outcome_timeout_ms: 5000,
+    ),
+]
