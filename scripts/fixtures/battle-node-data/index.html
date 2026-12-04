@@ -1,0 +1,104 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Battle node data</title>
+<button id="run">Run node cache checks</button>
+<p id="result" role="status">Waiting</p>
+<script>
+class Cache {
+  constructor(e = null) {
+    this.TZ = new WeakMap();
+    this.parent = e;
+  }
+  getData(e) {
+    let t = this.TZ.get(e);
+    return void 0 === t && null !== this.parent &&
+      (t = this.parent.getData(e)), t;
+  }
+  setData(e, t) {
+    this.TZ.set(e, t);
+  }
+}
+
+class NodeKey {
+  constructor(global = false) {
+    this.global = global;
+  }
+  C3() { return this.global; }
+}
+
+class Builder {
+  constructor() {
+    this.cache = new Cache();
+    this.xF = this.cache;
+    this.cV = null;
+  }
+  eI(e, t = this.cV, r = null) {
+    let a = (r = null === r ? e.C3(this) ? this.xF : this.cache : r).getData(e);
+    return void 0 === a && (a = {}, r.setData(e, a)),
+      void 0 === a[t] && (a[t] = {}), a[t];
+  }
+}
+
+function check(ok, label) {
+  if (!ok) throw new Error(label);
+}
+
+function exercise() {
+  const b = new Builder();
+  const local = new NodeKey();
+  const shared = new NodeKey(true);
+  const inherited = new NodeKey();
+
+  const vertex = b.eI(inherited, "vertex", b.xF);
+  vertex.value = 41;
+  b.cache = new Cache(b.xF);
+
+  check(b.eI(inherited, "vertex") === vertex, "parent hit");
+  const fragment = b.eI(inherited, "fragment");
+  check(fragment !== vertex && fragment.value === undefined, "stage miss");
+  fragment.value = 42;
+  check(b.eI(inherited, "fragment", b.xF) === fragment &&
+    fragment.value === 42 && vertex.value === 41, "parent record identity");
+
+  const stages = ["fragment", "vertex", "compute"];
+  let total = 0;
+  for (let s = 0; s < stages.length; s++) {
+    b.cV = stages[s];
+    const l = b.eI(local);
+    const g = b.eI(shared);
+    check(l !== g && l.value === undefined && g.value === undefined,
+      "independent stage buckets");
+    l.value = s + 1;
+    g.value = s + 4;
+
+    for (let i = 0; i < 64; i++) {
+      const a = b.eI(local);
+      const c = b.eI(shared);
+      check(a === l && c === g && a.value === s + 1 && c.value === s + 4,
+        "hot hit");
+      total += a.value + c.value;
+
+      if ((i & 15) === 0) {
+        const key = new NodeKey((i & 16) !== 0);
+        const first = b.eI(key);
+        check(first.value === undefined, "fresh node");
+        first.value = i + s;
+        const again = b.eI(key);
+        check(again === first && again.value === i + s, "fresh node reread");
+      }
+    }
+  }
+  check(total === 1344, "checksum");
+  return total;
+}
+
+document.getElementById("run").onclick = () => {
+  const result = document.getElementById("result");
+  try {
+    exercise();
+    result.textContent = "Battle node data passed";
+  } catch (error) {
+    result.textContent = "FAIL: " + error.message;
+  }
+};
+</script>

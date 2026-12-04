@@ -1,0 +1,13 @@
+[
+    (
+        id: "battle-node-data",
+        group: "javascript",
+        what: "Node data cache preserves values and stage bucket identity",
+        open: None,
+        hover: None,
+        click: Some("#run"),
+        subject: "Battle node data passed",
+        expect: PaintsNamed,
+        outcome_timeout_ms: 15000,
+    ),
+]
