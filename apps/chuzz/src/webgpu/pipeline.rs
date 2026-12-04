@@ -6,7 +6,7 @@ use super::*;
 
 pub(super) struct Shader {
     module: wgpu::ShaderModule,
-    source: Arc<str>,
+    source: String,
     error: Option<String>,
 }
 
@@ -510,7 +510,7 @@ impl DeviceConnection {
             ));
         }
         self.resources().reserve(handle, 0)?;
-        let source: Arc<str> = Arc::from(options.code);
+        let source = options.code;
         let entry_points = wgpu::naga::front::wgsl::parse_str(&source)
             .map(|module| {
                 module

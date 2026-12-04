@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>WebGPU shader module QA</title></head>
+<body>
+<h1>WebGPU shader module QA</h1>
+<button id="run" type="button">Run shader checks</button>
+<p id="result" role="status">Waiting</p>
+<p id="timing"></p>
+<script type="module">
+  const run = document.getElementById("run");
+  const result = document.getElementById("result");
+  const timing = document.getElementById("timing");
+  const entry = "@compute @workgroup_size(1) fn main() {}";
+  const code = "//" + "x".repeat(36519 - 3 - entry.length) + "\n" + entry;
+  run.onclick = async () => {
+    run.disabled = true;
+    result.textContent = "Running";
+    timing.textContent = "";
+    try {
+      const adapter = await navigator.gpu.requestAdapter();
+      if (!adapter) throw new Error("WebGPU adapter unavailable");
+      const device = await adapter.requestDevice();
+      device.pushErrorScope("validation");
+      const started = performance.now();
+      const modules = [];
+      for (let i = 0; i < 32; i++) {
+        modules.push(device.createShaderModule({label: "shader-module-valid", code}));
+      }
+      const infos = await Promise.all(modules.map(module => module.getCompilationInfo()));
+      const elapsed = performance.now() - started;
+      const validation = await device.popErrorScope();
+      if (validation) throw new Error(validation.message);
+      for (const info of infos) {
+        if (info.messages.some(message => message.type === "error")) {
+          throw new Error("valid WGSL reported a compilation error");
+        }
+      }
+      device.pushErrorScope("validation");
+      const invalid = device.createShaderModule({label: "shader-module-invalid", code: code + " @"});
+      const invalidInfo = await invalid.getCompilationInfo();
+      await device.popErrorScope();
+      if (!invalidInfo.messages.some(message => message.type === "error")) {
+        throw new Error("invalid WGSL did not report a compilation error");
+      }
+      timing.textContent = "32 shader modules and diagnostics in " + elapsed.toFixed(2) + " ms";
+      result.textContent = "READY: WebGPU shader module PASS";
+    } catch (error) {
+      result.textContent = "FAIL: " + error.message;
+    } finally {
+      run.disabled = false;
+    }
+  };
+</script>
+</body>
+</html>

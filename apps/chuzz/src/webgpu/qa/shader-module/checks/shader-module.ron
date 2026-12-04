@@ -1,0 +1,13 @@
+[
+    (
+        id: "webgpu-shader-module",
+        group: "webgpu",
+        what: "Repeated large WGSL modules compile and malformed WGSL reports diagnostics",
+        open: None,
+        hover: None,
+        click: Some("#run"),
+        subject: "READY: WebGPU shader module PASS",
+        expect: PaintsNamed,
+        outcome_timeout_ms: 15000,
+    ),
+]
