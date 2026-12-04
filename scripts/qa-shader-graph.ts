@@ -14,7 +14,7 @@ if (!compare) {
   try {
     const verdict = Bun.spawnSync([qa, "qa-hosted", "--app", join(import.meta.dir, "..", "ps-qa.ron"), "--host", host,
     "--page", join(page, "index.html"), "--checks", join(page, "checks")],
-    { stdout: "inherit", stderr: "inherit", env: {...Bun.env, CHUZZ_CONTROL_DIR:scratch, CHUZZ_CACHE_DIR:scratch, CHUZZ_PROFILE_DIR:scratch} });
+    { cwd: join(import.meta.dir, ".."), stdout: "inherit", stderr: "inherit", env: {...Bun.env, CHUZZ_CONTROL_DIR:scratch, CHUZZ_CACHE_DIR:scratch, CHUZZ_PROFILE_DIR:scratch} });
     code = verdict.exitCode ?? 1;
   } finally { await rm(scratch,{recursive:true,force:true}); }
   process.exit(code);
