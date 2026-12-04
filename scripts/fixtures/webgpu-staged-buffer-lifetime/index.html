@@ -3,11 +3,9 @@
 <title>Staged GPU buffer lifetime</title>
 <p id="result">Preparing copy</p>
 <script>
-async function verifyCopy() {
-  const adapter = await navigator.gpu.requestAdapter();
-  const device = await adapter.requestDevice();
+async function verifyCopy(device, count) {
   const readback = device.createBuffer({
-    size: 4,
+    size: count * 4,
     usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
   });
   const encoder = device.createCommandEncoder();
@@ -18,7 +16,9 @@ async function verifyCopy() {
       usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
     });
     device.queue.writeBuffer(source, 0, new Uint32Array([expected]));
-    encoder.copyBufferToBuffer(source, 0, readback, 0, 4);
+    for (let i = 0; i < count; ++i) {
+      encoder.copyBufferToBuffer(source, 0, readback, i * 4, 4);
+    }
     return new WeakRef(source);
   }
   const reference = recordCopy();
@@ -31,11 +31,18 @@ async function verifyCopy() {
   if (reference.deref()) throw Error("Collection was not observed");
   device.queue.submit([encoder.finish()]);
   await readback.mapAsync(GPUMapMode.READ);
-  const actual = new Uint32Array(readback.getMappedRange())[0];
+  const words = new Uint32Array(readback.getMappedRange());
+  const correct = words.length === count && words.every(word => word === expected);
   readback.unmap();
   readback.destroy();
-  if (actual !== expected) throw Error("Incorrect GPU readback");
+  if (!correct) throw Error("Incorrect GPU readback");
+}
+async function verify() {
+  const adapter = await navigator.gpu.requestAdapter();
+  const device = await adapter.requestDevice();
+  await verifyCopy(device, 1);
+  await verifyCopy(device, 65);
   document.getElementById("result").textContent = "Staged copy passed";
 }
-verifyCopy().catch(error => document.getElementById("result").textContent = String(error));
+verify().catch(error => document.getElementById("result").textContent = String(error));
 </script>
