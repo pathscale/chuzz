@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Typed array descriptors</title>
+<p id="length">pending</p>
+<p id="order">pending</p>
+<script>
+{
+function widen(view) {
+  const output = new Uint32Array(view.length);
+  for (let i = 0; i < view.length; ++i) output[i] = view[i];
+  return output;
+}
+const view = new Uint16Array(96);
+for (let i = 0; i < 96; ++i) view[i] = i + 1;
+for (let pass = 0; pass < 3; ++pass) if (widen(view)[95] !== 96) throw Error("warmup");
+const prototype = Object.getPrototypeOf(view);
+let reads = 0;
+Object.defineProperty(prototype, "length", {configurable: true, get() {
+  if (this !== view) throw Error("receiver");
+  return ++reads < 70 ? 96 : 1;
+}});
+const changed = widen(view);
+delete prototype.length;
+document.querySelector("#length").textContent = reads === 70 && changed.length === 96 && changed[67] === 68 && changed[68] === 0 && widen(view)[95] === 96 ? "length passed" : "length failed";
+}
+</script>
+<script>
+{
+const view = new Uint16Array([11]);
+for (const name of ["zeta", "alpha", "mid", "00"]) {
+  Object.defineProperty(view, name, {value: name, enumerable: true, configurable: true});
+}
+const initial = Object.keys(view).join(",");
+const reflected = Reflect.ownKeys(view).join(",");
+delete view.alpha;
+Object.defineProperty(view, "alpha", {value: 1, enumerable: true});
+document.querySelector("#order").textContent = initial === "0,zeta,alpha,mid,00" && initial === reflected && Object.keys(view).join(",") === "0,zeta,mid,00,alpha" ? "order passed" : "order failed";
+}
+</script>
