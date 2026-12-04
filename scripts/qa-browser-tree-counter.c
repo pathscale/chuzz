@@ -1,10 +1,13 @@
 #include <libproc.h>
+#include <mach/mach_time.h>
 #include <stdint.h>
 #include <sys/proc_info.h>
 #include <sys/resource.h>
 
 // proc_listpids returns bytes. Include renderer, GPU, and utility children.
 static int snapshot_rows(int root, uint64_t *out, int capacity, int width) {
+    mach_timebase_info_data_t timebase;
+    if (width == 4 && mach_timebase_info(&timebase) != KERN_SUCCESS) return -1;
     int ids[512] = {root}, length = 1, count = 0;
     for (int i = 0; i < length; i++) {
         int children[512];
@@ -20,7 +23,10 @@ static int snapshot_rows(int root, uint64_t *out, int capacity, int width) {
         out[count * width] = ids[i];
         out[count * width + 1] = usage.ri_instructions;
         out[count * width + 2] = usage.ri_phys_footprint;
-        if (width == 4) out[count * width + 3] = usage.ri_user_time + usage.ri_system_time;
+        if (width == 4) {
+            __uint128_t ticks = (__uint128_t)usage.ri_user_time + usage.ri_system_time;
+            out[count * width + 3] = ticks * timebase.numer / timebase.denom;
+        }
         count++;
     }
     return count;
