@@ -181,3 +181,7 @@ Writes `target/<profile>/bundle/macos/Chuzz.app`, ad-hoc signed. Drag it to
 The icon is `apps/chuzz/icons/icon.icns`, committed. Its source is
 `icons/icon.html`, which Chuzz renders itself: `apps/chuzz/icons/build-icon.sh`
 rebuilds the icns and is only needed when the markup changes.
+
+## Build status
+
+Temporarily broken for outside builds: this depends on private crates (`ekojit`, `ps-codegen`, and the crates.vip registry) that will be open sourced later. Until then it only builds inside the PathScale workspace with those checkouts next to it.
