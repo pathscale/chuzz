@@ -62,7 +62,14 @@ use blitz_control_protocol::condense;
 use blitz_control_protocol::document::{DocumentCapture, inspect_document, snapshot_document};
 use blitz_control_protocol::in_process::DocumentControl;
 use blitz_control_protocol::latest::Latest;
-use blitz_control_protocol::server::ControlBridgeRequest;
+#[cfg(unix)]
+pub(crate) use blitz_control_protocol::server::ControlBridgeRequest;
+#[cfg(not(unix))]
+pub(crate) enum ControlBridgeRequest {
+    Agent(blitz_control_protocol::AgentControlRequest),
+    Diagnostics(blitz_control_protocol::DiagnosticsRequest),
+    Targeted(blitz_control_protocol::TargetRequest),
+}
 use blitz_control_protocol::{
     AgentAction, AgentControlRequest, DebugError, DebugEvent, DebugResponse, DiagnosticsRequest,
     RendererMetrics, RevisionSet, WindowComposition,
@@ -660,13 +667,18 @@ fn reserve_proxy_bytes(
 /// `QA_INSPECT_PAGE` is how `ps-qa` tells a host which page to serve: it runs
 /// the binary named by `--host` with no arguments and that variable set. An
 /// explicit argument wins, so the same binary is usable by hand.
-#[cfg(feature = "reactor-witness")]
+#[cfg(all(feature = "reactor-witness", unix))]
 #[path = "serve_witness.rs"]
 mod reactor_witness_impl;
 
-#[cfg(feature = "reactor-witness")]
+#[cfg(all(feature = "reactor-witness", unix))]
 pub fn reactor_witness() -> Result<(), String> {
     reactor_witness_impl::run()
+}
+
+#[cfg(all(feature = "reactor-witness", not(unix)))]
+pub fn reactor_witness() -> Result<(), String> {
+    Err(String::from("reactor-witness requires unix"))
 }
 
 pub fn target_from(args: &[String]) -> Result<String, String> {

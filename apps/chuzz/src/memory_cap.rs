@@ -26,15 +26,14 @@ pub fn start() {
         }
     };
     check();
-    std::thread::Builder::new()
-        .name("memory-cap".into())
-        .spawn(move || {
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                check();
-            }
-        })
-        .expect("cannot start memory cap monitor");
+    static MONITOR: std::sync::OnceLock<nagoya::runtime::Runtime> = std::sync::OnceLock::new();
+    let runtime = MONITOR.get_or_init(|| nagoya::runtime::Runtime::new(1));
+    drop(runtime.spawn(async move {
+        loop {
+            nagoya::time::sleep(std::time::Duration::from_millis(50)).await;
+            check();
+        }
+    }));
 }
 
 #[cfg(target_os = "macos")]

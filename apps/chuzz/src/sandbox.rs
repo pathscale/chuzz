@@ -205,16 +205,32 @@ fn account_home() -> Option<PathBuf> {
 
 fn install() -> Result<Arc<Directories>, String> {
     crate::platform_hardening::ensure()?;
+    #[cfg(unix)]
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .or_else(account_home)
         .ok_or("sandbox-home-missing")?
         .canonicalize()
         .map_err(|error| error.to_string())?;
+    #[cfg(not(unix))]
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .or_else(account_home)
+        .unwrap_or_else(std::env::temp_dir)
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    let default_cache = home.join("Library/Caches/ai.chuzz.browser");
+    #[cfg(not(unix))]
+    let default_cache = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("AppData/Local"))
+        .join("ai.chuzz.browser");
     let cache = std::env::var_os("CHUZZ_CACHE_DIR")
         .or_else(|| std::env::var_os("CHUZZ_PROFILE_DIR"))
         .map(PathBuf::from)
-        .unwrap_or_else(|| home.join("Library/Caches/ai.chuzz.browser"));
+        .unwrap_or(default_cache);
     std::fs::create_dir_all(&cache).map_err(|error| format!("sandbox-cache: {error}"))?;
     let cache = own_directory(&cache, &home)?;
     let profile = std::env::var_os("CHUZZ_PROFILE_DIR")
@@ -318,10 +334,18 @@ fn install() -> Result<Arc<Directories>, String> {
     // Trusted configuration only. No page, script, image or socket response
     // is read here, and the cached configurations survive restriction.
     crate::tls::prepare()?;
+    #[cfg(unix)]
     let shell = Path::new("/bin/sh")
         .canonicalize()
         .map_err(|error| error.to_string())?;
+    #[cfg(not(unix))]
+    let shell = std::env::var_os("ComSpec")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+    #[cfg(target_os = "macos")]
     let mut metal_caches = Vec::new();
+    #[cfg(not(target_os = "macos"))]
+    let metal_caches = Vec::new();
     #[cfg(target_os = "macos")]
     {
         let mut buf = vec![0u8; 4096];
@@ -356,6 +380,7 @@ fn install() -> Result<Arc<Directories>, String> {
     Ok(directories)
 }
 
+#[allow(dead_code)]
 pub(crate) fn defect(name: &str) -> bool {
     #[cfg(feature = "sandbox2-witness")]
     return std::env::var("SANDBOX2_DEFECT").ok().as_deref() == Some(name);

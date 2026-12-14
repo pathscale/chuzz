@@ -24,7 +24,7 @@ pub mod client;
 /// from this crate, and the point of the second layer is that it is there when
 /// something has already gone wrong.
 pub mod driver;
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", unix))]
 pub mod server;
 
 pub const CONTROL_PROTOCOL_VERSION: u32 = 1;

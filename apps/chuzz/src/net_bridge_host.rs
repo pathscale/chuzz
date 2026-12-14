@@ -330,6 +330,7 @@ pub fn install(
     Ok(())
 }
 
+#[cfg(feature = "ekojit")]
 pub(crate) fn install_worker(
     host: &mut dyn ChuzzScriptHost,
     config: &HostInstallContext,

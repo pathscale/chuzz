@@ -1,0 +1,1497 @@
+//! Concrete public page runtime adapter backed by `ps-blitz-script::native::Guest`
+//! and (when the `boa` feature is enabled) `ps-boa-engine`.
+//!
+//! This driver requires no private registry crates (`crates.vip` / `ekojit`) and
+//! preserves the same `PageRuntimeDriver` and `izumo::DocumentHost` contracts.
+
+use std::cell::{Ref, RefCell, RefMut};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::task::{Context, Waker};
+
+#[cfg(feature = "gui")]
+use std::any::Any;
+#[cfg(feature = "gui")]
+use std::sync::OnceLock;
+
+use blitz_dom::{BaseDocument, DocGuard, DocGuardMut, Document, DocumentConfig, NodeId};
+use blitz_script::native::{
+    Error as GuestError, Guest, GuestHost, HostJob, NativeStorageBridge, Result as GuestResult,
+    RuntimeBridge, Value as GuestValue,
+};
+use blitz_script::{
+    BoundScriptDocument, DiagnosticBatch, DiagnosticEntry, DiagnosticStreamBatch,
+    ScriptDocumentBackend,
+};
+use blitz_traits::events::{BlitzPointerEvent, DomEvent, UiEvent};
+#[cfg(feature = "gui")]
+use url::Url;
+
+use crate::page_document::{PageDiagnosticBatch, PageRuntimeDriver};
+use crate::page_script_host::ChuzzPageRuntimeHost;
+use crate::script_host::{HostError, HostFrame, HostFrameSource, HostValue};
+
+type PublicScriptDocument =
+    BoundScriptDocument<Guest<PublicPageBridge>, GuestHost<PublicPageBridge>>;
+
+#[cfg(feature = "gui")]
+const IZUMO_IPC_SHIM: &str = r#"
+(function (global) {
+  "use strict";
+  if (global.__IZUMO__) return;
+  var pending = new Map();
+  var listeners = new Map();
+  var nextRequestId = 1;
+  var nextListenerId = 1;
+
+  function invoke(cmd, args) {
+    if (typeof cmd !== "string" || cmd.trim().length === 0) {
+      return Promise.reject(new TypeError("izumo command must be nonempty"));
+    }
+    var id = nextRequestId++;
+    return new Promise(function (resolve, reject) {
+      pending.set(id, { resolve: resolve, reject: reject });
+      try {
+        global.ipc.postMessage(JSON.stringify({
+          cmd: cmd,
+          id: id,
+          args: args === undefined ? {} : args
+        }));
+      } catch (error) {
+        pending.delete(id);
+        reject(error);
+      }
+    });
+  }
+
+  function listen(event, callback) {
+    if (typeof event !== "string" || event.trim().length === 0) {
+      return Promise.reject(new TypeError("izumo event must be nonempty"));
+    }
+    if (typeof callback !== "function") {
+      return Promise.reject(new TypeError("izumo listener must be a function"));
+    }
+    var id = nextListenerId++;
+    var callbacks = listeners.get(event);
+    if (!callbacks) {
+      callbacks = new Map();
+      listeners.set(event, callbacks);
+    }
+    callbacks.set(id, callback);
+    var active = true;
+    return Promise.resolve(function () {
+      if (!active) return;
+      active = false;
+      callbacks.delete(id);
+      if (callbacks.size === 0) listeners.delete(event);
+    });
+  }
+
+  function reply(id, success, payload) {
+    var request = pending.get(id);
+    if (!request) return;
+    pending.delete(id);
+    if (success) request.resolve(payload);
+    else request.reject(payload);
+  }
+
+  function emit(event, payload) {
+    var callbacks = listeners.get(event);
+    if (!callbacks) return;
+    var entries = Array.from(callbacks.entries());
+    for (var i = 0; i < entries.length; i++) {
+      var id = entries[i][0];
+      var callback = entries[i][1];
+      if (!callbacks.has(id)) continue;
+      try {
+        callback({ event: event, id: id, payload: payload });
+      } catch (error) {
+        if (global.console && typeof global.console.error === "function") {
+          global.console.error("izumo event listener failed", error);
+        }
+      }
+    }
+  }
+
+  global.__IZUMO__ = Object.freeze({ invoke: invoke, listen: listen, _reply: reply, _emit: emit });
+})(globalThis);
+"#;
+
+#[cfg(feature = "boa")]
+struct BoaEvaluator {
+    context: boa_engine::Context,
+}
+
+#[cfg(feature = "boa")]
+impl BoaEvaluator {
+    fn new() -> Self {
+        let mut context = boa_engine::Context::default();
+        let limits = context.runtime_limits_mut();
+        limits.set_loop_iteration_limit(1_000_000);
+        limits.set_recursion_limit(512);
+        limits.set_host_recursion_limit(128);
+        Self { context }
+    }
+
+    fn eval_json(&mut self, source: &str) -> Result<serde_json::Value, String> {
+        let value = self
+            .context
+            .eval(boa_engine::Source::from_bytes(source.as_bytes()))
+            .map_err(|error| error.to_string())?;
+        if value.is_undefined() {
+            return Ok(serde_json::Value::Null);
+        }
+        value
+            .to_json(&mut self.context)
+            .map(|json| json.unwrap_or(serde_json::Value::Null))
+            .map_err(|error| error.to_string())
+    }
+
+    fn eval_guest_value(&mut self, source: &str) -> GuestResult<GuestValue> {
+        let value = self
+            .context
+            .eval(boa_engine::Source::from_bytes(source.as_bytes()))
+            .map_err(|error| GuestError::new("Error", error.to_string()))?;
+        if value.is_undefined() {
+            return Ok(GuestValue::Undefined);
+        }
+        let json = value
+            .to_json(&mut self.context)
+            .map_err(|error| GuestError::new("TypeError", error.to_string()))?
+            .unwrap_or(serde_json::Value::Null);
+        Ok(json_to_guest_value(&json))
+    }
+}
+
+#[cfg(feature = "boa")]
+fn json_to_guest_value(value: &serde_json::Value) -> GuestValue {
+    match value {
+        serde_json::Value::Null => GuestValue::Null,
+        serde_json::Value::Bool(flag) => GuestValue::Bool(*flag),
+        serde_json::Value::Number(number) => {
+            GuestValue::Number(number.as_f64().unwrap_or(f64::NAN))
+        }
+        serde_json::Value::String(text) => GuestValue::string(text),
+        serde_json::Value::Array(items) => {
+            GuestValue::array(items.iter().map(json_to_guest_value).collect())
+        }
+        serde_json::Value::Object(map) => {
+            let object = GuestValue::object("Object");
+            for (key, entry) in map {
+                object.put(key, json_to_guest_value(entry));
+            }
+            object
+        }
+    }
+}
+
+struct GuestTimer {
+    callback: GuestValue,
+    args: Vec<GuestValue>,
+    repeat: bool,
+    interval_ns: u64,
+    deadline_ns: u64,
+}
+
+struct PublicPageBridge {
+    host: Rc<RefCell<ChuzzPageRuntimeHost>>,
+    timers: BTreeMap<u64, GuestTimer>,
+    next_timer_id: u64,
+    global: Option<GuestValue>,
+    #[cfg(feature = "boa")]
+    boa: Rc<RefCell<BoaEvaluator>>,
+}
+
+fn host_error_to_guest(error: HostError) -> GuestError {
+    GuestError::new(error.name, error.message)
+}
+
+fn guest_to_host_value(value: &GuestValue) -> HostValue {
+    match value {
+        GuestValue::Undefined => HostValue::Undefined,
+        GuestValue::Null => HostValue::Null,
+        GuestValue::Bool(flag) => HostValue::Boolean(*flag),
+        GuestValue::Number(number) => HostValue::Number(*number),
+        GuestValue::String(units) => HostValue::Utf16(Rc::clone(units)),
+        GuestValue::Object(object) => {
+            let borrowed = object.borrow();
+            if borrowed.kind == "Array" {
+                HostValue::Array(borrowed.indexed.iter().map(guest_to_host_value).collect())
+            } else {
+                let mut record = BTreeMap::new();
+                for (key, prop) in &borrowed.props {
+                    if prop.enumerable {
+                        record.insert(key.clone(), guest_to_host_value(&prop.value));
+                    }
+                }
+                HostValue::Record(record)
+            }
+        }
+    }
+}
+
+fn host_to_guest_value(value: HostValue) -> GuestValue {
+    match value {
+        HostValue::Undefined => GuestValue::Undefined,
+        HostValue::Null => GuestValue::Null,
+        HostValue::Boolean(flag) => GuestValue::Bool(flag),
+        HostValue::Number(number) => GuestValue::Number(number),
+        HostValue::Utf16(units) => GuestValue::String(units),
+        HostValue::String(text) => GuestValue::string(&*text),
+        HostValue::Buffer(buffer) => match buffer.as_bytes() {
+            Ok(bytes) => GuestValue::array(
+                bytes
+                    .iter()
+                    .map(|b| GuestValue::Number(f64::from(*b)))
+                    .collect(),
+            ),
+            Err(_) => GuestValue::Null,
+        },
+        HostValue::Object(_) => GuestValue::object("Object"),
+        HostValue::Array(items) => {
+            GuestValue::array(items.into_iter().map(host_to_guest_value).collect())
+        }
+        HostValue::Record(record) => {
+            let object = GuestValue::object("Object");
+            for (key, entry) in record {
+                object.put(&key, host_to_guest_value(entry));
+            }
+            object
+        }
+    }
+}
+
+fn build_storage_object(kind: &str, prefix: &str) -> GuestValue {
+    let storage = GuestValue::object(kind);
+    for method in ["getItem", "setItem", "removeItem", "clear", "key"] {
+        storage.put(method, GuestValue::native(format!("{prefix}.{method}")));
+    }
+    storage
+}
+
+fn build_location_object(url: Option<&url::Url>) -> GuestValue {
+    let location = GuestValue::object("Location");
+    match url {
+        Some(url) => {
+            let origin = url.origin().ascii_serialization();
+            let protocol = format!("{}:", url.scheme());
+            let hostname = url.host_str().unwrap_or("");
+            let port = url.port().map_or_else(String::new, |p| p.to_string());
+            let host = if port.is_empty() {
+                hostname.to_owned()
+            } else {
+                format!("{hostname}:{port}")
+            };
+            let search = url
+                .query()
+                .map_or_else(String::new, |query| format!("?{query}"));
+            let hash = url
+                .fragment()
+                .map_or_else(String::new, |fragment| format!("#{fragment}"));
+            location.put("href", GuestValue::string(url.as_str()));
+            location.put("origin", GuestValue::string(&origin));
+            location.put("protocol", GuestValue::string(&protocol));
+            location.put("host", GuestValue::string(&host));
+            location.put("hostname", GuestValue::string(hostname));
+            location.put("port", GuestValue::string(&port));
+            location.put("pathname", GuestValue::string(url.path()));
+            location.put("search", GuestValue::string(&search));
+            location.put("hash", GuestValue::string(&hash));
+        }
+        None => {
+            location.put("href", GuestValue::string("about:blank"));
+            location.put("origin", GuestValue::string("null"));
+            location.put("protocol", GuestValue::string("about:"));
+            location.put("host", GuestValue::string(""));
+            location.put("hostname", GuestValue::string(""));
+            location.put("port", GuestValue::string(""));
+            location.put("pathname", GuestValue::string("blank"));
+            location.put("search", GuestValue::string(""));
+            location.put("hash", GuestValue::string(""));
+        }
+    }
+    location
+}
+
+impl PublicPageBridge {
+    fn schedule_guest_timer(
+        &mut self,
+        arguments: Vec<GuestValue>,
+        repeat: bool,
+    ) -> GuestResult<GuestValue> {
+        let Some(callback) = arguments.first().cloned() else {
+            return Err(GuestError::type_error("timer callback is required"));
+        };
+        let callable = matches!(callback.kind().as_str(), "Function" | "Native");
+        if !callable {
+            return Err(GuestError::type_error("timer callback must be callable"));
+        }
+        let delay_ms = arguments
+            .get(1)
+            .map(GuestValue::number_value)
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .unwrap_or(0.0);
+        let delay_ms = if repeat { delay_ms.max(1.0) } else { delay_ms };
+        let interval_ns = (delay_ms * 1_000_000.0) as u64;
+        let id = self.next_timer_id;
+        self.next_timer_id = id
+            .checked_add(1)
+            .ok_or_else(|| GuestError::new("QuotaExceededError", "timer id space exhausted"))?;
+        let args = if arguments.len() > 2 {
+            arguments[2..].to_vec()
+        } else {
+            Vec::new()
+        };
+        self.timers.insert(
+            id,
+            GuestTimer {
+                callback,
+                args,
+                repeat,
+                interval_ns,
+                deadline_ns: nagoya::now_ns().saturating_add(interval_ns),
+            },
+        );
+        Ok(GuestValue::Number(id as f64))
+    }
+
+    fn clear_guest_timer(&mut self, arguments: &[GuestValue]) {
+        if let Some(id) = arguments.first().map(GuestValue::number_value)
+            && id.is_finite()
+            && id >= 0.0
+        {
+            self.timers.remove(&(id as u64));
+        }
+    }
+
+    fn nearest_timer_deadline_ns(&self) -> Option<u64> {
+        let host_deadline = self.host.borrow().next_timer_deadline_ns();
+        let guest_deadline = self.timers.values().map(|t| t.deadline_ns).min();
+        match (host_deadline, guest_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+}
+
+impl RuntimeBridge for PublicPageBridge {
+    fn install(&mut self, global: &GuestValue) -> GuestResult<()> {
+        self.global = Some(global.clone());
+        let bindings = self.host.borrow().intrinsic_bindings();
+        for binding in bindings {
+            global.put(binding.name, GuestValue::native(binding.name));
+        }
+        global.put(
+            "localStorage",
+            build_storage_object("LocalStorage", "LocalStorage"),
+        );
+        global.put(
+            "sessionStorage",
+            build_storage_object("SessionStorage", "SessionStorage"),
+        );
+
+        let user_agent = self
+            .host
+            .borrow()
+            .net_provider()
+            .map(|net| net.user_agent())
+            .unwrap_or("Chuzz")
+            .to_owned();
+        let navigator = GuestValue::object("Navigator");
+        navigator.put("userAgent", GuestValue::string(&user_agent));
+        navigator.put("language", GuestValue::string("en-US"));
+        navigator.put(
+            "languages",
+            GuestValue::array(vec![GuestValue::string("en-US"), GuestValue::string("en")]),
+        );
+        navigator.put(
+            "hardwareConcurrency",
+            GuestValue::Number(std::thread::available_parallelism().map_or(1, |n| n.get()) as f64),
+        );
+        navigator.put("sendBeacon", GuestValue::native("Navigator.sendBeacon"));
+        global.put("navigator", navigator);
+
+        let base_url = self.host.borrow().base_url().ok().flatten().cloned();
+        global.put("location", build_location_object(base_url.as_ref()));
+
+        global.put("setTimeout", GuestValue::native("Timer.setTimeout"));
+        global.put("clearTimeout", GuestValue::native("Timer.clearTimeout"));
+        global.put("setInterval", GuestValue::native("Timer.setInterval"));
+        global.put("clearInterval", GuestValue::native("Timer.clearInterval"));
+
+        #[cfg(feature = "boa")]
+        global.put("__chuzzBoaEval", GuestValue::native("__chuzzBoaEval"));
+        Ok(())
+    }
+
+    fn get(
+        &mut self,
+        _document: &mut BaseDocument,
+        receiver: &GuestValue,
+        key: &str,
+    ) -> GuestResult<Option<GuestValue>> {
+        match (receiver.kind().as_str(), key) {
+            ("Document", "cookie") => {
+                let value = self
+                    .host
+                    .borrow_mut()
+                    .invoke_intrinsic("__chuzzCookieGet", &[])
+                    .map_err(host_error_to_guest)?;
+                Ok(Some(host_to_guest_value(value)))
+            }
+            ("LocalStorage", "length") => {
+                let len = self
+                    .host
+                    .borrow_mut()
+                    .local_storage_length()
+                    .map_err(host_error_to_guest)?;
+                Ok(Some(GuestValue::Number(len as f64)))
+            }
+            ("SessionStorage", "length") => {
+                let value = self
+                    .host
+                    .borrow_mut()
+                    .invoke_intrinsic("__chuzzSessionLength", &[])
+                    .map_err(host_error_to_guest)?;
+                Ok(Some(host_to_guest_value(value)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn set(
+        &mut self,
+        _document: &mut BaseDocument,
+        receiver: &GuestValue,
+        key: &str,
+        value: GuestValue,
+    ) -> GuestResult<bool> {
+        if receiver.kind() == "Document" && key == "cookie" {
+            let assignment = host_to_host_text(value);
+            self.host
+                .borrow_mut()
+                .invoke_intrinsic("__chuzzCookieSet", &[assignment])
+                .map_err(host_error_to_guest)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn call(
+        &mut self,
+        _document: &mut BaseDocument,
+        name: &str,
+        _this: GuestValue,
+        arguments: Vec<GuestValue>,
+        _construct: bool,
+    ) -> GuestResult<Option<GuestValue>> {
+        #[cfg(feature = "boa")]
+        if name == "__chuzzBoaEval" {
+            let source = arguments
+                .first()
+                .map(GuestValue::text)
+                .ok_or_else(|| GuestError::type_error("__chuzzBoaEval expects a source string"))?;
+            return self.boa.borrow_mut().eval_guest_value(&source).map(Some);
+        }
+
+        match name {
+            "Timer.setTimeout" => return self.schedule_guest_timer(arguments, false).map(Some),
+            "Timer.setInterval" => return self.schedule_guest_timer(arguments, true).map(Some),
+            "Timer.clearTimeout" | "Timer.clearInterval" => {
+                self.clear_guest_timer(&arguments);
+                return Ok(Some(GuestValue::Undefined));
+            }
+            "Navigator.sendBeacon" => return Ok(Some(GuestValue::Bool(true))),
+            "Web.Image" => {
+                let img = GuestValue::object("HTMLImageElement");
+                if let Some(width) = arguments.first().map(GuestValue::number_value)
+                    && width.is_finite()
+                {
+                    img.put("width", GuestValue::Number(width));
+                }
+                if let Some(height) = arguments.get(1).map(GuestValue::number_value)
+                    && height.is_finite()
+                {
+                    img.put("height", GuestValue::Number(height));
+                }
+                return Ok(Some(img));
+            }
+            "LocalStorage.getItem" => {
+                let key = arguments.first().map(GuestValue::text).unwrap_or_default();
+                return self
+                    .storage_get(&key)
+                    .map(|opt| Some(opt.unwrap_or(GuestValue::Null)));
+            }
+            "LocalStorage.setItem" => {
+                let key = arguments.first().map(GuestValue::text).unwrap_or_default();
+                let val = arguments.get(1).cloned().unwrap_or(GuestValue::Undefined);
+                self.storage_set(&key, val)?;
+                return Ok(Some(GuestValue::Undefined));
+            }
+            "LocalStorage.removeItem" => {
+                let key = arguments.first().map(GuestValue::text).unwrap_or_default();
+                self.storage_remove(&key)?;
+                return Ok(Some(GuestValue::Undefined));
+            }
+            "LocalStorage.clear" => {
+                self.storage_clear()?;
+                return Ok(Some(GuestValue::Undefined));
+            }
+            "LocalStorage.key" => {
+                let index = arguments
+                    .first()
+                    .map(GuestValue::number_value)
+                    .unwrap_or(0.0) as usize;
+                let value = self
+                    .host
+                    .borrow_mut()
+                    .local_storage_key(index)
+                    .map_err(host_error_to_guest)?;
+                return Ok(Some(value.map_or(GuestValue::Null, GuestValue::String)));
+            }
+            "SessionStorage.getItem"
+            | "SessionStorage.setItem"
+            | "SessionStorage.removeItem"
+            | "SessionStorage.clear"
+            | "SessionStorage.key" => {
+                let intrinsic = match name {
+                    "SessionStorage.getItem" => "__chuzzSessionGetItem",
+                    "SessionStorage.setItem" => "__chuzzSessionSetItem",
+                    "SessionStorage.removeItem" => "__chuzzSessionRemoveItem",
+                    "SessionStorage.clear" => "__chuzzSessionClear",
+                    _ => "__chuzzSessionKey",
+                };
+                let host_args: Vec<HostValue> = arguments.iter().map(guest_to_host_value).collect();
+                let result = self
+                    .host
+                    .borrow_mut()
+                    .invoke_intrinsic(intrinsic, &host_args)
+                    .map_err(host_error_to_guest)?;
+                return Ok(Some(host_to_guest_value(result)));
+            }
+            _ => {}
+        }
+
+        if self.host.borrow().intrinsic_arity(name).is_some() {
+            let host_args: Vec<HostValue> = arguments.iter().map(guest_to_host_value).collect();
+            let result = self
+                .host
+                .borrow_mut()
+                .invoke_intrinsic(name, &host_args)
+                .map_err(host_error_to_guest)?;
+            return Ok(Some(host_to_guest_value(result)));
+        }
+        Ok(None)
+    }
+
+    fn poll(
+        &mut self,
+        _document: &mut BaseDocument,
+        waker: Option<&Waker>,
+        run_timers: bool,
+    ) -> GuestResult<Vec<HostJob>> {
+        {
+            let mut host = self.host.borrow_mut();
+            if !host.is_torn_down() {
+                host.poll_with_timers(waker, run_timers)
+                    .map_err(host_error_to_guest)?;
+            }
+        }
+        let mut jobs = Vec::new();
+        if run_timers {
+            let now = nagoya::now_ns();
+            let due_ids: Vec<u64> = self
+                .timers
+                .iter()
+                .filter_map(|(id, timer)| (timer.deadline_ns <= now).then_some(*id))
+                .collect();
+            let this = self.global.clone().unwrap_or(GuestValue::Undefined);
+            for id in due_ids {
+                let Some(timer) = self.timers.get_mut(&id) else {
+                    continue;
+                };
+                jobs.push(HostJob {
+                    callback: timer.callback.clone(),
+                    this: this.clone(),
+                    args: timer.args.clone(),
+                });
+                if timer.repeat {
+                    timer.deadline_ns = nagoya::now_ns().saturating_add(timer.interval_ns);
+                } else {
+                    self.timers.remove(&id);
+                }
+            }
+        }
+        Ok(jobs)
+    }
+
+    fn has_pending_jobs(&self) -> bool {
+        self.nearest_timer_deadline_ns()
+            .is_some_and(|deadline| deadline <= nagoya::now_ns())
+    }
+
+    fn pending_task_count(&self) -> u64 {
+        (self.host.borrow().timer_count() + self.timers.len()) as u64
+    }
+
+    fn teardown(&mut self) {
+        self.timers.clear();
+        self.global = None;
+        self.host.borrow_mut().teardown_page_script_host();
+    }
+}
+
+fn host_to_host_text(value: GuestValue) -> HostValue {
+    match value {
+        GuestValue::String(units) => HostValue::Utf16(units),
+        other => HostValue::String(Rc::from(other.text())),
+    }
+}
+
+impl NativeStorageBridge for PublicPageBridge {
+    fn storage_get(&mut self, key: &str) -> GuestResult<Option<GuestValue>> {
+        let key_units: Vec<u16> = key.encode_utf16().collect();
+        self.host
+            .borrow_mut()
+            .local_storage_get(&key_units)
+            .map(|value| value.map(GuestValue::String))
+            .map_err(host_error_to_guest)
+    }
+
+    fn storage_set(&mut self, key: &str, value: GuestValue) -> GuestResult<()> {
+        let key_units: Vec<u16> = key.encode_utf16().collect();
+        let value_units: Vec<u16> = match value {
+            GuestValue::String(units) => units.to_vec(),
+            other => other.text().encode_utf16().collect(),
+        };
+        self.host
+            .borrow_mut()
+            .local_storage_set(&key_units, &value_units)
+            .map_err(host_error_to_guest)
+    }
+
+    fn storage_remove(&mut self, key: &str) -> GuestResult<()> {
+        let key_units: Vec<u16> = key.encode_utf16().collect();
+        self.host
+            .borrow_mut()
+            .local_storage_remove(&key_units)
+            .map_err(host_error_to_guest)
+    }
+
+    fn storage_clear(&mut self) -> GuestResult<()> {
+        self.host
+            .borrow_mut()
+            .local_storage_clear()
+            .map_err(host_error_to_guest)
+    }
+}
+
+struct PageScriptFetcher(crate::net_bridge::NetworkHost);
+
+impl blitz_script::ScriptFetcher for PageScriptFetcher {
+    fn fetch(&self, url: &url::Url) -> Result<String, blitz_script::FetchError> {
+        use blitz_script::FetchError;
+        let reply = nagoya::block_on(self.0.perform(crate::net_bridge::NetRequest {
+            id: 0,
+            url: url.to_string(),
+            method: String::from("GET"),
+            headers: Vec::new(),
+            body: None,
+            credentials: String::from("same-origin"),
+            no_cors_destination: Some("script"),
+        }))
+        .map_err(|error| FetchError::InvalidData(error.to_string()))?;
+        if !(200..300).contains(&reply.status) {
+            return Err(FetchError::InvalidData(format!(
+                "script request returned status {}",
+                reply.status
+            )));
+        }
+        if reply.bytes.len() > 16 * 1024 * 1024 {
+            return Err(FetchError::InvalidData(String::from(
+                "script exceeds source byte limit",
+            )));
+        }
+        String::from_utf8(reply.bytes).map_err(|error| FetchError::InvalidData(error.to_string()))
+    }
+
+    fn fetch_for_document(
+        &self,
+        url: &url::Url,
+        document: Option<&url::Url>,
+    ) -> Result<String, blitz_script::FetchError> {
+        if matches!(url.scheme(), "http" | "https") {
+            self.fetch(url)
+        } else {
+            blitz_script::DefaultScriptFetcher.fetch_for_document(url, document)
+        }
+    }
+}
+
+/// Public page runtime driver backed by `ps-blitz-script::native::Guest` and
+/// optional `ps-boa-engine`.
+pub(super) struct PagePublicDriver {
+    document: PublicScriptDocument,
+    host: Rc<RefCell<ChuzzPageRuntimeHost>>,
+    pending_frames: Rc<RefCell<Vec<HostFrame>>>,
+    frame_revision: u64,
+    #[cfg(feature = "boa")]
+    boa: Rc<RefCell<BoaEvaluator>>,
+    #[cfg(feature = "gui")]
+    deferred_scripts: Vec<(Arc<str>, Arc<str>)>,
+    was_discarded: bool,
+    terminated: Option<String>,
+    host_errors: Vec<DiagnosticEntry>,
+    next_error_seq: u64,
+}
+
+pub(super) fn default_page_runtime_factory(
+    html: Arc<str>,
+    mut config: DocumentConfig,
+    mut host: ChuzzPageRuntimeHost,
+) -> Result<Box<dyn PageRuntimeDriver>, String> {
+    if config.net_provider.is_none() {
+        config.net_provider =
+            Some(Arc::clone(host.net_provider().map_err(|error| error.to_string())?) as _);
+    }
+    let fetcher = PageScriptFetcher(host.script_network().map_err(|error| error.to_string())?);
+    let pending_frames = Rc::new(RefCell::new(Vec::new()));
+    let frame_queue = Rc::clone(&pending_frames);
+    host.set_frame_sink(move |frame| {
+        frame_queue.borrow_mut().push(frame);
+        Ok(())
+    })
+    .map_err(|error| format!("could not install native page frame sink: {error}"))?;
+    let host = Rc::new(RefCell::new(host));
+    #[cfg(feature = "boa")]
+    let boa = Rc::new(RefCell::new(BoaEvaluator::new()));
+    let bridge = PublicPageBridge {
+        host: Rc::clone(&host),
+        timers: BTreeMap::new(),
+        next_timer_id: 1,
+        global: None,
+        #[cfg(feature = "boa")]
+        boa: Rc::clone(&boa),
+    };
+    let guest_host = GuestHost(Guest::new(bridge));
+    let mut document =
+        BoundScriptDocument::new_bound_with_fetcher(html, config, guest_host, fetcher)?;
+    const IMAGE_SHIM: &str = r#"(function (g) {
+  if (typeof g.Image === 'function') return;
+  function Image(w, h) {
+    this.width = w || 0;
+    this.height = h || 0;
+    this.naturalWidth = 0;
+    this.naturalHeight = 0;
+    this.complete = false;
+    this.onload = null;
+    this.onerror = null;
+    this._listeners = { load: [], error: [] };
+    this._src = '';
+  }
+  Image.prototype.addEventListener = function (type, fn) {
+    if (typeof fn === 'function' && this._listeners[type]) {
+      this._listeners[type].push(fn);
+    }
+  };
+  Image.prototype.removeEventListener = function (type, fn) {
+    if (this._listeners[type]) {
+      this._listeners[type] = this._listeners[type].filter(function (f) { return f !== fn; });
+    }
+  };
+  Object.defineProperty(Image.prototype, 'src', {
+    get: function () { return this._src; },
+    set: function (v) {
+      this._src = String(v);
+      this.complete = false;
+      var self = this;
+      g.setTimeout(function () {
+        self.complete = true;
+        if (self.naturalWidth === 0) { self.naturalWidth = self.width || 2; }
+        if (self.naturalHeight === 0) { self.naturalHeight = self.height || 2; }
+        var ev = { type: 'load', target: self };
+        if (typeof self.onload === 'function') { self.onload(ev); }
+        var list = self._listeners.load.slice();
+        for (var i = 0; i < list.length; i++) { list[i].call(self, ev); }
+      }, 0);
+    }
+  });
+  g.Image = Image;
+})(globalThis);"#;
+    document.eval_named(IMAGE_SHIM, "chuzz:image-shim")?;
+    Ok(Box::new(PagePublicDriver {
+        document,
+        host,
+        pending_frames,
+        frame_revision: 0,
+        #[cfg(feature = "boa")]
+        boa,
+        #[cfg(feature = "gui")]
+        deferred_scripts: Vec::new(),
+        was_discarded: false,
+        terminated: None,
+        host_errors: Vec::new(),
+        next_error_seq: 1,
+    }))
+}
+
+impl PagePublicDriver {
+    #[cfg(all(feature = "boa", test))]
+    pub(crate) fn eval_boa_json(&mut self, source: &str) -> Result<serde_json::Value, String> {
+        self.boa.borrow_mut().eval_json(source)
+    }
+
+    fn record_host_error(&mut self, message: String) {
+        let seq = self.next_error_seq;
+        self.next_error_seq += 1;
+        self.host_errors.push(DiagnosticEntry {
+            sequence: seq,
+            order: seq,
+            level: String::from("error"),
+            message,
+            stack: String::new(),
+        });
+        if self.host_errors.len() > 256 {
+            self.host_errors.remove(0);
+        }
+    }
+
+    fn inspect_execution_error(&mut self, error: String) -> String {
+        if self.terminated.is_none()
+            && (error.contains("script instruction budget exhausted")
+                || error.contains("realm allocation limit exceeded")
+                || error.contains("await resumption budget exhausted"))
+        {
+            let record = serde_json::json!({
+                "budget_failure": {
+                    "reason": "InstructionBudget",
+                    "resource": "Instructions",
+                    "scope": "Page",
+                    "first_failure": 1,
+                    "requested": 1,
+                    "remaining": 0,
+                }
+            })
+            .to_string();
+            self.terminated = Some(record.clone());
+            self.record_host_error(record);
+        }
+        error
+    }
+
+    fn ensure_not_terminated(&self) -> Result<(), String> {
+        if let Some(reason) = &self.terminated {
+            Err(format!("script realm terminated: {reason}"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn drain_native_frames(&mut self) -> bool {
+        let mut frames = std::mem::take(&mut *self.pending_frames.borrow_mut());
+        let (host_frames, torn_down) = {
+            let mut host = self.host.borrow_mut();
+            let torn_down = host.is_torn_down();
+            (host.drain_frames(), torn_down)
+        };
+        frames.extend(host_frames);
+        if torn_down {
+            return false;
+        }
+        let mut latest = BTreeMap::new();
+        for frame in frames {
+            latest.insert((frame.source, frame.target), frame);
+        }
+        let mut changed = false;
+        for frame in latest.into_values() {
+            changed |= self.install_native_frame(frame);
+        }
+        changed
+    }
+
+    fn install_native_frame(&mut self, frame: HostFrame) -> bool {
+        if !matches!(
+            frame.source,
+            HostFrameSource::Canvas | HostFrameSource::WebGpu
+        ) {
+            return false;
+        }
+        let selector = format!("canvas[data-chuzz-canvas-handle=\"{}\"]", frame.target);
+        let mut inner = self.document.inner_mut();
+        let Ok(nodes) = inner.query_selector_all(&selector) else {
+            return false;
+        };
+        if nodes.len() != 1 {
+            return false;
+        }
+        let node_id = nodes[0];
+        let Some(node) = inner.get_node_mut(node_id) else {
+            return false;
+        };
+        if !node.flags.is_in_document() {
+            return false;
+        }
+        let Some(element) = node.element_data_mut() else {
+            return false;
+        };
+        if element.name.local.as_ref() != "canvas" {
+            return false;
+        }
+        element.special_data = match frame.image {
+            Some(image) => blitz_dom::node::SpecialElementData::Image(Box::new(
+                blitz_dom::node::ImageData::Raster(image.as_ref().clone()),
+            )),
+            None => blitz_dom::node::SpecialElementData::None,
+        };
+        self.frame_revision = self.frame_revision.wrapping_add(1);
+        inner.mutate().set_attribute(
+            node_id,
+            blitz_dom::QualName::new(
+                None,
+                blitz_dom::Namespace::from(""),
+                blitz_dom::LocalName::from("data-chuzz-raster-revision"),
+            ),
+            &self.frame_revision.to_string(),
+        );
+        true
+    }
+}
+
+impl PageRuntimeDriver for PagePublicDriver {
+    fn host(&self) -> Ref<'_, ChuzzPageRuntimeHost> {
+        self.host.borrow()
+    }
+
+    fn host_mut(&mut self) -> RefMut<'_, ChuzzPageRuntimeHost> {
+        self.host.borrow_mut()
+    }
+
+    #[cfg(feature = "gui")]
+    fn application_host(&self) -> Arc<dyn izumo::DocumentHost> {
+        static HOST: OnceLock<Arc<PageDocumentHost>> = OnceLock::new();
+        HOST.get_or_init(|| Arc::new(PageDocumentHost)).clone()
+    }
+
+    #[cfg(feature = "gui")]
+    fn defer_named_script(&mut self, source: Arc<str>, name: Arc<str>) {
+        self.deferred_scripts.push((source, name));
+    }
+
+    fn set_initial_script_budget(&mut self, _budget: std::time::Duration) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn set_was_discarded(&mut self, discarded: bool) {
+        self.was_discarded = discarded;
+    }
+
+    fn begin_restore(&mut self, _budget: std::time::Duration) {
+        self.was_discarded = false;
+    }
+
+    fn execute_scripts(&mut self) -> Result<(), String> {
+        self.ensure_not_terminated()?;
+        ScriptDocumentBackend::execute_scripts(&mut self.document)
+            .map_err(|error| self.inspect_execution_error(error))
+    }
+
+    fn eval(&mut self, source: &str) -> Result<(), String> {
+        self.ensure_not_terminated()?;
+        self.document
+            .eval(source)
+            .map_err(|error| self.inspect_execution_error(error))
+    }
+
+    fn eval_named(&mut self, source: &str, name: &str) -> Result<(), String> {
+        self.ensure_not_terminated()?;
+        self.document
+            .eval_named(source, name)
+            .map_err(|error| self.inspect_execution_error(error))
+    }
+
+    fn eval_json(&mut self, source: &str) -> Result<serde_json::Value, String> {
+        self.ensure_not_terminated()?;
+        match self.document.eval_json(source) {
+            Ok(value) => Ok(value),
+            #[cfg(feature = "boa")]
+            Err(guest_err) if guest_err.contains("SyntaxError") => self
+                .boa
+                .borrow_mut()
+                .eval_json(source)
+                .map_err(|_| guest_err),
+            Err(error) => Err(self.inspect_execution_error(error)),
+        }
+    }
+
+    fn has_pending_jobs(&self) -> bool {
+        self.document.has_pending_jobs()
+            || self
+                .host
+                .borrow()
+                .next_timer_deadline_ns()
+                .is_some_and(|deadline| deadline <= nagoya::now_ns())
+    }
+
+    fn pending_task_count(&self) -> u64 {
+        self.document.pending_task_count() + self.host.borrow().timer_count() as u64
+    }
+
+    fn report_runtime_error(&mut self, error: String) {
+        self.record_host_error(error);
+    }
+
+    fn terminated_realm(&mut self) -> Option<String> {
+        self.terminated.clone()
+    }
+
+    fn dispatch_node_event(&mut self, node: NodeId, name: &str) -> Result<bool, String> {
+        self.ensure_not_terminated()?;
+        self.document
+            .dispatch_node_event(node, name)
+            .map_err(|error| self.inspect_execution_error(error))
+    }
+
+    fn diagnostic_batch(
+        &mut self,
+        console_after: u64,
+        errors_after: u64,
+        limit: usize,
+    ) -> Result<PageDiagnosticBatch, String> {
+        let guest_batch = self
+            .document
+            .diagnostic_batch(console_after, errors_after, limit)?;
+        let mut combined_errors = guest_batch.errors.entries;
+        for entry in &self.host_errors {
+            let seq = entry.sequence.saturating_add(100_000);
+            if seq > errors_after {
+                let mut cloned = entry.clone();
+                cloned.sequence = seq;
+                cloned.order = seq;
+                combined_errors.push(cloned);
+            }
+        }
+        combined_errors.truncate(limit.clamp(1, 1000));
+        let next_sequence = combined_errors
+            .last()
+            .map_or(guest_batch.errors.next_sequence, |entry| entry.sequence);
+        Ok(DiagnosticBatch {
+            console: guest_batch.console,
+            errors: DiagnosticStreamBatch {
+                entries: combined_errors,
+                lost: guest_batch.errors.lost,
+                next_sequence,
+            },
+        })
+    }
+
+    fn poll_runtime(&mut self, context: Option<Context>) -> Result<bool, String> {
+        if self.terminated.is_some() {
+            return Ok(false);
+        }
+        #[cfg(feature = "gui")]
+        for (source, name) in std::mem::take(&mut self.deferred_scripts) {
+            self.document
+                .eval_named(&source, &name)
+                .map_err(|error| self.inspect_execution_error(error))?;
+        }
+        let mut work = self.document.poll(context);
+        work |= self.drain_native_frames();
+        Ok(work)
+    }
+
+    fn poll_runtime_for_settle(
+        &mut self,
+        context: Option<Context>,
+        run_timers: bool,
+    ) -> Result<bool, String> {
+        if self.terminated.is_some() {
+            return Ok(false);
+        }
+        #[cfg(feature = "gui")]
+        for (source, name) in std::mem::take(&mut self.deferred_scripts) {
+            self.document
+                .eval_named(&source, &name)
+                .map_err(|error| self.inspect_execution_error(error))?;
+        }
+        let mut work = self.document.poll_for_settle(context, run_timers);
+        work |= self.drain_native_frames();
+        Ok(work)
+    }
+}
+
+impl Document for PagePublicDriver {
+    fn inner(&self) -> DocGuard<'_> {
+        self.document.inner()
+    }
+
+    fn inner_mut(&mut self) -> DocGuardMut<'_> {
+        self.document.inner_mut()
+    }
+
+    fn handle_ui_event(&mut self, event: UiEvent) {
+        self.document.handle_ui_event(event);
+    }
+
+    fn poll(&mut self, context: Option<Context>) -> bool {
+        match PageRuntimeDriver::poll_runtime(self, context) {
+            Ok(work) => work,
+            Err(error) => {
+                self.report_runtime_error(error);
+                false
+            }
+        }
+    }
+
+    fn poll_for_settle(&mut self, context: Option<Context>, run_timers: bool) -> bool {
+        match PageRuntimeDriver::poll_runtime_for_settle(self, context, run_timers) {
+            Ok(work) => work,
+            Err(error) => {
+                self.report_runtime_error(error);
+                false
+            }
+        }
+    }
+
+    fn prepare_teardown(&mut self) {
+        self.document.prepare_teardown();
+    }
+
+    fn dispose(self: Box<Self>) -> Arc<blitz_dom::release::Teardown> {
+        let Self { document, .. } = *self;
+        Box::new(document).dispose()
+    }
+
+    fn set_page_visible(&mut self, visible: bool) {
+        self.document.set_page_visible(visible);
+    }
+
+    fn freeze(&mut self) {
+        self.document.freeze();
+    }
+
+    fn finish_restore(&mut self) {
+        self.document.finish_restore();
+    }
+
+    fn resume(&mut self) {
+        self.document.resume();
+    }
+}
+
+impl blitz_control_protocol::ControlScriptBackend for PagePublicDriver {
+    fn dispatch_dom_event(&mut self, event: DomEvent) {
+        if let Err(error) = self.document.dispatch_dom_event(event) {
+            self.report_runtime_error(error);
+        }
+    }
+
+    fn handle_pointer_move_to_node(&mut self, event: BlitzPointerEvent, node: NodeId) {
+        if let Err(error) = self.document.handle_pointer_move_to_node(event, node) {
+            self.report_runtime_error(error);
+        }
+    }
+
+    fn handle_ui_event_to_node(&mut self, event: UiEvent, node: NodeId) {
+        if let Err(error) = self.document.handle_ui_event_to_node(event, node) {
+            self.report_runtime_error(error);
+        }
+    }
+
+    fn script_metrics(&self) -> Option<blitz_control_protocol::ScriptMetrics> {
+        None
+    }
+}
+
+#[cfg(feature = "gui")]
+struct PageDocumentHost;
+
+#[cfg(feature = "gui")]
+fn page_ref(document: &dyn Document) -> Option<&PagePublicDriver> {
+    let any = document as &dyn Any;
+    any.downcast_ref::<PagePublicDriver>().or_else(|| {
+        any.downcast_ref::<crate::page_document::PageDocument>()?
+            .driver_any()
+            .downcast_ref()
+    })
+}
+
+#[cfg(feature = "gui")]
+fn page_mut(document: &mut dyn Document) -> Option<&mut PagePublicDriver> {
+    let any = document as &mut dyn Any;
+    if any.is::<PagePublicDriver>() {
+        return any.downcast_mut();
+    }
+    any.downcast_mut::<crate::page_document::PageDocument>()?
+        .driver_any_mut()
+        .downcast_mut()
+}
+
+#[cfg(feature = "gui")]
+fn host_error(code: &str, message: &str) -> blitz_control_protocol::DebugResponse {
+    blitz_control_protocol::DebugResponse::Error(blitz_control_protocol::DebugError {
+        code: code.to_owned(),
+        message: message.to_owned(),
+    })
+}
+
+#[cfg(feature = "gui")]
+impl izumo::DocumentHost for PageDocumentHost {
+    fn current_url(&self, document: &dyn Document) -> Option<Url> {
+        page_ref(document).map(|_| document.inner().url().clone())
+    }
+
+    fn eval(&self, document: &mut dyn Document, source: &str) {
+        if let Some(page) = page_mut(document)
+            && let Err(error) = page.eval(source)
+        {
+            page.report_runtime_error(error);
+        }
+    }
+
+    fn eval_json(
+        &self,
+        document: &mut dyn Document,
+        source: &str,
+    ) -> Result<serde_json::Value, String> {
+        page_mut(document)
+            .ok_or_else(|| String::from("document is not owned by the page runtime"))?
+            .eval_json(source)
+    }
+
+    fn set_ipc_handler(&self, document: &mut dyn Document, handler: Box<dyn Fn(String)>) {
+        if let Some(page) = page_mut(document) {
+            if let Err(error) = page.document.set_ipc_handler(handler) {
+                page.report_runtime_error(error);
+            } else if let Err(error) = page.document.eval_named(IZUMO_IPC_SHIM, "chuzz:izumo-ipc") {
+                page.report_runtime_error(error);
+            }
+        }
+    }
+
+    fn add_poll_hook(&self, document: &mut dyn Document, mut hook: izumo::DocumentPollHook) {
+        if let Some(page) = page_mut(document) {
+            let wrapped: blitz_script::DocumentPollHook = Box::new(move |doc, cx| hook(doc, cx));
+            if let Err(error) = page.document.add_poll_hook(wrapped) {
+                page.report_runtime_error(error);
+            }
+        }
+    }
+
+    #[cfg(feature = "debug-control")]
+    fn service_debug_controller(
+        &self,
+        _document: &mut dyn Document,
+        _controller: &mut blitz_script::DebugController,
+        _animation_time: f64,
+    ) -> bool {
+        false
+    }
+
+    fn agent(
+        &self,
+        document: &mut dyn Document,
+        control: &mut blitz_control_protocol::in_process::DocumentControl,
+        request: blitz_control_protocol::AgentControlRequest,
+    ) -> blitz_control_protocol::DebugResponse {
+        match page_mut(document) {
+            Some(page) => control.agent(page, request),
+            None => host_error(
+                "unsupportedDocument",
+                "document is not owned by the page runtime",
+            ),
+        }
+    }
+
+    fn diagnostics(
+        &self,
+        document: &mut dyn Document,
+        control: &mut blitz_control_protocol::in_process::DocumentControl,
+        request: blitz_control_protocol::DiagnosticsRequest,
+    ) -> blitz_control_protocol::DebugResponse {
+        use blitz_control_protocol::{
+            DebugResponse, DiagnosticsRequest, RevisionSet, SnapshotRequest,
+        };
+        let Some(page) = page_mut(document) else {
+            return host_error(
+                "unsupportedDocument",
+                "document is not owned by the page runtime",
+            );
+        };
+        match request {
+            DiagnosticsRequest::Observe { .. } => DebugResponse::Ack,
+            DiagnosticsRequest::Capture(request) => match control.capture(page, request) {
+                Ok(image) => DebugResponse::Captured(image),
+                Err(error) => DebugResponse::Error(error),
+            },
+            DiagnosticsRequest::Snapshot(request) => {
+                let revision = control.next_revision();
+                match blitz_control_protocol::document::snapshot_document(page, request, revision) {
+                    Ok(snapshot) => DebugResponse::Snapshot(snapshot),
+                    Err(error) => DebugResponse::Error(error),
+                }
+            }
+            DiagnosticsRequest::Metrics => {
+                let revision = control.next_revision();
+                match blitz_control_protocol::document::snapshot_document(
+                    page,
+                    SnapshotRequest {
+                        include_dom: false,
+                        include_layout: false,
+                        include_computed_style: false,
+                        node_ids: Vec::new(),
+                    },
+                    revision,
+                ) {
+                    Ok(snapshot) => DebugResponse::Metrics(snapshot.metrics),
+                    Err(error) => DebugResponse::Error(error),
+                }
+            }
+            DiagnosticsRequest::WaitForIdle => {
+                match blitz_control_protocol::in_process::settle(page) {
+                    Ok(()) => DebugResponse::Idle(RevisionSet {
+                        document: control.revision(),
+                        style: control.revision(),
+                        layout: control.revision(),
+                        paint: control.revision(),
+                    }),
+                    Err(error) => DebugResponse::Error(error),
+                }
+            }
+            DiagnosticsRequest::Evaluate { script } => match page.eval_json(&script) {
+                Ok(value) => DebugResponse::Evaluated(value),
+                Err(message) => host_error("scriptError", &message),
+            },
+            _ => host_error(
+                "unsupportedRequest",
+                "the public page backend does not implement this diagnostics operation",
+            ),
+        }
+    }
+
+    fn diagnostic_batch(
+        &self,
+        document: &dyn Document,
+        console_after: u64,
+        errors_after: u64,
+        limit: usize,
+    ) -> blitz_script::DiagnosticBatch {
+        let empty = |next_sequence| blitz_script::DiagnosticStreamBatch {
+            entries: Vec::new(),
+            lost: 0,
+            next_sequence,
+        };
+        page_ref(document)
+            .and_then(|page| {
+                page.document
+                    .diagnostic_batch(console_after, errors_after, limit)
+                    .ok()
+            })
+            .unwrap_or_else(|| DiagnosticBatch {
+                console: empty(console_after),
+                errors: empty(errors_after),
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document_loader::NetProvider;
+    use crate::net_bridge::PageWake;
+    use crate::page_document::PageDocument;
+    use crate::script_host::HostInstallContext;
+    use blitz_traits::net::AbortSignal;
+
+    fn test_page(html: &str) -> PageDocument {
+        crate::install_crypto_provider();
+        let net = Arc::new(NetProvider::new(None));
+        let host_config = HostInstallContext {
+            net,
+            base: Some(url::Url::parse("https://example.invalid/").unwrap()),
+            deadline: std::time::Duration::from_secs(5),
+            wake: PageWake::default(),
+            lifetime: blitz_dom::release::Teardown::new(),
+            signal: AbortSignal::default(),
+            session_backing: None,
+        };
+        PageDocument::from_html(Arc::from(html), DocumentConfig::default(), host_config)
+            .expect("construct public page document")
+    }
+
+    #[test]
+    fn public_guest_executes_dom_scripts_and_events() {
+        let mut page = test_page(
+            r#"<!doctype html>
+            <html><body>
+              <div id="status">initial</div>
+              <button id="btn">Go</button>
+              <script>
+                var count = 0;
+                var btn = document.getElementById('btn');
+                btn.addEventListener('click', function () {
+                  count = count + 1;
+                  document.getElementById('status').textContent = 'clicked:' + count;
+                });
+              </script>
+            </body></html>"#,
+        );
+        page.execute_scripts().expect("execute inline script");
+        let button_id = page
+            .inner()
+            .query_selector("#btn")
+            .expect("query selector")
+            .expect("button node");
+        page.dispatch_node_event(button_id, "click")
+            .expect("dispatch click");
+        assert_eq!(
+            page.eval_json("document.getElementById('status').textContent")
+                .expect("read updated status"),
+            serde_json::json!("clicked:1")
+        );
+    }
+
+    #[test]
+    fn public_guest_supports_local_storage_roundtrip() {
+        let mut page = test_page("<!doctype html><body></body>");
+        page.execute_scripts().expect("execute empty page");
+        page.eval("localStorage.setItem('theme', 'obsidian');")
+            .expect("set localStorage");
+        assert_eq!(
+            page.eval_json("localStorage.getItem('theme')")
+                .expect("get localStorage"),
+            serde_json::json!("obsidian")
+        );
+    }
+
+    #[cfg(feature = "boa")]
+    #[test]
+    fn public_boa_evaluates_es2023_and_bridges_dom() {
+        let mut page = test_page(r#"<!doctype html><body><div id="out"></div></body>"#);
+        page.execute_scripts().expect("execute scripts");
+        page.eval(
+            r#"
+            var computed = __chuzzBoaEval("const nums = [1, 2, 3, 4]; nums.map(x => x * 10).reduce((a, b) => a + b, 0)");
+            document.getElementById('out').textContent = 'boa:' + computed;
+            "#,
+        )
+        .expect("bridge boa eval into DOM");
+        assert_eq!(
+            page.eval_json("document.getElementById('out').textContent")
+                .expect("read DOM updated from boa"),
+            serde_json::json!("boa:100")
+        );
+
+        let driver = page
+            .driver_any_mut()
+            .downcast_mut::<PagePublicDriver>()
+            .expect("downcast PagePublicDriver");
+        let direct = driver
+            .eval_boa_json("({ ok: true, sum: [2, 3, 5].reduce((a, b) => a + b, 0) })")
+            .expect("direct boa eval");
+        assert_eq!(direct, serde_json::json!({ "ok": true, "sum": 10 }));
+        let bounded = driver.eval_boa_json("while (true) {}");
+        assert!(bounded.is_err(), "infinite loop must hit Boa runtime limit");
+    }
+}

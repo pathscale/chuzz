@@ -14,9 +14,12 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
 use blitz_control_protocol::{NagoyaStream, framed_json_neutral};
+#[cfg(unix)]
 use endpoint_libs::libs::ws::transport::TransportStream;
 use endpoint_libs::libs::ws::{MessageStream, WireMessage};
+#[cfg(unix)]
 use nagoya::reactor::{Addr, Reactor, TcpStream};
 use serde_json::{Value, json};
 
@@ -92,6 +95,7 @@ pub struct Client {
 /// polled, and this is a library: it does not own the caller's thread. One for
 /// the process rather than one per connection, because a thread per connection
 /// would be a thread per command.
+#[cfg(unix)]
 fn client_reactor() -> &'static nagoya::reactor::Handle {
     static REACTOR: std::sync::OnceLock<(Reactor, nagoya::reactor::Handle)> =
         std::sync::OnceLock::new();
@@ -105,6 +109,16 @@ fn client_reactor() -> &'static nagoya::reactor::Handle {
 
 impl Client {
     /// Connect to the browser named by a descriptor file.
+    #[cfg(not(unix))]
+    pub async fn connect(_: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "control requires an owner-only Unix socket",
+        )
+        .into())
+    }
+
+    #[cfg(unix)]
     pub async fn connect(descriptor: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         let descriptor: Value = serde_json::from_slice(&std::fs::read(descriptor)?)?;
         let address = descriptor["address"]

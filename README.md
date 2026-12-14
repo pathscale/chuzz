@@ -7,6 +7,11 @@ no OS webview: it does not embed WebKit, Chromium, or Electron.
 chrome is a SolidJS app interpreted by Blitz's bounded Rust script guest, the same way page
 content is, and every crate under it is Rust.
 
+The default page engine is the native Blitz guest. The optional `boa` feature adds
+a JavaScript evaluator alongside it. The local engine script uses a separate
+Ekojit checkout and requires the registry configuration for its dependencies.
+Control sockets are available only on Unix.
+
 ```sh
 cargo run -p chuzz --bin chuzz-gui                  # opens a blank tab
 cargo run -p chuzz --bin chuzz-gui -- example.com   # opens a bare hostname over HTTPS

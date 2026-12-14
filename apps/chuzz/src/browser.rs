@@ -85,8 +85,10 @@ pub struct StatusReadout {
 struct MountedPage {
     owner_document_id: u64,
     mount_node_id: u64,
+    #[cfg_attr(not(unix), allow(dead_code))]
     viewport_node_id: Option<u64>,
     document_id: u64,
+    #[cfg_attr(not(unix), allow(dead_code))]
     script: bool,
 }
 
@@ -573,12 +575,20 @@ impl Browser {
                         .downcast_mut::<crate::page_document::PageDocument>(
                     ) {
                         page.eval_json(&script)
-                    } else if let Some(page) = (document as &mut dyn std::any::Any)
-                        .downcast_mut::<crate::page_native_driver::PageNativeDriver>(
-                    ) {
-                        crate::page_document::PageRuntimeDriver::eval_json(page, &script)
                     } else {
-                        Err("document is not owned by the page runtime".to_string())
+                        #[cfg(feature = "ekojit")]
+                        let downcast = (document as &mut dyn std::any::Any)
+                            .downcast_mut::<crate::page_native_driver::PageNativeDriver>(
+                        );
+                        #[cfg(not(feature = "ekojit"))]
+                        let downcast = (document as &mut dyn std::any::Any)
+                            .downcast_mut::<crate::page_public_driver::PagePublicDriver>(
+                        );
+                        if let Some(page) = downcast {
+                            crate::page_document::PageRuntimeDriver::eval_json(page, &script)
+                        } else {
+                            Err("document is not owned by the page runtime".to_string())
+                        }
                     };
                     return match result {
                         Ok(value) => DebugResponse::Evaluated(value),

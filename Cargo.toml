@@ -3,7 +3,7 @@ members = ["apps/chuzz", "crates/chuzz-control", "crates/chuzz-qa-fixture"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.48"
+version = "0.1.49"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT OR Apache-2.0"
@@ -35,11 +35,8 @@ homepage = "https://github.com/pathscale/chuzz"
 blitz-dom = { package = "ps-blitz-dom", version = "^0.7.2" }
 blitz-html = { package = "ps-blitz-html", version = "^0.7.0" }
 blitz-net = { package = "ps-blitz-net", version = "^0.7.1" }
-blitz-script = { package = "ps-blitz-script", version = "^0.7.2" }
-# ekojit's page runtime. ekojit is private, so it comes from the private crates.vip registry
-# (pathscale app) until it is public; build with `cargo vip build` and a crates.vip token.
-blitz-script-ekojit = { package = "ps-blitz-script-ekojit", version = "^0.1.2", registry = "vip" }
-ekojit = { version = "^0.1.1", registry = "vip" }
+blitz-script = { package = "ps-blitz-script", version = "^0.7.3" }
+ps-boa-engine = "^1.1.4"
 blitz-traits = { package = "ps-blitz-traits", version = "^0.7.1" }
 
 # The MCP framing the control server speaks, same source and feature as
@@ -119,9 +116,9 @@ rustls = { version = "^0.23.27", default-features = false, features = [
 cursor-icon = "^1"
 cookie_store = "^0.22.1"
 psl = "^2"
-nagoya = { version = "^0.1.29", features = ["reactor"] }
+nagoya = { version = "^0.1.30", features = ["reactor"] }
 # Pure-Rust global allocator for every chuzz binary (owner decision: no C allocator).
-rusty_alloc = { package = "ps-rusty_alloc", version = "^2.4.1" }
+rusty_alloc = { package = "ps-rusty_alloc", version = "^2.4.1", features = ["std"] }
 url = "^2.5"
 worktable = "^1.13.9"
 # `diagnostics`, always, rather than behind a cargo feature.
@@ -140,7 +137,7 @@ worktable = "^1.13.9"
 # explaining. A window that would not paint could not be photographed by the
 # one thing that could photograph it, because the capability had been optimised
 # out of the binary that needed it.
-izumo = { version = "^0.7.0", default-features = false, features = [
+izumo = { version = "^0.7.2", default-features = false, features = [
   "agent-control",
   "diagnostics",
 ] }

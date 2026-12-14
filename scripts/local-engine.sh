@@ -69,11 +69,8 @@ MSG
     exit 1
 fi
 
-# The tracked manifests take Ekojit from the private crates.vip registry. While
-# this opt-in command runs, a temporary workspace points those two dependencies
-# at the Ekojit checkout instead (CHUZZ_EKOJIT_DIR, default ../ekojit). It holds
-# copied manifests and symlinked package files, preserving package-relative
-# source and target paths.
+# Only this disposable workspace knows about the private engine. The public
+# Cargo graph must resolve without a private registry, even with all features.
 overlay="$(mktemp -d "${TMPDIR:-/tmp}/chuzz-local-engine.XXXXXX")"
 cleanup() {
     rm -rf "$overlay"
@@ -105,25 +102,33 @@ if [[ ! -d "$ekojit_dir/crates/ekojit" || ! -d "$ekojit_dir/crates/blitz-script-
     exit 1
 fi
 ekojit_dir="$(cd "$ekojit_dir" && pwd)"
+cp "$root_snapshot" "$overlay_root"
 awk -v dir="$ekojit_dir" '
-    /^blitz-script-ekojit = \{ package = "ps-blitz-script-ekojit",.*registry = "vip" \}$/ {
-        print "blitz-script-ekojit = { package = \"ps-blitz-script-ekojit\", path = \"" dir "/crates/blitz-script-ekojit\" }"
+    /^\[features\]/ {
+        print
+        print "ekojit = [\"dep:blitz-script-ekojit\", \"dep:ekojit\"]"
         found++
         next
     }
-    /^ekojit = \{ .*registry = "vip" \}$/ {
-        print "ekojit = { path = \"" dir "/crates/ekojit\" }"
+    /^javascript = \[/ {
+        print
+        print "  \"ekojit\","
+        found++
+        next
+    }
+    /^\[dependencies\]/ {
+        print
+        print "blitz-script-ekojit = { package = \"ps-blitz-script-ekojit\", path = \"" dir "/crates/blitz-script-ekojit\", optional = true }"
+        print "ekojit = { path = \"" dir "/crates/ekojit\", optional = true }"
         found++
         next
     }
     { print }
-    END { if (found != 2) exit 42 }
-' "$root_snapshot" > "$overlay_root" || {
+    END { if (found != 3) exit 42 }
+' "$app_snapshot" > "$overlay_app" || {
     printf 'Could not create the local Ekojit workspace manifest overlay.\n' >&2
     exit 1
 }
-cp "$app_snapshot" "$overlay_app"
-
 # Cargo uses the generated manifest and writes its lockfile into the overlay
 # unless the selected config redirects it with resolver.lockfile-path.
 command="$1"

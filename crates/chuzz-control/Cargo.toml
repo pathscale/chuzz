@@ -10,7 +10,7 @@ publish = false
 # The socket server. Types are always available; the listener is opt-in so a
 # build that only speaks the protocol does not pull in a transport.
 default = ["server"]
-server = ["dep:endpoint-libs", "dep:nagoya", "dep:futures", "dep:libc"]
+server = ["dep:endpoint-libs", "dep:nagoya", "dep:futures", "blitz-control-protocol/server"]
 reactor-witness = ["server"]
 
 [[bin]]
@@ -21,11 +21,14 @@ required-features = ["reactor-witness"]
 [dependencies]
 nagoya = { workspace = true, optional = true }
 futures = { version = "^0.3", optional = true }
-libc = { version = "^0.2", optional = true }
-blitz-control-protocol = { workspace = true, default-features = false, features = ["client"] }
+blitz-control-protocol = { workspace = true, default-features = false }
 endpoint-libs = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 base64 = "^0.22"
 png = "^0.18.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "^0.2"
+blitz-control-protocol = { workspace = true, default-features = false, features = ["client"] }
 

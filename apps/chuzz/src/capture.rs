@@ -321,13 +321,12 @@ mod tests {
              shows `&` where the server sent `&amp;`: {html}"
         );
 
-        let document = blitz_html::HtmlDocument::from_html(
-            &html,
-            DocumentConfig {
-                html_parser_provider: Some(std::sync::Arc::new(blitz_html::HtmlProvider)),
-                ..Default::default()
-            },
-        );
+        let mut config = DocumentConfig {
+            html_parser_provider: Some(std::sync::Arc::new(blitz_html::HtmlProvider)),
+            ..Default::default()
+        };
+        crate::install_headless_fonts(&mut config);
+        let document = blitz_html::HtmlDocument::from_html(&html, config);
         let mut document: BaseDocument = document.into_inner();
 
         let png = scratch("view-source.png");

@@ -211,6 +211,7 @@ impl ChuzzPageRuntimeHost {
         Ok(host)
     }
 
+    #[cfg(feature = "ekojit")]
     pub(crate) fn new_worker_network_host(config: HostInstallContext) -> Result<Self, HostError> {
         let mut host = Self::with_config(config);
         let config = host.config.take().expect("config installed");
@@ -618,6 +619,7 @@ impl ChuzzPageRuntimeHost {
         self.state.callbacks.len()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn callback_is_live(&self, callback: &HostCallbackId) -> bool {
         self.state
             .callbacks

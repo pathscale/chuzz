@@ -159,7 +159,15 @@ pub(crate) struct RequestOptions {
 struct Prepared {
     request: Bytes,
     client_data: Vec<u8>,
+    #[cfg_attr(
+        not(all(target_os = "macos", feature = "backend-se")),
+        allow(dead_code)
+    )]
     client_hash: [u8; 32],
+    #[cfg_attr(
+        not(all(target_os = "macos", feature = "backend-se")),
+        allow(dead_code)
+    )]
     rp_id: String,
     rp_hash: [u8; 32],
     create: bool,
@@ -469,17 +477,17 @@ impl Entropy for RandomEntropy {
 
 type Software = Authenticator<SoftBackend<RandomEntropy>, MemoryStore, ScriptedPresence>;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "backend-se"))]
 type SecureEnclave = Authenticator<
     backend_se::SeBackend,
     se_fido_store::FileStore<backend_se::SystemEntropy>,
     EnclavePresence,
 >;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "backend-se"))]
 struct EnclavePresence;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "backend-se"))]
 impl ctap2::UserPresence for EnclavePresence {
     fn request(
         &mut self,
@@ -496,7 +504,7 @@ impl ctap2::UserPresence for EnclavePresence {
 
 enum Device {
     Software(Box<Software>),
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "backend-se"))]
     SecureEnclave(Box<SecureEnclave>),
 }
 
@@ -515,7 +523,7 @@ impl Device {
                 ))))
             }
             AuthenticatorChoice::SecureEnclave => {
-                #[cfg(target_os = "macos")]
+                #[cfg(all(target_os = "macos", feature = "backend-se"))]
                 {
                     use backend_se::{AccessPolicy, SeBackend, StorageMode, SystemEntropy};
                     let directory = crate::cookie_store::profile_directory().join("webauthn");
@@ -529,7 +537,7 @@ impl Device {
                         AuthenticatorConfig::default(),
                     ))))
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(not(all(target_os = "macos", feature = "backend-se")))]
                 {
                     Err(Error::denied())
                 }
@@ -545,7 +553,7 @@ impl Device {
                 authenticator.presence_mut().requests.clear();
                 Ok(response)
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(all(target_os = "macos", feature = "backend-se"))]
             Self::SecureEnclave(authenticator) => {
                 use ctap2::Backend;
                 // CTAP's excluded/no-credential paths do not sign a credential
@@ -576,7 +584,7 @@ pub(crate) fn platform_available() -> bool {
         return false;
     }
     *PLATFORM_AVAILABLE.get_or_init(|| {
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", feature = "backend-se"))]
         {
             backend_se::SeBackend::new(
                 backend_se::StorageMode::Blob,
@@ -585,7 +593,7 @@ pub(crate) fn platform_available() -> bool {
             .create()
             .is_ok()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(all(target_os = "macos", feature = "backend-se")))]
         {
             false
         }

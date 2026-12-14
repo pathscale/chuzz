@@ -4,6 +4,7 @@
 //! WebGPU work and page marks. Every call is a relaxed atomic load when the
 //! variable is unset; builds without the `javascript` feature get no-ops.
 
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
     Load,
@@ -14,7 +15,7 @@ pub(crate) enum Kind {
     Layout,
 }
 
-#[cfg(feature = "javascript")]
+#[cfg(all(feature = "javascript", feature = "ekojit"))]
 mod imp {
     use super::Kind;
     use std::future::Future;
@@ -115,7 +116,8 @@ mod imp {
     }
 }
 
-#[cfg(not(feature = "javascript"))]
+#[cfg(not(all(feature = "javascript", feature = "ekojit")))]
+#[allow(dead_code)]
 mod imp {
     use super::Kind;
     pub fn start_from_env() {}
@@ -127,7 +129,11 @@ mod imp {
     }
     pub(crate) fn span(_kind: Kind, _name: &str, _start: u64, _a: u64, _b: u64) {}
     pub(crate) fn instant(_kind: Kind, _name: &str) {}
-    pub(crate) fn scope(_kind: Kind, _name: &'static str) -> Option<()> {
+    pub(crate) struct InactiveSpan;
+    impl Drop for InactiveSpan {
+        fn drop(&mut self) {}
+    }
+    pub(crate) fn scope(_kind: Kind, _name: &'static str) -> Option<InactiveSpan> {
         None
     }
     pub(crate) async fn polling<F: std::future::Future>(

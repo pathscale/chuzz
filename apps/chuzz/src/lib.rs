@@ -98,20 +98,22 @@ pub mod nav;
 pub mod net_bridge;
 #[cfg(feature = "javascript")]
 pub mod page_document;
-#[cfg(feature = "javascript")]
+#[cfg(all(feature = "javascript", feature = "ekojit"))]
 mod page_ekojit_bootstrap;
-#[cfg(feature = "javascript")]
+#[cfg(all(feature = "javascript", feature = "ekojit"))]
 mod page_ekojit_bridge;
-#[cfg(feature = "javascript")]
+#[cfg(all(feature = "javascript", feature = "ekojit"))]
 mod page_ekojit_channels;
-#[cfg(feature = "javascript")]
+#[cfg(all(feature = "javascript", feature = "ekojit"))]
 mod page_ekojit_compat;
-#[cfg(feature = "javascript")]
+#[cfg(all(feature = "javascript", feature = "ekojit"))]
 mod page_ekojit_network;
-#[cfg(feature = "javascript")]
+#[cfg(all(feature = "javascript", feature = "ekojit"))]
 mod page_ekojit_workers;
-#[cfg(feature = "javascript")]
+#[cfg(all(feature = "javascript", feature = "ekojit"))]
 mod page_native_driver;
+#[cfg(all(feature = "javascript", not(feature = "ekojit")))]
+mod page_public_driver;
 #[cfg(feature = "javascript")]
 pub mod page_script_host;
 #[cfg(feature = "gui")]

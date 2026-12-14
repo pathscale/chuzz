@@ -617,8 +617,7 @@ mod redirect_regression {
     use blitz_traits::net::{AbortSignal, Url};
     use std::io::{self, BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::sync::{Arc, mpsc};
-    use std::thread;
+    use std::sync::Arc;
     use std::time::Duration;
 
     const BODY: &[u8] = b"redirect test";
@@ -669,10 +668,11 @@ mod redirect_regression {
         let target_addr = target.local_addr().unwrap();
         source.set_nonblocking(true).unwrap();
         target.set_nonblocking(true).unwrap();
-        let (stop, stopped) = mpsc::channel::<()>();
-        let fixture = thread::spawn(move || {
+        let (stop, mut stopped) = futures::channel::oneshot::channel::<()>();
+        let runtime = nagoya::runtime::Runtime::new(1);
+        let fixture = runtime.spawn(async move {
             let mut target_requests = Vec::new();
-            while matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            while matches!(stopped.try_recv(), Ok(None)) {
                 for (listener, is_target) in [(&source, false), (&target, true)] {
                     let mut stream = match listener.accept() {
                         Ok((stream, _)) => stream,
@@ -718,7 +718,7 @@ mod redirect_regression {
                         .unwrap();
                     }
                 }
-                thread::sleep(Duration::from_millis(2));
+                nagoya::sleep(Duration::from_millis(2)).await;
             }
             target_requests
         });
@@ -750,7 +750,7 @@ mod redirect_regression {
         let rewrite = send("/rewrite", ("content-type", "application/json"));
         let intermediate = send("/intermediate", probe);
         drop(stop);
-        let target_requests = fixture.join().unwrap();
+        let target_requests = nagoya::block_on(fixture).unwrap();
 
         assert_eq!(
             target_requests,

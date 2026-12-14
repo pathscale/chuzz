@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::{
     ffi::OsStrExt,
     fs::{OpenOptionsExt, PermissionsExt},
@@ -12,8 +13,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Waker};
 use std::time::{Duration, Instant};
 
+use crate::serve::ControlBridgeRequest;
 use blitz_control_protocol::latest::{Flag, Latest};
-use blitz_control_protocol::server::ControlBridgeRequest;
 use blitz_control_protocol::{
     self as protocol, AgentAction, AgentControlRequest, DebugDescriptor, DebugEvent, DebugResponse,
     DebugStream, DiagnosticsRequest, IncomingRequest, NagoyaStream, framed_json_neutral,
@@ -107,6 +108,12 @@ pub(super) fn ready(url: &Url) {
     }
 }
 
+#[cfg(not(unix))]
+pub(super) fn start_worker(_: page_control::Sender, _: bool) -> Result<(), String> {
+    Err("control requires an owner-only Unix socket".into())
+}
+
+#[cfg(unix)]
 pub(super) fn start_worker(
     sender: page_control::Sender,
     lookup_bridge: bool,
@@ -121,6 +128,7 @@ pub(super) fn start_worker(
     let dirs = crate::sandbox::directories().ok_or("sandbox directories unavailable")?;
     let directory = dirs.cache.join("control");
     fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
         .map_err(|error| error.to_string())?;
     // Short: the socket lives under the cache directory and a Unix socket
@@ -135,25 +143,30 @@ pub(super) fn start_worker(
             & 0xffff
     );
     let descriptor = directory.join(format!("{instance}.json"));
-    let socket = descriptor.with_extension("sock");
-    let address = Addr::path(socket.as_os_str().as_bytes())
-        .map_err(|error| format!("control address: {error:?}"))?;
-    let listener =
-        TcpListener::bind(address, &reactor.handle()).map_err(|error| error.to_string())?;
-    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))
-        .map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    let (listener, published_address) = {
+        let socket = descriptor.with_extension("sock");
+        let address = Addr::path(socket.as_os_str().as_bytes())
+            .map_err(|error| format!("control address: {error:?}"))?;
+        let listener =
+            TcpListener::bind(address, &reactor.handle()).map_err(|error| error.to_string())?;
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))
+            .map_err(|error| error.to_string())?;
+        (listener, format!("unix://{}", socket.display()))
+    };
     let published = DebugDescriptor {
         protocol_version: protocol::DEBUG_PROTOCOL_VERSION,
         pid: std::process::id(),
         instance_id: instance,
-        address: format!("unix://{}", socket.display()),
+        address: published_address,
         renderer: "blitz".to_owned(),
         renderer_revision: env!("CARGO_PKG_VERSION").to_owned(),
     };
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options
         .open(&descriptor)
         .map_err(|error| error.to_string())?;
     serde_json::to_writer(&mut file, &published).map_err(|error| error.to_string())?;
