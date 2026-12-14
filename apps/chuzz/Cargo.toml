@@ -77,7 +77,9 @@ gui = [
   # Keep Linux independent of system fontconfig/ALSA dev headers by default;
   # callers can opt into `system-fonts` and `device-audio` explicitly.
   "headless-fonts",
+  "debug-control",
 ]
+debug-control = ["izumo?/debug-control"]
 
 # Most of the web builds its DOM in JavaScript: without this a script-rendered
 # page parses to an empty mount point and paints nothing.

@@ -1279,6 +1279,7 @@ impl izumo::DocumentHost for PageDocumentHost {
         }
     }
 
+    #[cfg(feature = "debug-control")]
     fn service_debug_controller(
         &self,
         _document: &mut dyn Document,
