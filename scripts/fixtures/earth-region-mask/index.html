@@ -1,0 +1,68 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Earth region mask</title>
+<p id="result">pending</p>
+<script>
+// Expand a wrapping grid one row per generator step.
+function* expandMask(input, width) {
+  const output = new Uint8Array(input.length);
+  for (let row = 0; row < input.length; row += width) {
+    yield;
+    const above = row === 0 ? row : row - width;
+    const below = row + width === input.length ? row : row + width;
+    const last = width - 1;
+    const first = input[above] | input[row] | input[below];
+    let left = input[above + last] | input[row + last] | input[below + last];
+    let center = first;
+    for (let col = 1; col < width; col++) {
+      const right = input[above + col] | input[row + col] | input[below + col];
+      output[row + col - 1] = left | center | right;
+      left = center;
+      center = right;
+    }
+    output[row + last] = left | center | first;
+  }
+  return output;
+}
+
+const cursor = expandMask(new Uint8Array([1,0,0,0, 0,0,0,0, 0,0,2,0]), 4);
+let step = cursor.next();
+let rows = 0;
+while (!step.done && rows < 4) {
+  rows++;
+  step = cursor.next();
+}
+const expected = [1,1,0,1, 1,3,2,3, 0,2,2,2];
+if (rows !== 3 || !step.done || !(step.value instanceof Uint8Array) ||
+    step.value.length !== expected.length) throw Error("Wrong region mask shape");
+for (let i = 0; i < expected.length; i++) {
+  if (step.value[i] !== expected[i]) throw Error("Wrong region mask at " + i);
+}
+// Fixed performance input. Compare every byte with an independent 3x3 reference.
+const width = 32;
+const data = new Uint8Array(width * width);
+for (let i = 0; i < data.length; i++) data[i] = i % 31 === 0 ? 1 : i % 23 === 0 ? 2 : 0;
+const worker = expandMask(data, width);
+for (let row = 0; row < width; row++) {
+  if (worker.next().done) throw Error("Missing row yield " + row);
+}
+const completed = worker.next();
+if (!completed.done || !(completed.value instanceof Uint8Array) ||
+    completed.value.length !== data.length) throw Error("Wrong 32x32 mask shape");
+for (let row = 0; row < width; row++) {
+  for (let col = 0; col < width; col++) {
+    let reference = 0;
+    for (let dy = -1; dy <= 1; dy++) {
+      const sourceRow = Math.max(0, Math.min(width - 1, row + dy));
+      for (let dx = -1; dx <= 1; dx++) {
+        const sourceCol = (col + dx + width) % width;
+        reference |= data[sourceRow * width + sourceCol];
+      }
+    }
+    if (completed.value[row * width + col] !== reference) {
+      throw Error("Wrong mask byte at row " + row + ", column " + col);
+    }
+  }
+}
+document.querySelector("#result").textContent = "PASS";
+</script>

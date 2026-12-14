@@ -1,0 +1,99 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Battle node data</title>
+<button id="run">Run node cache checks</button>
+<p id="result" role="status">Waiting</p>
+<script>
+class Cache {
+  constructor(parent = null) {
+    this.parent = parent;
+    this.entries = new WeakMap();
+  }
+  getData(key) {
+    if (this.entries.has(key)) return this.entries.get(key);
+    return this.parent ? this.parent.getData(key) : undefined;
+  }
+}
+
+class NodeKey {
+  constructor(global = false) { this.global = global; }
+}
+
+class Builder {
+  constructor() {
+    this.shared = this.cache = new Cache();
+    this.stage = null;
+  }
+  lookup(key, stage = this.stage, cache = key.global ? this.shared : this.cache) {
+    let record = cache.getData(key);
+    if (record === undefined) {
+      record = {};
+      cache.entries.set(key, record);
+    }
+    if (record[stage] === undefined) record[stage] = {};
+    return record[stage];
+  }
+}
+function check(ok, label) {
+  if (!ok) throw new Error(label);
+}
+
+function exercise() {
+  const b = new Builder();
+  const local = new NodeKey();
+  const shared = new NodeKey(true);
+  const inherited = new NodeKey();
+
+  const vertex = b.lookup(inherited, "vertex", b.shared);
+  vertex.value = 41;
+  b.cache = new Cache(b.shared);
+
+  check(b.lookup(inherited, "vertex") === vertex, "parent hit");
+  const fragment = b.lookup(inherited, "fragment");
+  check(fragment !== vertex && fragment.value === undefined, "stage miss");
+  fragment.value = 42;
+  check(b.lookup(inherited, "fragment", b.shared) === fragment &&
+    fragment.value === 42 && vertex.value === 41, "parent record identity");
+
+  const stages = ["fragment", "vertex", "compute"];
+  let total = 0;
+  for (let s = 0; s < stages.length; s++) {
+    b.stage = stages[s];
+    const l = b.lookup(local);
+    const g = b.lookup(shared);
+    check(l !== g && l.value === undefined && g.value === undefined,
+      "independent stage buckets");
+    l.value = s + 1;
+    g.value = s + 4;
+
+    for (let i = 0; i < 64; i++) {
+      const a = b.lookup(local);
+      const c = b.lookup(shared);
+      check(a === l && c === g && a.value === s + 1 && c.value === s + 4,
+        "hot hit");
+      total += a.value + c.value;
+
+      if ((i & 15) === 0) {
+        const key = new NodeKey((i & 16) !== 0);
+        const first = b.lookup(key);
+        check(first.value === undefined, "fresh node");
+        first.value = i + s;
+        const again = b.lookup(key);
+        check(again === first && again.value === i + s, "fresh node reread");
+      }
+    }
+  }
+  check(total === 1344, "checksum");
+  return total;
+}
+
+document.getElementById("run").onclick = () => {
+  const result = document.getElementById("result");
+  try {
+    exercise();
+    result.textContent = "Battle node data passed";
+  } catch (error) {
+    result.textContent = "FAIL: " + error.message;
+  }
+};
+</script>

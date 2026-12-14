@@ -1,0 +1,76 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Native deferred index addition</title>
+<p id="result">pending</p>
+<script>
+function check(label, actual, expected) {
+  if (actual !== expected) throw new Error(label + ": " + actual);
+}
+
+function fixed(numbers) {
+  let sum = 0;
+  for (let i = 0; i < 256; i++) sum += numbers[0];
+  return sum;
+}
+
+function remainder(numbers) {
+  let sum = 0;
+  for (let i = 0; i < 256; i++) sum += numbers[i % 64];
+  return sum;
+}
+
+function masked(numbers) {
+  let sum = 0;
+  for (let i = 0; i < 256; i++) sum += numbers[i & 63];
+  return sum;
+}
+
+function indexedAdd(left, numbers, index) {
+  return left + numbers[index];
+}
+
+const numbers = [];
+for (let i = 0; i < 64; i++) numbers[i] = i + 1;
+check("fixed", fixed(numbers), 256);
+check("remainder", remainder(numbers), 8320);
+check("masked", masked(numbers), 8320);
+check("negative zero key", indexedAdd(2, numbers, -0), 3);
+
+let effects = "";
+const left = { valueOf() { effects += "left "; return 2; } };
+const right = { valueOf() { effects += "right "; return 3; } };
+const proto = {
+  get 0() {
+    effects += "get ";
+    check("getter receiver", this, numbers);
+    return right;
+  }
+};
+Object.setPrototypeOf(numbers, proto);
+check("own element shadows prototype getter", indexedAdd(2, numbers, 0), 3);
+check("shadowed getter", effects, "");
+delete numbers[0];
+check("hole reads live prototype", indexedAdd(left, numbers, 0), 5);
+check("getter and coercion order", effects, "get left right ");
+
+const marker = new Error("indexed getter");
+Object.defineProperty(numbers, "0", { get() { throw marker; }, configurable: true });
+effects = "";
+let caught;
+try {
+  indexedAdd(left, numbers, 0);
+} catch (error) {
+  caught = error;
+}
+check("own getter exception", caught, marker);
+check("no coercion after a failed read", effects, "");
+delete numbers[0];
+Object.setPrototypeOf(numbers, Array.prototype);
+numbers[0] = "x";
+check("string addition", indexedAdd(2, numbers, 0), "2x");
+numbers[0] = 1;
+check("numeric addition after mutation", indexedAdd(2, numbers, 0), 3);
+
+document.getElementById("result").textContent = "PASS";
+console.log("native-deferred-index-add PASS");
+</script>

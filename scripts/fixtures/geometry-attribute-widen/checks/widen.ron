@@ -1,0 +1,7 @@
+[
+    (
+        id: "geometry-attribute-widen", group: "javascript",
+        what: "geometry index upload preserves signed and unsigned values from offset views",
+        subject: "PASS", expect: PaintsNamed, outcome_timeout_ms: 5000,
+    ),
+]

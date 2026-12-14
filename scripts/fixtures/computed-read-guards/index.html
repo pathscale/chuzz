@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Computed property reads</title>
+<p id="result">pending</p>
+<script>
+function read(record, key) {
+  return record[key];
+}
+const proto = {vertex: 7};
+const record = Object.create(proto);
+record.vertex = 11;
+record.fragment = 13;
+const reverse = {fragment: 31, vertex: 37};
+const stages = ["vertex", "fragment"];
+let total = 0;
+for (let i = 0; i < 32; ++i) {
+  const key = stages[i % 2];
+  total += read(record, key) + read(reverse, key);
+}
+delete record.vertex;
+let calls = 0;
+Object.defineProperty(record, "fragment", {
+  configurable: true,
+  get() { ++calls; return this === record ? 17 : 0; }
+});
+const inherited = read(record, "vertex");
+const accessor = read(record, "fragment");
+Object.defineProperty(record, "fragment", {value: 19});
+const proxy = new Proxy(record, {get(target, key) { ++calls; return target[key] + 1; }});
+const fromProxy = read(proxy, "fragment");
+let conversions = 0;
+const fromObject = read(record, {toString() { ++conversions; return "fragment"; }});
+record["01"] = 23;
+record[1] = 29;
+const pass = total === 1472 && inherited === 7 && accessor === 17 &&
+  calls === 2 && fromProxy === 20 && fromObject === 19 && conversions === 1 &&
+  read(record, "01") === 23 && read(record, "1") === 29;
+document.querySelector("#result").textContent = pass ? "Computed reads passed" : "Computed reads failed";
+</script>

@@ -1,0 +1,12 @@
+[
+    (
+        id: "typed-array-inherited-length", group: "javascript",
+        what: "a warmed geometry conversion observes replacement and restoration of the inherited length getter",
+        subject: "length passed", expect: PaintsNamed, outcome_timeout_ms: 2000,
+    ),
+    (
+        id: "typed-array-name-order", group: "javascript",
+        what: "typed array indices precede named properties in insertion order after deletion and reinsertion",
+        subject: "order passed", expect: PaintsNamed, outcome_timeout_ms: 2000,
+    ),
+]

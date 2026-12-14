@@ -1,0 +1,7 @@
+[
+    (
+        id: "computed-read-guards", group: "javascript",
+        what: "computed reads observe key changes, slot order, overrides and coercion",
+        subject: "Computed reads passed", expect: PaintsNamed, outcome_timeout_ms: 3000,
+    ),
+]
