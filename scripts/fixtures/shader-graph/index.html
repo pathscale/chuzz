@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Shader graph traversal</title>
+<button id="run">Traverse shader graph</button>
+<p id="result">Ready</p>
+<script src="traversal.js"></script>
+<script>
+document.getElementById("run").onclick = () => {
+  const result = document.getElementById("result");
+  try {
+    result.textContent = "Verified visits: " + runTraversal();
+  } catch (error) {
+    result.textContent = "Failed: " + error.message;
+  }
+};
+</script>

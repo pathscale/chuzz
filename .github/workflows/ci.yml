@@ -121,6 +121,15 @@ jobs:
             --features capture,javascript,scrollbars,webp,system-fonts \
             --test serves_inspection
 
+      - name: Install the native QA harness
+        run: cargo install ps-qa --version ^0.9.4
+
+      - name: Check shader graph traversal on the packaged engine
+        run: |
+          ps-qa qa-hosted --app "$PWD/ps-qa.ron" --host "$PWD/target/release/chuzz-headless" \
+            --page "$PWD/scripts/fixtures/shader-graph/index.html" \
+            --checks scripts/fixtures/shader-graph/checks
+
       - name: Verify the release archive
         run: |
           cd target/headless-release
