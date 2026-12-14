@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "qa-counters"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+libc = "^0.2.189"
+mach2 = "^0.4.3"
