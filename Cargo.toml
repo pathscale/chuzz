@@ -35,7 +35,7 @@ homepage = "https://github.com/pathscale/chuzz"
 blitz-dom = { package = "ps-blitz-dom", version = "^0.7.2" }
 blitz-html = { package = "ps-blitz-html", version = "^0.7.0" }
 blitz-net = { package = "ps-blitz-net", version = "^0.7.1" }
-blitz-script = { package = "ps-blitz-script", version = "^0.7.0" }
+blitz-script = { package = "ps-blitz-script", version = "^0.7.2" }
 # ekojit's page runtime. ekojit is private, so it comes from the private crates.vip registry
 # (pathscale app) until it is public; build with `cargo vip build` and a crates.vip token.
 blitz-script-ekojit = { package = "ps-blitz-script-ekojit", version = "^0.1.2", registry = "vip" }
@@ -104,7 +104,7 @@ backend-se = { package = "se-fido-backend-se", version = "^0.1" }
 sha2 = { version = "^0.10", default-features = false }
 # HTTPS and WSS use an explicit RustCrypto provider and native trust anchors.
 # The transport must not enable a second crypto backend through crate features.
-nago-wss = { version = "^0.3", default-features = false, features = ["tls", "simd-utf8"] }
+nago-wss = { version = "^0.3.3", default-features = false, features = ["tls", "simd-utf8"] }
 nago-rustls = { version = "^0.1.3", default-features = false }
 bytes = "^1"
 h2 = "^0.4"
@@ -119,7 +119,7 @@ rustls = { version = "^0.23.27", default-features = false, features = [
 cursor-icon = "^1"
 cookie_store = "^0.22.1"
 psl = "^2"
-nagoya = { version = "^0.1.18", features = ["reactor"] }
+nagoya = { version = "^0.1.29", features = ["reactor"] }
 # Pure-Rust global allocator for every chuzz binary (owner decision: no C allocator).
 rusty_alloc = { package = "ps-rusty_alloc", version = "^2.4.1" }
 url = "^2.5"
