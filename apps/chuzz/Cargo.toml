@@ -4,7 +4,7 @@
 # the inspection host, and both are referenced by build-app.sh, the release
 # workflow and the Homebrew cask.
 name = "chuzz"
-description = "A pure Rust web browser"
+description = "A Rust web browser built on the Pathscale Blitz engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
