@@ -62,12 +62,17 @@
             "new presentation lifetime");
         });
         canvas.width = 12;
-        await validation(() => context.getCurrentTexture(), "drawing buffer was resized");
-        await validation(() => context.getCurrentTexture(), "drawing buffer was resized");
+        let automatic;
+        await validation(() => {
+          automatic = context.getCurrentTexture();
+          assert(automatic !== second && automatic.width === 12 &&
+            context.getCurrentTexture() === automatic, "automatic resize texture identity");
+        });
+        assert(textures().length === 1, "resize must release the previous texture");
         await validation(() => {
           context.configure(config);
           const resized = context.getCurrentTexture();
-          assert(resized !== second && resized.width === 12 &&
+          assert(resized !== automatic && resized.width === 12 &&
             context.getCurrentTexture() === resized, "resized texture identity");
           context.configure(config);
           assert(context.getCurrentTexture() !== resized, "same-size reconfigure");
