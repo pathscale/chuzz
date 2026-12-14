@@ -1,16 +1,54 @@
 # Chuzz
 
-Chuzz is a pure Rust web browser built on the Pathscale Blitz engine. No C++ engine, no JIT,
-no OS webview: it does not embed WebKit, Chromium, or Electron.
+Chuzz is a Rust browser built on the Pathscale Blitz engine. Its default build
+uses the native Blitz guest and a SolidJS interface. The optional `boa` feature
+adds a JavaScript evaluator. Control sockets are available only on Unix.
 
-"Pure Rust" is about the implementation stack, not about what the UI is written in. The browser
-chrome is a SolidJS app interpreted by Blitz's bounded Rust script guest, the same way page
-content is, and every crate under it is Rust.
+## Compare page engines
 
-The default page engine is the native Blitz guest. The optional `boa` feature adds
-a JavaScript evaluator alongside it. The local engine script uses a separate
-Ekojit checkout and requires the registry configuration for its dependencies.
-Control sockets are available only on Unix.
+The experimental `v8` feature links the V8 C++ engine through its Rust wrapper.
+It is off by default. To compare Ekojit and V8 with a configured local engine
+checkout, run the following from the repository root.
+
+```sh
+scripts/local-engine.sh run -p chuzz --bin chuzz-gui --features v8 -- --compare-engines
+```
+
+The first tab uses Ekojit and the second uses V8. Both open `chuzz:compare`,
+a local arithmetic check with a repeat button. Pass a URL after
+`--compare-engines` to open that page twice instead. The **Compare** button
+opens the current URL in the other engine. Reloading or navigating a tab keeps
+its engine. A plain Cargo build with `--features v8` compares Blitz and V8.
+
+The tab label measures initial script execution in wall-clock milliseconds,
+including any synchronous script fetches. Each tab loads its URL independently.
+Use fixed inputs and check the output before comparing timings. For performance
+measurements, build both engines together in release mode.
+
+The V8 adapter currently supports classic scripts, promises, basic DOM updates
+and targeted events. Modules and import maps return an error. Workers, timers,
+storage and the full browser API are outside this experimental adapter.
+Use trusted test pages.
+
+### Platform reference window
+
+For a full browser comparison, build the separate `chuzz-system` binary.
+It uses Wry with WKWebView on macOS, WebView2 on Windows and WebKitGTK on Linux.
+Its private webview has its own page, networking and storage. It has no Chuzz
+command bridge. Linux needs the GTK 3 and WebKitGTK 4.1 development packages.
+
+```sh
+scripts/local-engine.sh build -p chuzz --bin chuzz-gui --features v8
+cargo build -p chuzz-system --features system-webview
+target/debug/chuzz-system --verify
+scripts/compare-engines.sh
+```
+
+Pass the same HTTP(S) URL to the launcher to compare a specific page. For
+release builds set `CHUZZ_COMPARE_BIN_DIR` to the release output directory.
+You can also run `chuzz-system` alone, with an optional HTTP(S) URL.
+
+## Normal startup
 
 ```sh
 cargo run -p chuzz --bin chuzz-gui                  # opens a blank tab

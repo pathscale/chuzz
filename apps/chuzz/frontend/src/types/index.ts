@@ -33,6 +33,9 @@ export type LoadStatus = "blank" | "loading" | "ready" | "warning" | "error";
  * disagreeing.
  */
 export interface Tab {
+  engine?: string;
+  scriptMs?: number;
+  scriptError?: string;
   id: TabId;
   title: string;
   url: string;

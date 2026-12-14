@@ -43,6 +43,13 @@ export function BrowserHeader(props: { onOpenSettings: () => void }): JSX.Elemen
         >
           +
         </Button>
+        <Show when={browser.activeTab()?.engine}>
+          <Button id="chuzz-compare" variant="outline" size="sm"
+            title="Open this URL in a new tab with the other JavaScript engine"
+            onClick={() => browser.compareTab()}>
+            {browser.activeTab()?.engine === "V8" ? "Compare default" : "Compare V8"}
+          </Button>
+        </Show>
       </TabList>
 
       <Show when={browser.state.status.sleepingWarning}>
@@ -117,6 +124,14 @@ function CogIcon(): JSX.Element {
 }
 
 function TabPill(props: { tab: Tab; isActive: boolean }): JSX.Element {
+  const tabTitle = () => {
+    const { engine, scriptError, scriptMs, title, lifecycle } = props.tab;
+    const state = lifecycle === "sleeping" ? " (Sleeping)" : lifecycle === "waking" ? " (Waking)" : "";
+    if (!engine) return title + state;
+    const timing = scriptMs == null ? "" : " " + scriptMs.toFixed(1) + "ms";
+    const error = scriptError ? " / " + scriptError : "";
+    return "[" + engine + timing + "] " + title + state + error;
+  };
   const browser = useBrowser();
   const selectAndFocus = (offset: number | "first" | "last") => {
     const tabs = browser.state.tabs;
@@ -136,7 +151,7 @@ function TabPill(props: { tab: Tab; isActive: boolean }): JSX.Element {
   return (
     <BrowserTab
       id={props.tab.id}
-      title={`${props.tab.title}${props.tab.lifecycle === "sleeping" ? " (Sleeping)" : props.tab.lifecycle === "waking" ? " (Waking)" : ""}`}
+      title={tabTitle()}
       status={props.tab.status}
       active={props.isActive}
       closable={browser.state.tabs.length > 1}

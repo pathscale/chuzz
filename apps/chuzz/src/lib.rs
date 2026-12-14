@@ -112,10 +112,12 @@ mod page_ekojit_network;
 mod page_ekojit_workers;
 #[cfg(all(feature = "javascript", feature = "ekojit"))]
 mod page_native_driver;
-#[cfg(all(feature = "javascript", not(feature = "ekojit")))]
+#[cfg(all(feature = "javascript", any(not(feature = "ekojit"), feature = "v8")))]
 mod page_public_driver;
 #[cfg(feature = "javascript")]
 pub mod page_script_host;
+#[cfg(feature = "v8")]
+mod page_v8;
 #[cfg(feature = "gui")]
 mod tab_native;
 #[cfg(feature = "gui")]

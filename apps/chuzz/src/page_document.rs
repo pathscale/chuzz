@@ -1,8 +1,7 @@
 //! Engine-neutral owner for one parsed page and its native runtime host.
 //!
-//! The native Ekojit document is the default. An embedder may register a
-//! replacement before the first page is constructed; that explicit factory
-//! takes precedence over the default.
+//! The default is Blitz or the local Ekojit adapter. Explicit comparison tabs
+//! select their own factory independently of the process default.
 
 use std::cell::{Ref, RefMut};
 use std::sync::{Arc, OnceLock};
@@ -178,7 +177,7 @@ pub type PageRuntimeFactory = fn(
 
 static PAGE_RUNTIME_FACTORY: OnceLock<PageRuntimeFactory> = OnceLock::new();
 
-/// Register the one real page backend for this process.
+/// Register the default page backend for this process.
 pub fn register_page_runtime_factory(factory: PageRuntimeFactory) -> Result<(), String> {
     PAGE_RUNTIME_FACTORY
         .set(factory)
@@ -188,6 +187,27 @@ pub fn register_page_runtime_factory(factory: PageRuntimeFactory) -> Result<(), 
 /// A parsed page and the driver and native host that share its realm.
 pub struct PageDocument {
     driver: Box<dyn PageRuntimeDriver>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PageEngine {
+    #[default]
+    Default,
+    #[cfg(feature = "v8")]
+    V8,
+}
+
+impl PageEngine {
+    #[cfg(feature = "gui")]
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            #[cfg(feature = "v8")]
+            Self::V8 => "V8",
+            Self::Default if PAGE_RUNTIME_FACTORY.get().is_some() => "Custom",
+            Self::Default if cfg!(feature = "ekojit") => "Ekojit",
+            Self::Default => "Blitz",
+        }
+    }
 }
 
 impl PageDocument {
@@ -201,11 +221,20 @@ impl PageDocument {
         self.driver.as_mut()
     }
     /// Construct a page using an explicitly registered backend, or the
-    /// native Ekojit runtime when no override has been registered.
+    /// build default when no override has been registered.
     pub fn from_html(
+        html: Arc<str>,
+        document_config: DocumentConfig,
+        host_config: HostInstallContext,
+    ) -> Result<Self, String> {
+        Self::from_html_for_engine(html, document_config, host_config, PageEngine::Default)
+    }
+
+    pub(crate) fn from_html_for_engine(
         html: Arc<str>,
         mut document_config: DocumentConfig,
         mut host_config: HostInstallContext,
+        engine: PageEngine,
     ) -> Result<Self, String> {
         let _profile = crate::profile::scope(crate::profile::Kind::Load, "rust.page.construct");
         if matches!(
@@ -227,10 +256,14 @@ impl PageDocument {
         if document_config.html_parser_provider.is_none() {
             document_config.html_parser_provider = Some(Arc::new(blitz_html::HtmlProvider));
         }
-        let factory = PAGE_RUNTIME_FACTORY
-            .get()
-            .copied()
-            .unwrap_or(default_page_runtime_factory);
+        let factory: PageRuntimeFactory = match engine {
+            #[cfg(feature = "v8")]
+            PageEngine::V8 => crate::page_public_driver::v8_factory,
+            PageEngine::Default => PAGE_RUNTIME_FACTORY
+                .get()
+                .copied()
+                .unwrap_or(default_page_runtime_factory),
+        };
         let host =
             ChuzzPageRuntimeHost::new_page_script_host(host_config).map_err(format_host_error)?;
         Ok(Self {

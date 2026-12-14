@@ -1,3 +1,4 @@
+use crate::page_document::PageEngine;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -34,6 +35,12 @@ pub type ChuzzAppHandle = izumo::AppHandle;
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FrontendTab {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    engine: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    script_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    script_error: Option<String>,
     id: u64,
     title: String,
     url: String,
@@ -95,6 +102,9 @@ struct MountedPage {
 const DOCUMENT_RECOVERY_FAILURE_LIMIT: u32 = 3;
 
 struct TabState {
+    engine: PageEngine,
+    script_ms: Option<f64>,
+    script_error: Option<String>,
     id: u64,
     mounted_generation: u64,
     mounted: Option<MountedPage>,
@@ -137,6 +147,9 @@ impl TabState {
 
     fn snapshot(&self) -> FrontendTab {
         FrontendTab {
+            engine: cfg!(feature = "v8").then(|| self.engine.label()),
+            script_ms: self.script_ms,
+            script_error: self.script_error.clone(),
             id: self.id,
             title: display_title(&self.title, &self.request().url),
             url: self.request().url.to_string(),
@@ -454,6 +467,9 @@ impl Browser {
             state: Mutex::new(BrowserState {
                 tabs: vec![TabState {
                     id: 0,
+                    engine: PageEngine::Default,
+                    script_ms: None,
+                    script_error: None,
                     mounted_generation: 0,
                     mounted: None,
                     history: vec![crate::nav::browser_request(first)],
@@ -744,6 +760,8 @@ impl Browser {
             let Some(tab) = state.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
                 return;
             };
+            tab.script_ms = None;
+            tab.script_error = None;
             tab.generation = tab
                 .generation
                 .checked_add(1)
@@ -939,17 +957,18 @@ impl Browser {
         let mut changed = self.poll_lifecycle(ui);
 
         while let Some(bundle) = pending.pop_front() {
-            let current = {
+            let engine = {
                 let state = self.0.state.lock().unwrap();
                 state
                     .tabs
                     .iter()
                     .find(|tab| tab.id == bundle.tab_id)
-                    .is_some_and(|tab| tab.generation == bundle.generation)
+                    .filter(|tab| tab.generation == bundle.generation)
+                    .map(|tab| tab.engine)
             };
-            if !current {
+            let Some(engine) = engine else {
                 continue;
-            }
+            };
 
             let Some(target) = page_node(&ui.inner(), bundle.tab_id) else {
                 retained.push_back(bundle);
@@ -1074,11 +1093,13 @@ impl Browser {
                                         })
                                 }),
                             };
-                            let mut page = crate::page_document::PageDocument::from_html(
-                                Arc::<str>::from(html),
-                                make_config(),
-                                host_config,
-                            )?;
+                            let mut page =
+                                crate::page_document::PageDocument::from_html_for_engine(
+                                    Arc::<str>::from(html),
+                                    make_config(),
+                                    host_config,
+                                    engine,
+                                )?;
                             self.prepare_tab_page(
                                 &mut page,
                                 bundle.tab_id,
@@ -1090,7 +1111,24 @@ impl Browser {
                             // guest's first script runs in that same realm.
                             // A failing page script is recorded in the realm's
                             // error list; the page still loads and renders.
-                            if let Err(error) = page.execute_scripts() {
+                            let started = std::time::Instant::now();
+                            let execution = page.execute_scripts();
+                            if cfg!(feature = "v8") {
+                                let ms = started.elapsed().as_secs_f64() * 1000.;
+                                if let Some(tab) =
+                                    self.0.state.lock().unwrap().tabs.iter_mut().find(|tab| {
+                                        tab.id == bundle.tab_id
+                                            && tab.generation == bundle.generation
+                                    })
+                                {
+                                    tab.script_ms = Some(ms);
+                                    tab.script_error = execution
+                                        .as_ref()
+                                        .err()
+                                        .map(|e| e.chars().take(200).collect());
+                                }
+                            }
+                            if let Err(error) = execution {
                                 eprintln!("page script error in {}: {error}", bundle.resolved_url);
                             }
                             let title = page
@@ -1495,6 +1533,7 @@ struct TabArgs {
 
 #[derive(Deserialize)]
 struct OpenTabArgs {
+    engine: Option<String>,
     url: Option<String>,
 }
 
@@ -1570,7 +1609,12 @@ pub fn commands(browser: Arc<Browser>) -> [(&'static str, izumo::CommandHandler)
         (
             "open_tab",
             command_handler(&browser, |browser, args: OpenTabArgs| {
-                open_tab(browser, args.url)
+                match args.engine.as_deref() {
+                    None | Some("default") => open_tab(browser, args.url),
+                    #[cfg(feature = "v8")]
+                    Some("v8") => open_tab_record(browser, args.url, true, PageEngine::V8),
+                    Some(_) => Err("Requested page engine is unavailable".into()),
+                }
             }),
         ),
         (
@@ -1714,17 +1758,26 @@ pub fn select_tab(browser: Arc<Browser>, id: u64) -> Result<(), String> {
 }
 
 pub fn open_tab(browser: Arc<Browser>, url: Option<String>) -> Result<FrontendTab, String> {
-    open_tab_record(browser, url, true)
+    open_tab_record(browser, url, true, PageEngine::Default)
+}
+
+/// Load a second copy while leaving the original tab selected.
+#[cfg(feature = "v8")]
+pub fn open_v8_comparison(browser: Arc<Browser>, url: String) -> Result<(), String> {
+    let tab = open_tab_record(Arc::clone(&browser), Some(url), false, PageEngine::V8)?;
+    browser.schedule_current(tab.id, false);
+    Ok(())
 }
 
 pub fn open_dormant_tab(browser: Arc<Browser>, url: Option<String>) -> Result<FrontendTab, String> {
-    open_tab_record(browser, url, false)
+    open_tab_record(browser, url, false, PageEngine::Default)
 }
 
 fn open_tab_record(
     browser: Arc<Browser>,
     url: Option<String>,
     select: bool,
+    engine: PageEngine,
 ) -> Result<FrontendTab, String> {
     let request = match url {
         Some(url) => request_from_input(&url).ok_or_else(|| format!("invalid URL {url}"))?,
@@ -1737,6 +1790,9 @@ fn open_tab_record(
         state.next_tab_id = id.checked_add(1).ok_or("tab-id-exhausted")?;
         state.tabs.push(TabState {
             id,
+            engine,
+            script_ms: None,
+            script_error: None,
             mounted_generation: 0,
             mounted: None,
             history: vec![request],
@@ -2210,6 +2266,9 @@ mod tests {
     fn loading_outranks_the_previous_outcome() {
         let mut tab = TabState {
             id: 0,
+            engine: PageEngine::Default,
+            script_ms: None,
+            script_error: None,
             mounted_generation: 0,
             mounted: None,
             history: vec![Request::get(Url::parse("https://example.com/").unwrap())],
@@ -2323,5 +2382,32 @@ mod tests {
         assert_eq!(tabs.len(), 1);
         assert_eq!(active, 0);
         assert_eq!(status.url, NEW_TAB_URL);
+    }
+
+    #[cfg(feature = "v8")]
+    #[test]
+    fn comparison_choice_is_per_tab() {
+        let url = Url::parse("chuzz:compare").unwrap();
+        let browser = Arc::new(Browser::new(Some(url.clone())));
+        let second = open_tab_record(
+            browser.clone(),
+            Some(url.to_string()),
+            false,
+            PageEngine::V8,
+        )
+        .unwrap();
+        let (tabs, active, _, _) = browser.snapshots();
+        assert_eq!(active, 0);
+        assert_eq!(tabs[0].url, second.url);
+        assert_eq!(
+            tabs[0].engine,
+            Some(if cfg!(feature = "ekojit") {
+                "Ekojit"
+            } else {
+                "Blitz"
+            })
+        );
+        assert_eq!(second.engine, Some("V8"));
+        assert_eq!(serde_json::to_value(&tabs[1]).unwrap()["engine"], "V8");
     }
 }

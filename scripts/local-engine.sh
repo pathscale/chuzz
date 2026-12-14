@@ -88,13 +88,14 @@ overlay_app="$overlay/apps/chuzz/Cargo.toml"
 # Recreate the workspace layout with copied manifests and symlinked package
 # contents. Cargo therefore reads the injected declarations from temporary
 # manifests while Rust sources and other package files remain the real ones.
-for member in apps/chuzz crates/chuzz-control crates/chuzz-qa-fixture; do
+for member in apps/chuzz crates/chuzz-control crates/chuzz-qa-fixture crates/chuzz-system; do
     mkdir -p "$overlay/$member"
     find "$root/$member" -mindepth 1 -maxdepth 1 ! -name Cargo.toml \
         -exec ln -s {} "$overlay/$member/" \;
 done
 cp "$root/crates/chuzz-control/Cargo.toml" "$overlay/crates/chuzz-control/Cargo.toml"
 cp "$root/crates/chuzz-qa-fixture/Cargo.toml" "$overlay/crates/chuzz-qa-fixture/Cargo.toml"
+cp "$root/crates/chuzz-system/Cargo.toml" "$overlay/crates/chuzz-system/Cargo.toml"
 
 ekojit_dir="${CHUZZ_EKOJIT_DIR:-$root/../ekojit}"
 if [[ ! -d "$ekojit_dir/crates/ekojit" || ! -d "$ekojit_dir/crates/blitz-script-ekojit" ]]; then

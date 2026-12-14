@@ -312,6 +312,18 @@ fn main() {
         positional_startup_url(&arguments)
     };
     let is_app_mode = app_mode.is_some();
+    let compare = arguments.iter().any(|arg| arg == "--compare-engines");
+    let startup = startup
+        .or_else(|| compare.then(|| blitz_traits::net::Url::parse("chuzz:compare").unwrap()));
+    if compare && (!cfg!(feature = "v8") || is_app_mode) {
+        eprintln!("--compare-engines requires a v8 build outside app mode");
+        std::process::exit(2);
+    }
+    #[cfg(feature = "v8")]
+    let reference = startup
+        .as_ref()
+        .filter(|_| compare)
+        .map(ToString::to_string);
     let browser = Arc::new(Browser::new(startup));
 
     let cookie_directory = chuzz::cookie_store::profile_directory().join("cookies");
@@ -361,6 +373,10 @@ fn main() {
     let result = builder
         .setup(move |app| {
             setup_browser.attach_app(app.clone());
+            #[cfg(feature = "v8")]
+            if let Some(url) = reference.as_ref() {
+                browser::open_v8_comparison(Arc::clone(&setup_browser), url.clone())?;
+            }
             // The Settings switches, as they were left, with `CHUZZ_CONTROL`
             // able to force inspection on but never off. That asymmetry is the
             // way back in: a window whose stored choice left inspection off can

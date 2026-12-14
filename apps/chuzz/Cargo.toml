@@ -113,6 +113,7 @@ javascript = [
 ]
 # Public ES2023+ evaluator via ps-boa-engine alongside blitz-script::native::Guest.
 boa = ["javascript", "dep:ps-boa-engine"]
+v8 = ["javascript", "dep:v8", "dep:scoped-tls-hkt", "dep:blitz-dom-api"]
 # Physical output is opt-in. Headless hosts disable it at startup even when
 # this feature is compiled. Live streams have a measurable device-free sink.
 device-audio = ["dep:cpal"]
@@ -173,6 +174,9 @@ vello = ["izumo?/runtime"]
 scrollbars = ["blitz-dom/scrollbars"]
 
 [dependencies]
+v8 = { version = "^152.2.0", optional = true }
+scoped-tls-hkt = { version = "^0.1.5", optional = true }
+blitz-dom-api = { package = "ps-blitz-dom-api", version = "^0.7.1", optional = true }
 icu_decimal = { version = "^2.1.1", features = ["alloc"] }
 icu_locale = "^2.1.1"
 # Default features are the engine's own baseline: svg (inline SVG cannot be

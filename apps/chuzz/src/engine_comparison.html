@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Engine comparison</title>
+<style>
+body{background:#121721;color:#eef1f7;font:17px system-ui,sans-serif;margin:0}
+main{max-width:640px;margin:10vh auto;padding:32px}
+small{font:14px monospace;letter-spacing:2px;color:#72e2bd}
+h1{font-size:36px;margin:14px 0 28px}
+p{line-height:1.6;color:#b3c2d8}
+#time{font:46px monospace;color:#fff;margin:28px 0 8px}
+#check{font:16px monospace;color:#72e2bd}
+button{font:600 16px system-ui;background:#72e2bd;color:#122631;padding:12px 22px;border:0;border-radius:8px;margin:14px 0}
+</style></head>
+<body><main><small>CHUZZ / ENGINE COMPARISON</small>
+<h1>Integer arithmetic</h1>
+<p>Each tab runs the same inline script. Compare the checksum first. Then compare the median of seven batches after warmup.</p>
+<div id="time">Waiting for script</div>
+<p id="check">Expected checksum 929572</p>
+<button id="again">Run again</button>
+<p>Each result is normalized to 10,000 multiply, add and remainder operations with performance.now(). Batches grow to clear the clock resolution. The tab label includes the whole startup script, including DOM updates.</p>
+</main><script>
+function workload() {
+  var value = 17;
+  for (var i = 0; i < 10000; i++) value = (value * 31 + i) % 1000003;
+  return value;
+}
+function measure() {
+  var samples = [];
+  var checksum = workload();
+  var passed = checksum === 929572;
+  for (var round = 0; round < 7; round++) {
+    var count = 0;
+    var start = performance.now();
+    var elapsed = 0;
+    while (elapsed < 4 && count < 4096) {
+      checksum = workload();
+      passed = passed && checksum === 929572;
+      count++;
+      elapsed = performance.now() - start;
+    }
+    samples.push(elapsed / count);
+  }
+  samples.sort(function(a, b) { return a - b; });
+  document.getElementById("check").textContent = (passed ? "PASS" : "FAIL") + " / " + checksum;
+  document.getElementById("time").textContent = passed ? samples[3].toFixed(4) + " ms" : "Checksum mismatch";
+}
+document.getElementById("again").addEventListener("click", measure);
+measure();
+</script></body></html>

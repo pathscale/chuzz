@@ -262,6 +262,10 @@ function createBrowserStore() {
     sleepTab: (id: TabId) => void api.sleepTab(id),
     wakeTab: (id: TabId) => void api.wakeTab(id),
     openTab: () => void api.openTab(),
+    compareTab: () => {
+      const tab = activeTab();
+      if (tab?.engine) void api.openTab(tab.url, tab.engine === "V8" ? "default" : "v8");
+    },
     closeTab: (id: TabId) => void api.closeTab(id),
     /** Resolves false when the shell refused the input. */
     navigate,

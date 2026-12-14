@@ -45,7 +45,7 @@ export function createIzumoApi(): BrowserApi {
     selectTab: (id) => izumo.invoke<void>("select_tab", { id }),
     sleepTab: (id) => izumo.invoke<void>("sleep_tab", { id }),
     wakeTab: (id) => izumo.invoke<void>("wake_tab", { id }),
-    openTab: (url) => izumo.invoke<Tab>("open_tab", { url: url ?? null }),
+    openTab: (url, engine) => izumo.invoke<Tab>("open_tab", { url: url ?? null, engine: engine ?? null }),
     closeTab: (id) => izumo.invoke<void>("close_tab", { id }),
 
     navigate: (id, input) => izumo.invoke<boolean>("navigate", { id, input }),

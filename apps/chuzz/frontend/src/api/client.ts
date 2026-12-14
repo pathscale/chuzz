@@ -36,7 +36,7 @@ export interface BrowserApi {
    * The new tab is always selected: a browser that opened a tab you could not
    * see would be indistinguishable from one that did nothing.
    */
-  openTab(url?: string): Promise<Tab>;
+  openTab(url?: string, engine?: "default" | "v8"): Promise<Tab>;
   /**
    * Closes a tab. The last tab never closes, matching `tab_strip::close_tab`,
    * so this resolves without doing anything rather than rejecting.

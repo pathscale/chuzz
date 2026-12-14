@@ -733,6 +733,8 @@ impl blitz_script::ScriptFetcher for PageScriptFetcher {
 /// Public page runtime driver backed by `ps-blitz-script::native::Guest` and
 /// optional `ps-boa-engine`.
 pub(super) struct PagePublicDriver {
+    #[cfg(feature = "v8")]
+    v8: Option<crate::page_v8::Realm>,
     document: PublicScriptDocument,
     host: Rc<RefCell<ChuzzPageRuntimeHost>>,
     pending_frames: Rc<RefCell<Vec<HostFrame>>>,
@@ -747,11 +749,31 @@ pub(super) struct PagePublicDriver {
     next_error_seq: u64,
 }
 
+#[cfg(not(feature = "ekojit"))]
 pub(super) fn default_page_runtime_factory(
+    html: Arc<str>,
+    config: DocumentConfig,
+    host: ChuzzPageRuntimeHost,
+) -> Result<Box<dyn PageRuntimeDriver>, String> {
+    Ok(Box::new(build_driver(html, config, host)?))
+}
+#[cfg(feature = "v8")]
+pub(super) fn v8_factory(
+    html: Arc<str>,
+    config: DocumentConfig,
+    host: ChuzzPageRuntimeHost,
+) -> Result<Box<dyn PageRuntimeDriver>, String> {
+    let mut driver = build_driver(html, config, host)?;
+    driver.v8 = Some(crate::page_v8::Realm::new(
+        &mut driver.document.inner_mut(),
+    )?);
+    Ok(Box::new(driver))
+}
+fn build_driver(
     html: Arc<str>,
     mut config: DocumentConfig,
     mut host: ChuzzPageRuntimeHost,
-) -> Result<Box<dyn PageRuntimeDriver>, String> {
+) -> Result<PagePublicDriver, String> {
     if config.net_provider.is_none() {
         config.net_provider =
             Some(Arc::clone(host.net_provider().map_err(|error| error.to_string())?) as _);
@@ -821,7 +843,9 @@ pub(super) fn default_page_runtime_factory(
   g.Image = Image;
 })(globalThis);"#;
     document.eval_named(IMAGE_SHIM, "chuzz:image-shim")?;
-    Ok(Box::new(PagePublicDriver {
+    Ok(PagePublicDriver {
+        #[cfg(feature = "v8")]
+        v8: None,
         document,
         host,
         pending_frames,
@@ -834,7 +858,7 @@ pub(super) fn default_page_runtime_factory(
         terminated: None,
         host_errors: Vec::new(),
         next_error_seq: 1,
-    }))
+    })
 }
 
 impl PagePublicDriver {
@@ -859,6 +883,11 @@ impl PagePublicDriver {
     }
 
     fn inspect_execution_error(&mut self, error: String) -> String {
+        #[cfg(feature = "v8")]
+        if self.v8.is_some() {
+            self.record_host_error(error.clone());
+            return error;
+        }
         if self.terminated.is_none()
             && (error.contains("script instruction budget exhausted")
                 || error.contains("realm allocation limit exceeded")
@@ -980,6 +1009,10 @@ impl PageRuntimeDriver for PagePublicDriver {
     }
 
     fn set_initial_script_budget(&mut self, _budget: std::time::Duration) -> Result<(), String> {
+        #[cfg(feature = "v8")]
+        if let Some(v8) = &mut self.v8 {
+            v8.budget = _budget;
+        }
         Ok(())
     }
 
@@ -993,12 +1026,35 @@ impl PageRuntimeDriver for PagePublicDriver {
 
     fn execute_scripts(&mut self) -> Result<(), String> {
         self.ensure_not_terminated()?;
+        #[cfg(feature = "v8")]
+        if let Some(v8) = &mut self.v8 {
+            let result = {
+                let fetch = PageScriptFetcher(
+                    self.host
+                        .borrow()
+                        .script_network()
+                        .map_err(|e| e.to_string())?,
+                );
+                v8.execute(&mut self.document.inner_mut(), &fetch)
+            };
+            return result.map_err(|error| self.inspect_execution_error(error));
+        }
+
         ScriptDocumentBackend::execute_scripts(&mut self.document)
             .map_err(|error| self.inspect_execution_error(error))
     }
 
     fn eval(&mut self, source: &str) -> Result<(), String> {
         self.ensure_not_terminated()?;
+        #[cfg(feature = "v8")]
+        if let Some(v8) = &mut self.v8 {
+            let result = {
+                v8.run(&mut self.document.inner_mut(), source, false)
+                    .map(|_| ())
+            };
+            return result.map_err(|error| self.inspect_execution_error(error));
+        }
+
         self.document
             .eval(source)
             .map_err(|error| self.inspect_execution_error(error))
@@ -1006,6 +1062,15 @@ impl PageRuntimeDriver for PagePublicDriver {
 
     fn eval_named(&mut self, source: &str, name: &str) -> Result<(), String> {
         self.ensure_not_terminated()?;
+        #[cfg(feature = "v8")]
+        if let Some(v8) = &mut self.v8 {
+            let result = {
+                v8.run(&mut self.document.inner_mut(), source, false)
+                    .map(|_| ())
+            };
+            return result.map_err(|error| self.inspect_execution_error(error));
+        }
+
         self.document
             .eval_named(source, name)
             .map_err(|error| self.inspect_execution_error(error))
@@ -1013,6 +1078,12 @@ impl PageRuntimeDriver for PagePublicDriver {
 
     fn eval_json(&mut self, source: &str) -> Result<serde_json::Value, String> {
         self.ensure_not_terminated()?;
+        #[cfg(feature = "v8")]
+        if let Some(v8) = &mut self.v8 {
+            let result = { v8.run(&mut self.document.inner_mut(), source, true) };
+            return result.map_err(|error| self.inspect_execution_error(error));
+        }
+
         match self.document.eval_json(source) {
             Ok(value) => Ok(value),
             #[cfg(feature = "boa")]
@@ -1048,6 +1119,12 @@ impl PageRuntimeDriver for PagePublicDriver {
 
     fn dispatch_node_event(&mut self, node: NodeId, name: &str) -> Result<bool, String> {
         self.ensure_not_terminated()?;
+        #[cfg(feature = "v8")]
+        if let Some(v8) = &mut self.v8 {
+            let result = v8.dispatch(&mut self.document.inner_mut(), node, name);
+            return result.map_err(|error| self.inspect_execution_error(error));
+        }
+
         self.document
             .dispatch_node_event(node, name)
             .map_err(|error| self.inspect_execution_error(error))
@@ -1092,9 +1169,7 @@ impl PageRuntimeDriver for PagePublicDriver {
         }
         #[cfg(feature = "gui")]
         for (source, name) in std::mem::take(&mut self.deferred_scripts) {
-            self.document
-                .eval_named(&source, &name)
-                .map_err(|error| self.inspect_execution_error(error))?;
+            self.eval_named(&source, &name)?;
         }
         let mut work = self.document.poll(context);
         work |= self.drain_native_frames();
@@ -1111,9 +1186,7 @@ impl PageRuntimeDriver for PagePublicDriver {
         }
         #[cfg(feature = "gui")]
         for (source, name) in std::mem::take(&mut self.deferred_scripts) {
-            self.document
-                .eval_named(&source, &name)
-                .map_err(|error| self.inspect_execution_error(error))?;
+            self.eval_named(&source, &name)?;
         }
         let mut work = self.document.poll_for_settle(context, run_timers);
         work |= self.drain_native_frames();
@@ -1131,6 +1204,20 @@ impl Document for PagePublicDriver {
     }
 
     fn handle_ui_event(&mut self, event: UiEvent) {
+        #[cfg(feature = "v8")]
+        if let Some(realm) = &mut self.v8 {
+            let mut error = None;
+            blitz_dom::EventDriver::new(
+                &mut *self.document.inner_mut(),
+                crate::page_v8::Events(realm, &mut error),
+            )
+            .handle_ui_event(event);
+            if let Some(e) = error {
+                self.record_host_error(e);
+            }
+            return;
+        }
+
         self.document.handle_ui_event(event);
     }
 
@@ -1182,18 +1269,60 @@ impl Document for PagePublicDriver {
 
 impl blitz_control_protocol::ControlScriptBackend for PagePublicDriver {
     fn dispatch_dom_event(&mut self, event: DomEvent) {
+        #[cfg(feature = "v8")]
+        if let Some(realm) = &mut self.v8 {
+            let mut error = None;
+            blitz_dom::EventDriver::new(
+                &mut *self.document.inner_mut(),
+                crate::page_v8::Events(realm, &mut error),
+            )
+            .handle_dom_event(event);
+            if let Some(e) = error {
+                self.record_host_error(e);
+            }
+            return;
+        }
+
         if let Err(error) = self.document.dispatch_dom_event(event) {
             self.report_runtime_error(error);
         }
     }
 
     fn handle_pointer_move_to_node(&mut self, event: BlitzPointerEvent, node: NodeId) {
+        #[cfg(feature = "v8")]
+        if let Some(realm) = &mut self.v8 {
+            let mut error = None;
+            blitz_dom::EventDriver::new(
+                &mut *self.document.inner_mut(),
+                crate::page_v8::Events(realm, &mut error),
+            )
+            .handle_pointer_move_to_node(&event, node);
+            if let Some(e) = error {
+                self.record_host_error(e);
+            }
+            return;
+        }
+
         if let Err(error) = self.document.handle_pointer_move_to_node(event, node) {
             self.report_runtime_error(error);
         }
     }
 
     fn handle_ui_event_to_node(&mut self, event: UiEvent, node: NodeId) {
+        #[cfg(feature = "v8")]
+        if let Some(realm) = &mut self.v8 {
+            let mut error = None;
+            blitz_dom::EventDriver::new(
+                &mut *self.document.inner_mut(),
+                crate::page_v8::Events(realm, &mut error),
+            )
+            .handle_ui_event_to_node(event, node);
+            if let Some(e) = error {
+                self.record_host_error(e);
+            }
+            return;
+        }
+
         if let Err(error) = self.document.handle_ui_event_to_node(event, node) {
             self.report_runtime_error(error);
         }
@@ -1405,6 +1534,9 @@ mod tests {
     use blitz_traits::net::AbortSignal;
 
     fn test_page(html: &str) -> PageDocument {
+        engine_page(html, crate::page_document::PageEngine::Default)
+    }
+    fn engine_page(html: &str, engine: crate::page_document::PageEngine) -> PageDocument {
         crate::install_crypto_provider();
         let net = Arc::new(NetProvider::new(None));
         let host_config = HostInstallContext {
@@ -1416,8 +1548,13 @@ mod tests {
             signal: AbortSignal::default(),
             session_backing: None,
         };
-        PageDocument::from_html(Arc::from(html), DocumentConfig::default(), host_config)
-            .expect("construct public page document")
+        PageDocument::from_html_for_engine(
+            Arc::from(html),
+            DocumentConfig::default(),
+            host_config,
+            engine,
+        )
+        .expect("construct public page document")
     }
 
     #[test]
@@ -1493,5 +1630,71 @@ mod tests {
         assert_eq!(direct, serde_json::json!({ "ok": true, "sum": 10 }));
         let bounded = driver.eval_boa_json("while (true) {}");
         assert!(bounded.is_err(), "infinite loop must hit Boa runtime limit");
+    }
+    #[cfg(feature = "v8")]
+    #[test]
+    fn comparison_realms_keep_independent_globals_and_live_dom() {
+        use crate::page_document::PageEngine;
+        let html = r#"<html><head><title>Compare</title></head><body><div id="out"></div>
+            <script>var counter=10; document.getElementById('out').textContent='ready';</script></body></html>"#;
+        let mut primary = engine_page(html, PageEngine::Default);
+        let mut reference = engine_page(html, PageEngine::V8);
+        primary.execute_scripts().unwrap();
+        reference.execute_scripts().unwrap();
+        assert_eq!(primary.eval_json("++counter").unwrap(), 11);
+        assert_eq!(reference.eval_json("counter").unwrap(), 10);
+        reference.eval("globalThis.counter=42; Promise.resolve().then(()=>document.getElementById('out').textContent=String(counter))").unwrap();
+        assert_eq!(reference.eval_json("typeof BigInt(1)").unwrap(), "bigint");
+        assert_eq!(primary.eval_json("counter").unwrap(), 11);
+        for (page, text) in [(&primary, "ready"), (&reference, "42")] {
+            let doc = page.inner();
+            assert_eq!(
+                doc.get_node(doc.get_element_by_id("out").unwrap())
+                    .unwrap()
+                    .text_content(),
+                text
+            );
+        }
+        let mut second = engine_page(html, PageEngine::V8);
+        second.execute_scripts().unwrap();
+        drop(reference);
+        assert_eq!(second.eval_json("counter").unwrap(), 10);
+        second
+            .set_initial_script_budget(std::time::Duration::from_millis(100))
+            .unwrap();
+        assert!(second.eval("while(true){}").is_err());
+        assert_eq!(primary.eval_json("counter").unwrap(), 11);
+    }
+
+    #[cfg(feature = "v8")]
+    #[test]
+    fn comparison_fixture_matches_before_and_after_click() {
+        use crate::page_document::PageEngine;
+        for engine in [PageEngine::Default, PageEngine::V8] {
+            let mut page = engine_page(include_str!("engine_comparison.html"), engine);
+            page.execute_scripts().unwrap();
+            let again = page.inner().get_element_by_id("again").unwrap();
+            for repeat in [false, true] {
+                if repeat {
+                    page.eval("document.getElementById('check').textContent='pending'")
+                        .unwrap();
+                    page.dispatch_node_event(again, "click").unwrap();
+                }
+                assert_eq!(
+                    page.eval_json("document.getElementById('check').textContent")
+                        .unwrap(),
+                    "PASS / 929572",
+                    "{engine:?}"
+                );
+                let elapsed = page
+                    .eval_json("document.getElementById('time').textContent")
+                    .unwrap();
+                assert!(
+                    elapsed.as_str().unwrap().ends_with(" ms"),
+                    "{engine:?}: {elapsed}"
+                );
+                println!("{engine:?} {elapsed}");
+            }
+        }
     }
 }

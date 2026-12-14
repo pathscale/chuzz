@@ -86,6 +86,10 @@ pub(crate) fn tls_refused_html(
 
 /// Resolve browser-owned pages before handing a URL to the network.
 pub(crate) fn html_for(url: &blitz_traits::net::Url) -> Option<String> {
+    #[cfg(feature = "v8")]
+    if url.as_str() == "chuzz:compare" {
+        return Some(include_str!("engine_comparison.html").to_owned());
+    }
     if url.as_str() == "chuzz:sandbox-probe" {
         return crate::sandbox::probe_html();
     }
