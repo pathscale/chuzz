@@ -134,7 +134,7 @@ fn compressed_tail_mips_write_and_copy_through_webgpu_paths() {
             &expected,
         );
         connection
-            .execute(write)
+            .execute(write, None)
             .await
             .expect("queue.writeTexture tail mip");
         drop(write_lease);

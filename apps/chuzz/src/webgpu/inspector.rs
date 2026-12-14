@@ -204,10 +204,13 @@ impl DeviceState {
             },
         };
         let bindings = if active {
-            Some(self.buffer_tracking.as_ref().map_or_else(
-                buffer_inspection::PipelineBindings::new,
-                |tracking| tracking.pipeline_bindings(args),
-            ))
+            Some(
+                self.buffer_tracking
+                    .as_ref()
+                    .map_or_else(buffer_inspection::PipelineBindings::new, |tracking| {
+                        tracking.pipeline_bindings(args)
+                    }),
+            )
         } else {
             None
         };
@@ -300,8 +303,7 @@ impl DeviceState {
 }
 
 fn resource_label(args: &Value) -> String {
-    args
-        .get("label")
+    args.get("label")
         .or_else(|| args.get("descriptor").and_then(|value| value.get("label")))
         .and_then(Value::as_str)
         .unwrap_or("")

@@ -102,11 +102,7 @@ fn document_with_prelude(
     prelude: Option<&str>,
 ) -> Result<crate::page_document::PageDocument, String> {
     let css = decompress_asset(CHUZZ_CSS_BROTLI, CHUZZ_CSS_LEN, "CSS", "")?;
-    let prefix = if prelude.is_some() {
-        ""
-    } else {
-        IPC_GUARD
-    };
+    let prefix = if prelude.is_some() { "" } else { IPC_GUARD };
     let javascript = decompress_asset(CHUZZ_JS_BROTLI, CHUZZ_JS_LEN, "JavaScript", prefix)?;
     let html = CHUZZ_SHELL_HTML
         .replacen(CHUZZ_CSS_MARKER, &css, 1)

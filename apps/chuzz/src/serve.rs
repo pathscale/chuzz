@@ -120,11 +120,35 @@ fn trace_native_phase_profile(document: &PageDocument) {
     };
     // Eko publishes fixed-order arrays. Emit only the selected numeric fields.
     let [frame_scopes, collection_batches, allocations] = profile.counts;
-    let [frame, native_wrapper, collection, property, allocation, host, budget, step, call_capture] =
-        profile.exclusive_ns;
-    let [cold, bundle, parse, semantic, lower, lower_index, lower_build, cfg_verify,
-        lower_verify, wrapper_build, wrapper_compile, wrapper_maps, prepare, eager, emit, publish] =
-        profile.compiler_ns;
+    let [
+        frame,
+        native_wrapper,
+        collection,
+        property,
+        allocation,
+        host,
+        budget,
+        step,
+        call_capture,
+    ] = profile.exclusive_ns;
+    let [
+        cold,
+        bundle,
+        parse,
+        semantic,
+        lower,
+        lower_index,
+        lower_build,
+        cfg_verify,
+        lower_verify,
+        wrapper_build,
+        wrapper_compile,
+        wrapper_maps,
+        prepare,
+        eager,
+        emit,
+        publish,
+    ] = profile.compiler_ns;
     #[allow(unused_mut)]
     let mut record = serde_json::json!({
         "compiler_ns": {
@@ -158,16 +182,40 @@ fn trace_native_phase_profile(document: &PageDocument) {
         },
     });
     {
-        let [chain_steps, leaf_entries, compact_entries, helper_dispatches, property_helpers, pure_host_gets] = profile.dispatch_counts;
+        let [
+            chain_steps,
+            leaf_entries,
+            compact_entries,
+            helper_dispatches,
+            property_helpers,
+            pure_host_gets,
+        ] = profile.dispatch_counts;
         record["dispatch_counts"] = serde_json::json!({
             "guarded_chain_steps": chain_steps, "scalar_leaf_entries": leaf_entries,
             "compact_call_entries": compact_entries, "helper_dispatches": helper_dispatches,
             "property_helper_dispatches": property_helpers, "pure_host_method_gets": pure_host_gets,
         });
         record["helper_dispatch_histogram"] = serde_json::json!(profile.helper_dispatch_histogram);
-        record["builtin_dispatch_histogram"] = serde_json::json!(profile.builtin_dispatch_histogram);
-        let [undefined, null_count, hole, boolean, number, string, bigint] = profile.constant_helper_dispatches;
-        let [call_same_module_successes, call_ordinary_closures, call_native_builtins, call_host, call_other, property_own_slot_gets, property_own_cache_gets, property_class_cache_gets, property_index_gets, property_generic_gets, property_generic_own_gets, property_generic_accessor_gets, property_host_gets, property_symbol_gets] = profile.dispatch_routes;
+        record["builtin_dispatch_histogram"] =
+            serde_json::json!(profile.builtin_dispatch_histogram);
+        let [undefined, null_count, hole, boolean, number, string, bigint] =
+            profile.constant_helper_dispatches;
+        let [
+            call_same_module_successes,
+            call_ordinary_closures,
+            call_native_builtins,
+            call_host,
+            call_other,
+            property_own_slot_gets,
+            property_own_cache_gets,
+            property_class_cache_gets,
+            property_index_gets,
+            property_generic_gets,
+            property_generic_own_gets,
+            property_generic_accessor_gets,
+            property_host_gets,
+            property_symbol_gets,
+        ] = profile.dispatch_routes;
         record["dispatch_routes"] = serde_json::json!({
             "call_same_module_successes": call_same_module_successes,
             "call_ordinary_closures": call_ordinary_closures,
@@ -213,12 +261,7 @@ pub(crate) fn scheduler_id() -> u64 {
     }
 }
 
-pub(crate) fn scheduler_event(
-    event: &str,
-    id: u64,
-    at: Instant,
-    elapsed: Option<Duration>,
-) {
+pub(crate) fn scheduler_event(event: &str, id: u64, at: Instant, elapsed: Option<Duration>) {
     if let Some(Some(epoch)) = SCHEDULER_EPOCH.get() {
         let at = at.duration_since(*epoch).as_nanos();
         if let Some(elapsed) = elapsed {
@@ -961,9 +1004,9 @@ fn authorize_action(
                 if form.sensitive || form.download || form.new_window {
                     return Err(policy_denial("this form is outside the lookup policy"));
                 }
-                policy
-                    .validate_url(grant.destination())
-                    .map_err(|_| policy_denial("the form destination is outside the browser policy"))?;
+                policy.validate_url(grant.destination()).map_err(|_| {
+                    policy_denial("the form destination is outside the browser policy")
+                })?;
             }
             Ok(grant)
         }
@@ -1003,8 +1046,8 @@ fn dispatch_control_action(
     action: AgentAction,
     lookup_click: bool,
 ) -> Result<(), DebugError> {
-    let _submission = authorize_action(policy, document, &action, lookup_click)?
-        .map(FormSubmissionScope::allow);
+    let _submission =
+        authorize_action(policy, document, &action, lookup_click)?.map(FormSubmissionScope::allow);
     control.act(document, action)
 }
 
@@ -1520,7 +1563,8 @@ fn navigation_initiator(
     if policy.bot_child {
         policy.public_https_initiator(url, &current.unwrap_or_default())
     } else {
-        current.unwrap_or_else(|| Arc::new(blitz_traits::net::ResourcePolicy::default()).browser(url))
+        current
+            .unwrap_or_else(|| Arc::new(blitz_traits::net::ResourcePolicy::default()).browser(url))
     }
 }
 
@@ -1659,10 +1703,10 @@ fn serve_page(
     // Start the private reader before loading, so losing the supervisor also
     // stops a worker wedged during bootstrap.
     let policy = HeadlessPolicy::from_env()?;
-    let native_profile = !policy.bot_child
-        && std::env::var("CHUZZ_HEADLESS_NATIVE_PROFILE").as_deref() == Ok("1");
-    let native_dispatch_counts = !policy.bot_child
-        && std::env::var("CHUZZ_HEADLESS_DISPATCH_COUNTS").as_deref() == Ok("1");
+    let native_profile =
+        !policy.bot_child && std::env::var("CHUZZ_HEADLESS_NATIVE_PROFILE").as_deref() == Ok("1");
+    let native_dispatch_counts =
+        !policy.bot_child && std::env::var("CHUZZ_HEADLESS_DISPATCH_COUNTS").as_deref() == Ok("1");
     let _submission_policy = policy.bot_child.then(FormSubmissionScope::restricted);
     let lookup_bridge = policy.bot_child && optional_env(PUBLIC_HTTPS_TARGET_ENV)?.is_some();
     let capacity = if policy.bot_child {
@@ -1942,7 +1986,10 @@ fn serve_page(
                     verbose(&format!("startup runtime error: {}", entry.message));
                 }
                 if batch.errors.lost > 0 {
-                    verbose(&format!("startup runtime errors lost: {}", batch.errors.lost));
+                    verbose(&format!(
+                        "startup runtime errors lost: {}",
+                        batch.errors.lost
+                    ));
                 }
             }
             Err(error) => verbose(&format!("startup diagnostics unavailable: {error}")),
@@ -2511,8 +2558,11 @@ fn serve_page(
 
     trace("inspection host finished");
     let _flush = supervisor::operation(supervisor::Operation::Storage);
-    profile::block_on("rust.wait.cookies_flush", net_provider.cookie_store().flush())
-        .map_err(|error| format!("could not flush browser cookies: {error}"))?;
+    profile::block_on(
+        "rust.wait.cookies_flush",
+        net_provider.cookie_store().flush(),
+    )
+    .map_err(|error| format!("could not flush browser cookies: {error}"))?;
     Ok(())
 }
 
@@ -2578,8 +2628,12 @@ mod terminated_realm_tests {
         let records = budget_records(&mut document);
         assert_eq!(records, vec![denial["budget_failure"].clone()]);
 
-        let carried = leave_document(&mut document, &first.origin().ascii_serialization(), &policy)
-            .expect("a terminated realm does not block leaving its document");
+        let carried = leave_document(
+            &mut document,
+            &first.origin().ascii_serialization(),
+            &policy,
+        )
+        .expect("a terminated realm does not block leaving its document");
         assert!(
             carried.is_none(),
             "storage of a terminated realm cannot be read"

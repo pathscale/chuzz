@@ -1416,13 +1416,22 @@ pub(super) fn external_snapshot(
         .get_mut(&id)
         .filter(|canvas| canvas.width == width && canvas.height == height)
         .ok_or_else(|| {
-            HostError::new("InvalidStateError", "native 2D canvas is unavailable or resized")
+            HostError::new(
+                "InvalidStateError",
+                "native 2D canvas is unavailable or resized",
+            )
         })?;
     if !canvas.origin_clean {
-        return Err(HostError::new("SecurityError", "2D canvas is not origin-clean"));
+        return Err(HostError::new(
+            "SecurityError",
+            "2D canvas is not origin-clean",
+        ));
     }
     if width == 0 || height == 0 {
-        return Err(HostError::new("InvalidStateError", "2D canvas has no pixels"));
+        return Err(HostError::new(
+            "InvalidStateError",
+            "2D canvas has no pixels",
+        ));
     }
     // The backing caches straight sRGB RGBA, shared with paint until a write.
     Ok(Arc::new(RasterImageData::new(
@@ -1484,9 +1493,7 @@ fn execute(host: &Host, request: &mut Request, inputs: &[Arc<Vec<u8>>]) -> Resul
             }
             image_data(image, inputs)?;
         }
-        let canvas = canvases
-            .get_mut(&request.id)
-            .ok_or("invalid canvas")?;
+        let canvas = canvases.get_mut(&request.id).ok_or("invalid canvas")?;
         canvas.execute(command, inputs, &host.fonts)?;
         canvas.origin_clean &= origin_clean;
     }

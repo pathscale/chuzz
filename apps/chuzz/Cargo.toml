@@ -51,7 +51,6 @@ sandbox2-witness = ["blitz-net/sandbox2-witness"]
 # AES-GCM (blitz-net legacy-bullshit). The strict ChaCha20 + ECC policy otherwise.
 legacy-bullshit = ["blitz-net/legacy-bullshit"]
 reactor-witness = ["blitz-control-protocol/client"]
-# Cumulative production-path counters in diagnostic builds only.
 # The renderer choice follows AgencyZero's Blitz performance thesis: Vello on
 # wgpu, so macOS gets Metal and Linux/Windows keep Vulkan and D3D12 later.
 default = [

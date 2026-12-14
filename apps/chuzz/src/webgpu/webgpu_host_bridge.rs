@@ -254,9 +254,9 @@ fn materialize_output(bridge: &Bridge, value: serde_json::Value) -> Result<HostV
                 .and_then(|value| value.as_u64())
                 .ok_or_else(|| type_error("invalid WebGPU output handle"))?;
             match bridge.byte_table().take_output(id).map_err(gpu_error)? {
-                binary::Block::Buffer(bytes) => {
-                    Ok(HostValue::Buffer(HostBuffer::new(Arc::unwrap_or_clone(bytes))))
-                }
+                binary::Block::Buffer(bytes) => Ok(HostValue::Buffer(HostBuffer::new(
+                    Arc::unwrap_or_clone(bytes),
+                ))),
                 binary::Block::Image(image) => {
                     let mut fields = BTreeMap::new();
                     fields.insert("width".into(), HostValue::Number(image.width.into()));
@@ -322,9 +322,9 @@ fn take_bytes(host: &mut dyn ChuzzScriptHost, args: &[HostValue]) -> Result<Host
         .take_output(id)
         .map_err(gpu_error)?
     {
-        binary::Block::Buffer(bytes) => {
-            Ok(HostValue::Buffer(HostBuffer::new(Arc::unwrap_or_clone(bytes))))
-        }
+        binary::Block::Buffer(bytes) => Ok(HostValue::Buffer(HostBuffer::new(
+            Arc::unwrap_or_clone(bytes),
+        ))),
         binary::Block::Image(image) => {
             let mut fields = BTreeMap::new();
             fields.insert("width".to_owned(), HostValue::Number(image.width.into()));
@@ -381,10 +381,17 @@ fn send(host: &mut dyn ChuzzScriptHost, args: &[HostValue]) -> Result<HostValue,
     let command = json_value(command)?;
     let profile = if crate::profile::enabled() {
         // Only a trace needs the serialized message size. Admission consumes the value directly.
-        let kind = command.get("webgpu").and_then(serde_json::Value::as_str).unwrap_or("?");
-        let op = command.pointer("/command/op").and_then(serde_json::Value::as_str);
+        let kind = command
+            .get("webgpu")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("?");
+        let op = command
+            .pointer("/command/op")
+            .and_then(serde_json::Value::as_str);
         let name = op.map_or_else(|| format!("gpuSend {kind}"), |op| format!("gpuSend {op}"));
-        let bytes = serde_json::to_string(&command).map_err(|error| type_error(error.to_string()))?.len();
+        let bytes = serde_json::to_string(&command)
+            .map_err(|error| type_error(error.to_string()))?
+            .len();
         Some((name, bytes))
     } else {
         None
@@ -411,12 +418,23 @@ fn send(host: &mut dyn ChuzzScriptHost, args: &[HostValue]) -> Result<HostValue,
         let native = object
             .downcast_ref::<NativeHost>()
             .expect("checked WebGPU host type");
-        snapshot = Some(canvas2d::external_snapshot(&native.canvas, canvas, width, height)?);
+        snapshot = Some(canvas2d::external_snapshot(
+            &native.canvas,
+            canvas,
+            width,
+            height,
+        )?);
     }
     // Resource commands carry opaque guards in args[2] until admission finishes.
     let result = native_bridge(host)?.handle(command, snapshot);
     if let Some((name, bytes)) = profile {
-        crate::profile::span(crate::profile::Kind::Gpu, &name, started, bytes as u64, uploads.len() as u64);
+        crate::profile::span(
+            crate::profile::Kind::Gpu,
+            &name,
+            started,
+            bytes as u64,
+            uploads.len() as u64,
+        );
     }
     let guard = result.map_err(|_| type_error("invalid WebGPU command"))?;
     Ok(guard.map_or(HostValue::Undefined, |guard| {

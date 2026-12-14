@@ -464,7 +464,9 @@ pub(crate) async fn load_for_headless_control(
 enum HeadlessLoadMode {
     Capture,
     #[cfg(feature = "javascript")]
-    LiveControl { native_profile: bool },
+    LiveControl {
+        native_profile: bool,
+    },
 }
 
 #[cfg(feature = "capture")]
@@ -579,7 +581,12 @@ async fn load_headless(
             host_config,
         )
         .map_err(std::io::Error::other)?;
-        if matches!(mode, HeadlessLoadMode::LiveControl { native_profile: true }) {
+        if matches!(
+            mode,
+            HeadlessLoadMode::LiveControl {
+                native_profile: true
+            }
+        ) {
             document.enable_native_profiling();
         }
         // Install host navigation before the prelude or page scripts can request it.

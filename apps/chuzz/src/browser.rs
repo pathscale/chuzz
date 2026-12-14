@@ -570,12 +570,12 @@ impl Browser {
                 use blitz_control_protocol::{DebugResponse, DiagnosticsRequest};
                 if let DiagnosticsRequest::Evaluate { script } = request {
                     let result = if let Some(page) = (document as &mut dyn std::any::Any)
-                        .downcast_mut::<crate::page_document::PageDocument>()
-                    {
+                        .downcast_mut::<crate::page_document::PageDocument>(
+                    ) {
                         page.eval_json(&script)
                     } else if let Some(page) = (document as &mut dyn std::any::Any)
-                        .downcast_mut::<crate::page_native_driver::PageNativeDriver>()
-                    {
+                        .downcast_mut::<crate::page_native_driver::PageNativeDriver>(
+                    ) {
                         crate::page_document::PageRuntimeDriver::eval_json(page, &script)
                     } else {
                         Err("document is not owned by the page runtime".to_string())

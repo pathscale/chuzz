@@ -695,7 +695,10 @@ mod tests {
             Some(root.join("index.html"))
         );
         assert_eq!(
-            resolve(&root, "/planets/earth/SR-0472/look--18.0_-167.1/?quality=high"),
+            resolve(
+                &root,
+                "/planets/earth/SR-0472/look--18.0_-167.1/?quality=high"
+            ),
             Some(root.join("index.html"))
         );
         assert_eq!(

@@ -214,9 +214,11 @@ impl DeviceConnection {
                 .cloned()
                 .filter(|configuration| configuration.generation == present.generation)
                 .ok_or_else(|| GpuError::validation("GPUCanvasContext is not configured"))?;
-            if !resources.textures.get(&handle).is_some_and(|entry| {
-                entry.canvas == Some((present.canvas, present.generation))
-            }) {
+            if !resources
+                .textures
+                .get(&handle)
+                .is_some_and(|entry| entry.canvas == Some((present.canvas, present.generation)))
+            {
                 return Err(GpuError::validation("invalid canvas current texture"));
             }
             let entry = resources

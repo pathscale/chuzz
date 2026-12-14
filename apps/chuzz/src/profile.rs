@@ -97,7 +97,14 @@ mod imp {
         if trace::enabled() {
             let offset = trace::stamp(origin);
             let ns = |ms: f64| offset.saturating_add((ms.max(0.0) * 1e6) as u64);
-            trace::span(cat(kind), trace::intern(name), ns(start_ms), ns(end_ms), 0, 0);
+            trace::span(
+                cat(kind),
+                trace::intern(name),
+                ns(start_ms),
+                ns(end_ms),
+                0,
+                0,
+            );
         }
     }
 
@@ -120,10 +127,19 @@ mod imp {
     }
     pub(crate) fn span(_kind: Kind, _name: &str, _start: u64, _a: u64, _b: u64) {}
     pub(crate) fn instant(_kind: Kind, _name: &str) {}
-    pub(crate) fn scope(_kind: Kind, _name: &'static str) -> Option<()> { None }
-    pub(crate) async fn polling<F: std::future::Future>(_name: &'static str, future: F) -> F::Output { future.await }
-    pub(crate) fn block_on<F: std::future::Future>(_name: &'static str, future: F) -> F::Output { nagoya::block_on(future) }
+    pub(crate) fn scope(_kind: Kind, _name: &'static str) -> Option<()> {
+        None
+    }
+    pub(crate) async fn polling<F: std::future::Future>(
+        _name: &'static str,
+        future: F,
+    ) -> F::Output {
+        future.await
+    }
+    pub(crate) fn block_on<F: std::future::Future>(_name: &'static str, future: F) -> F::Output {
+        nagoya::block_on(future)
+    }
 }
 
-pub(crate) use imp::*;
 pub use imp::start_from_env;
+pub(crate) use imp::*;

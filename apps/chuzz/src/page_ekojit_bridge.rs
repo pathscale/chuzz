@@ -239,8 +239,8 @@ fn poll_worker_network(
     waker: Option<&std::task::Waker>,
 ) -> Result<bool, NativeFailure> {
     let state = bridge_state(realm)?;
-    let changed =
-        crate::script_host::network::poll(&mut *state.host.borrow_mut(), waker).map_err(host_error)?;
+    let changed = crate::script_host::network::poll(&mut *state.host.borrow_mut(), waker)
+        .map_err(host_error)?;
     dispatch_callbacks(realm, &state, waker, changed)
 }
 
@@ -256,7 +256,11 @@ fn intrinsic_trampoline(
     if name == crate::webgpu::native_host::PUT_BYTES_INTRINSIC
         && let Some((EkojitValue::Bytes(bytes), range)) = args.split_first()
         && std::ptr::fn_addr_eq(
-            state.host.borrow().registered_intrinsic(&name).map_err(host_error)?,
+            state
+                .host
+                .borrow()
+                .registered_intrinsic(&name)
+                .map_err(host_error)?,
             crate::webgpu::native_host::put_bytes_intrinsic as crate::script_host::HostIntrinsic,
         )
     {
@@ -492,7 +496,10 @@ fn to_ekojit(
             fields
                 .iter()
                 .map(|(key, value)| {
-                    Ok((key.encode_utf16().collect(), to_ekojit(realm, state, value)?))
+                    Ok((
+                        key.encode_utf16().collect(),
+                        to_ekojit(realm, state, value)?,
+                    ))
                 })
                 .collect::<Result<_, NativeFailure>>()?,
         ),
@@ -625,7 +632,9 @@ pub(super) fn host_runtime_errors(
     if retained.is_none()
         && let Some(failure) = document.native_budget_failure()
     {
-        let sequence = entries.last().map_or(1, |entry| entry.sequence.saturating_add(1));
+        let sequence = entries
+            .last()
+            .map_or(1, |entry| entry.sequence.saturating_add(1));
         // Share the preceding host diagnostic's ordering boundary. No guest
         // source, entry identity, or timestamp is inferred from the denial.
         let order = entries.last().map_or(0, |entry| entry.order);
@@ -642,7 +651,8 @@ pub(super) fn host_runtime_errors(
                     "remaining": failure.remaining,
                     "first_failure": failure.first_failure,
                 }
-            }).to_string(),
+            })
+            .to_string(),
             stack: String::new(),
         });
     }

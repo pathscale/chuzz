@@ -350,10 +350,7 @@ impl Bridge {
         let _detached = pool().spawn(async move {
             for connection in devices {
                 if let Err(error) = connection.device.poll(wgpu::PollType::Poll) {
-                    connection.mark_lost(
-                        "unknown",
-                        format!("WebGPU poll failed: {error}"),
-                    );
+                    connection.mark_lost("unknown", format!("WebGPU poll failed: {error}"));
                 }
             }
             bridge.state().polling = false;

@@ -75,7 +75,10 @@ pub(super) fn read_image(
         let mut state = bridge.state();
         if state.request_limit_reached()
             || state.in_flight.contains_key(&id)
-            || state.incoming.iter().any(|request| request.id() == Some(id))
+            || state
+                .incoming
+                .iter()
+                .any(|request| request.id() == Some(id))
         {
             return Err(GpuError::validation(
                 "canvas readback request limit reached in chuzz",
@@ -279,9 +282,11 @@ impl Bridge {
             slot: Arc::clone(&slot),
             committed: false,
         };
-        let result =
-            crate::profile::polling("rust.frame.gpu_capture_poll", self.read_capture_target(target))
-                .await;
+        let result = crate::profile::polling(
+            "rust.frame.gpu_capture_poll",
+            self.read_capture_target(target),
+        )
+        .await;
         slot.finish(result);
         cancel.committed = true;
     }

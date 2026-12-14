@@ -469,7 +469,13 @@ impl DeviceConnection {
         let started = crate::profile::now();
         let result = checked(&self.device, || self.encoding_sync(op, handle, args)).await;
         if op == "submit" && crate::profile::enabled() {
-            crate::profile::span(crate::profile::Kind::Gpu, "queue.submit (worker)", started, handle, 0);
+            crate::profile::span(
+                crate::profile::Kind::Gpu,
+                "queue.submit (worker)",
+                started,
+                handle,
+                0,
+            );
         }
         if self.inspection_active() && op == "submit" {
             let writes = lock(&self.inspection)
@@ -604,11 +610,15 @@ impl DeviceConnection {
             "stage" => {
                 let stage: Stage = decode(args)?;
                 if !resources.encoding.encoders.contains_key(&stage.encoder) {
-                    return Err(GpuError::validation("invalid or finished GPUCommandEncoder"));
+                    return Err(GpuError::validation(
+                        "invalid or finished GPUCommandEncoder",
+                    ));
                 }
                 let staged = resources.encoding.staged.entry(stage.encoder).or_default();
                 if staged.len() + stage.operations.len() > COMMAND_LIMIT {
-                    return Err(GpuError::validation("WebGPU command limit reached in chuzz"));
+                    return Err(GpuError::validation(
+                        "WebGPU command limit reached in chuzz",
+                    ));
                 }
                 staged.extend(stage.operations);
             }
@@ -620,13 +630,21 @@ impl DeviceConnection {
                     .get_mut(&stage.encoder)
                     .and_then(|staged| staged.last_mut())
                 {
-                    Some(Operation::Render { commands, .. } | Operation::Compute { commands, .. }) => {
+                    Some(
+                        Operation::Render { commands, .. } | Operation::Compute { commands, .. },
+                    ) => {
                         if commands.len() + stage.commands.len() > COMMAND_LIMIT {
-                            return Err(GpuError::validation("WebGPU command limit reached in chuzz"));
+                            return Err(GpuError::validation(
+                                "WebGPU command limit reached in chuzz",
+                            ));
                         }
                         commands.extend(stage.commands);
                     }
-                    _ => return Err(GpuError::validation("no staged pass on this GPUCommandEncoder")),
+                    _ => {
+                        return Err(GpuError::validation(
+                            "no staged pass on this GPUCommandEncoder",
+                        ));
+                    }
                 }
             }
             "finish" => {

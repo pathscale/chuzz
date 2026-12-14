@@ -10,7 +10,10 @@ use std::task::Context;
 mod transport;
 pub(crate) use transport::poll_phase;
 
-pub(super) fn start_worker(sender: page_control::Sender, lookup_bridge: bool) -> Result<(), String> {
+pub(super) fn start_worker(
+    sender: page_control::Sender,
+    lookup_bridge: bool,
+) -> Result<(), String> {
     transport::start_worker(sender, lookup_bridge)
 }
 pub(super) fn events() -> Arc<Latest<DebugEvent>> {

@@ -477,10 +477,16 @@ impl DeviceConnection {
                                     .insert(handle, Arc::new(layout));
                             }
                             CreatedObject::RenderPipeline(pipeline) => {
-                                resources.pipelines.render.insert(handle, Arc::new(pipeline));
+                                resources
+                                    .pipelines
+                                    .render
+                                    .insert(handle, Arc::new(pipeline));
                             }
                             CreatedObject::ComputePipeline(pipeline) => {
-                                resources.pipelines.compute.insert(handle, Arc::new(pipeline));
+                                resources
+                                    .pipelines
+                                    .compute
+                                    .insert(handle, Arc::new(pipeline));
                             }
                         }
                         if let Some((mut state, pipeline)) = inspection {
@@ -525,10 +531,13 @@ impl DeviceConnection {
             .unwrap_or_default();
         let mut module = None;
         let result = checked(&self.device, || {
-            module = Some(self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(&options.label),
-                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(&source)),
-            }));
+            module = Some(
+                self.device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some(&options.label),
+                        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(&source)),
+                    }),
+            );
         })
         .await;
         let error = result.err();
@@ -558,7 +567,11 @@ impl DeviceConnection {
     async fn compilation_info(&self, handle: u64) -> Result<Value, GpuError> {
         let shader = {
             let resources = self.resources();
-            Arc::clone(get(&resources.pipelines.shaders, handle, "GPUShaderModule")?)
+            Arc::clone(get(
+                &resources.pipelines.shaders,
+                handle,
+                "GPUShaderModule",
+            )?)
         };
         Ok(Self::shader_compilation_info(&shader).await)
     }

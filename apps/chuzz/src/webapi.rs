@@ -44,7 +44,7 @@ impl Process {
             .ports
             .len()
             .checked_add(2)
-            .map_or(true, |count| count > MAX_MESSAGE_PORT_ENDPOINTS)
+            .is_none_or(|count| count > MAX_MESSAGE_PORT_ENDPOINTS)
         {
             return Err("message port limit reached".to_owned());
         }

@@ -286,12 +286,7 @@ impl Browser {
         });
     }
 
-    fn restore_timeout(
-        &self,
-        ui: &mut dyn blitz_dom::Document,
-        id: u64,
-        generation: u64,
-    ) -> bool {
+    fn restore_timeout(&self, ui: &mut dyn blitz_dom::Document, id: u64, generation: u64) -> bool {
         let mount = {
             let mut state = self.0.state.lock().unwrap();
             let Some(tab) = state.tabs.iter_mut().find(|tab| {

@@ -368,10 +368,7 @@ impl DeviceConnection {
                 let resources = std::mem::take(&mut *self.resources());
                 drop(resources);
                 self.device.destroy();
-                self.mark_lost(
-                    "destroyed",
-                    "GPUDevice.destroy() was called".to_owned(),
-                );
+                self.mark_lost("destroyed", "GPUDevice.destroy() was called".to_owned());
                 Ok(Value::Null)
             }
             "pushErrorScope" => {
@@ -581,7 +578,10 @@ impl DeviceConnection {
 }
 
 impl Bridge {
-    pub(crate) fn new(wake: crate::net_bridge::PageWake, jxl_decode_budget: JxlDecodeBudget) -> Self {
+    pub(crate) fn new(
+        wake: crate::net_bridge::PageWake,
+        jxl_decode_budget: JxlDecodeBudget,
+    ) -> Self {
         Self(Arc::new(Mutex::new(State {
             wake,
             jxl_decode_budget,
@@ -608,7 +608,8 @@ impl Bridge {
             bytes,
             external_snapshot,
             ..
-        } = &mut request {
+        } = &mut request
+        {
             *external_snapshot = snapshot;
             if let Some(args) = command_args {
                 command.args = args;
@@ -804,7 +805,9 @@ impl Bridge {
                 }
                 let handle = command.handle;
                 let result = device.execute(command, external_snapshot).await;
-                if result.is_ok() && let Some(identity) = resource_identity {
+                if result.is_ok()
+                    && let Some(identity) = resource_identity
+                {
                     let resources = device.resources();
                     match identity {
                         ResourceIdentity::Sampler(identity) => {
@@ -828,7 +831,8 @@ impl Bridge {
                             }
                         }
                         ResourceIdentity::PipelineLayout(identity) => {
-                            if let Some(layout) = resources.pipelines.pipeline_layouts.get(&handle) {
+                            if let Some(layout) = resources.pipelines.pipeline_layouts.get(&handle)
+                            {
                                 let _ = identity.set(Arc::downgrade(layout));
                             }
                         }

@@ -682,9 +682,11 @@ impl DeviceConnection {
         let bridge = Bridge(owner);
         let image = match snapshot {
             Some(image) => image,
-            None => bridge
-                .resolve_source(copy.source, "copyExternalImageToTexture")
-                .await?,
+            None => {
+                bridge
+                    .resolve_source(copy.source, "copyExternalImageToTexture")
+                    .await?
+            }
         };
         if image.data.len() != byte_count(image.width, image.height)? {
             return Err(GpuError::validation("invalid external image byte length"));

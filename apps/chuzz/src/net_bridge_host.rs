@@ -349,7 +349,11 @@ fn install_async(
         config.signal.clone(),
         Arc::clone(&config.lifetime),
     );
-    let network = if http_only { network.http_only() } else { network };
+    let network = if http_only {
+        network.http_only()
+    } else {
+        network
+    };
     let completions = Arc::new(Mutex::new(Vec::new()));
     host.set_state(
         STATE_KEY,

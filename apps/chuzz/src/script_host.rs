@@ -360,10 +360,9 @@ pub fn poll_all_chuzz_hosts(
     let mut error = None;
     macro_rules! poll_host {
         ($subsystem:ident) => {
-            match crate::page_document::poll_phase(
-                concat!("host.", stringify!($subsystem)),
-                || $subsystem::poll(host, waker),
-            ) {
+            match crate::page_document::poll_phase(concat!("host.", stringify!($subsystem)), || {
+                $subsystem::poll(host, waker)
+            }) {
                 Ok(did_change) => changed |= did_change,
                 Err(cause) => {
                     error.get_or_insert(cause);
@@ -475,7 +474,10 @@ mod to_json_tests {
             .into_iter()
             .collect(),
         );
-        assert_eq!(to_json(&options).unwrap(), serde_json::json!({ "label": "a" }));
+        assert_eq!(
+            to_json(&options).unwrap(),
+            serde_json::json!({ "label": "a" })
+        );
         let list = HostValue::Array(vec![HostValue::Undefined, HostValue::Number(2.0)]);
         assert_eq!(to_json(&list).unwrap(), serde_json::json!([null, 2]));
     }

@@ -332,14 +332,14 @@ fn install() -> Result<Arc<Directories>, String> {
                 buf.len(),
             )
         };
-        if len > 0 && len <= buf.len() {
-            if let Ok(cstr) = std::ffi::CStr::from_bytes_until_nul(&buf)
-                && let Ok(text) = cstr.to_str()
-            {
-                let darwin_cache = PathBuf::from(text);
-                if let Ok(darwin_cache) = darwin_cache.canonicalize() {
-                    metal_caches = collect_metal_caches(&darwin_cache, &home);
-                }
+        if len > 0
+            && len <= buf.len()
+            && let Ok(cstr) = std::ffi::CStr::from_bytes_until_nul(&buf)
+            && let Ok(text) = cstr.to_str()
+        {
+            let darwin_cache = PathBuf::from(text);
+            if let Ok(darwin_cache) = darwin_cache.canonicalize() {
+                metal_caches = collect_metal_caches(&darwin_cache, &home);
             }
         }
     }

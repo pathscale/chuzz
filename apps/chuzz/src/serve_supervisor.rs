@@ -40,11 +40,16 @@ struct LookupClick {
 fn is_lookup_click_request(value: &serde_json::Value) -> bool {
     value.get("jsonrpc").and_then(serde_json::Value::as_str) == Some("2.0")
         && value.get("method").and_then(serde_json::Value::as_str) == Some("tools/call")
-        && value.pointer("/params/name").and_then(serde_json::Value::as_str)
+        && value
+            .pointer("/params/name")
+            .and_then(serde_json::Value::as_str)
             == Some(LOOKUP_CLICK_TOOL)
 }
 
-fn tools_list(id: JsonRpcId, lookup_bridge: bool) -> Result<WireMessage, protocol::DebugProtocolError> {
+fn tools_list(
+    id: JsonRpcId,
+    lookup_bridge: bool,
+) -> Result<WireMessage, protocol::DebugProtocolError> {
     let frame = protocol::encode_tools_list_response(id, true)?;
     if !lookup_bridge {
         return Ok(frame);
@@ -102,7 +107,10 @@ pub(super) fn ready(url: &Url) {
     }
 }
 
-pub(super) fn start_worker(sender: page_control::Sender, lookup_bridge: bool) -> Result<(), String> {
+pub(super) fn start_worker(
+    sender: page_control::Sender,
+    lookup_bridge: bool,
+) -> Result<(), String> {
     crate::sandbox::ensure()?;
     let _runtime = nagoya::runtime::background();
     static REACTOR: OnceLock<Result<Reactor, String>> = OnceLock::new();
@@ -289,7 +297,10 @@ async fn connection(work: Arc<ConnectionWork>) -> Arc<ConnectionWork> {
         let frame = match protocol::decode_wire_value(message) {
             Ok(value) if is_lookup_click_request(&value) => {
                 let id = protocol::peek_value_request_id(&value);
-                let args = value.pointer("/params/arguments").cloned().unwrap_or_default();
+                let args = value
+                    .pointer("/params/arguments")
+                    .cloned()
+                    .unwrap_or_default();
                 match (work.state.lookup_bridge, id, serde_json::from_value(args)) {
                     (true, Some(id), Ok(LookupClick { node_id })) => {
                         let request = ControlBridgeRequest::Agent(AgentControlRequest::Act(
@@ -468,7 +479,9 @@ pub(super) fn operation(operation: Operation) -> OperationGuard {
         Operation::Load => std::env::var("CHUZZ_ACTIVATION_SECS")
             .ok()
             .and_then(|secs| secs.parse::<u64>().ok())
-            .map_or(Duration::from_secs(60), |secs| Duration::from_secs(secs.max(60) * 2)),
+            .map_or(Duration::from_secs(60), |secs| {
+                Duration::from_secs(secs.max(60) * 2)
+            }),
         // CHUZZ_ACTIVATION_SECS (shared with the script runtime) lengthens this for heavy pages.
         Operation::Poll(..) | Operation::Resolve | Operation::Action => {
             std::env::var("CHUZZ_ACTIVATION_SECS")

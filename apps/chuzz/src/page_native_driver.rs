@@ -80,7 +80,10 @@ async fn fetch_document_script(
 impl blitz_script::ScriptFetcher for PageScriptFetcher {
     fn fetch(&self, url: &url::Url) -> Result<String, blitz_script::FetchError> {
         poll_phase("script.fetch", || {
-            crate::profile::block_on("rust.wait.script_fetch", fetch_document_script(&self.0, url))
+            crate::profile::block_on(
+                "rust.wait.script_fetch",
+                fetch_document_script(&self.0, url),
+            )
         })
     }
 
@@ -120,7 +123,9 @@ impl PageScriptFetcher {
         }
         let network = self.0.clone();
         let url = url.clone();
-        Some(Box::pin(async move { fetch_document_script(&network, &url).await }))
+        Some(Box::pin(async move {
+            fetch_document_script(&network, &url).await
+        }))
     }
 }
 
@@ -471,10 +476,7 @@ impl PageNativeDriver {
     }
 
     fn host_runtime_errors(&self) -> Vec<DiagnosticEntry> {
-        crate::page_ekojit_bridge::host_runtime_errors(
-            &self.document,
-            &self.budget_diagnostic,
-        )
+        crate::page_ekojit_bridge::host_runtime_errors(&self.document, &self.budget_diagnostic)
     }
 
     fn page_host(&self) -> Ref<'_, ChuzzPageRuntimeHost> {
@@ -722,20 +724,31 @@ impl PageRuntimeDriver for PageNativeDriver {
             counts: telemetry.profile_counts,
             exclusive_ns: telemetry.profile_exclusive_nanos,
             compiler_ns: [
-                telemetry.preparation.cold_compile_nanos, telemetry.preparation.bundle_nanos,
-                telemetry.preparation.parse_nanos, telemetry.preparation.semantic_nanos,
-                telemetry.preparation.lower_nanos, telemetry.preparation.lower_index_nanos,
-                telemetry.preparation.lower_build_nanos, telemetry.preparation.lower_cfg_verify_nanos,
-                telemetry.preparation.lower_verify_nanos, telemetry.preparation.wrapper_build_nanos,
-                telemetry.preparation.wrapper_compile_nanos, telemetry.preparation.wrapper_maps_nanos,
-                telemetry.preparation.prepare_nanos, telemetry.preparation.eager_compile_nanos,
-                telemetry.compile_emit_nanos, telemetry.compile_publish_nanos,
+                telemetry.preparation.cold_compile_nanos,
+                telemetry.preparation.bundle_nanos,
+                telemetry.preparation.parse_nanos,
+                telemetry.preparation.semantic_nanos,
+                telemetry.preparation.lower_nanos,
+                telemetry.preparation.lower_index_nanos,
+                telemetry.preparation.lower_build_nanos,
+                telemetry.preparation.lower_cfg_verify_nanos,
+                telemetry.preparation.lower_verify_nanos,
+                telemetry.preparation.wrapper_build_nanos,
+                telemetry.preparation.wrapper_compile_nanos,
+                telemetry.preparation.wrapper_maps_nanos,
+                telemetry.preparation.prepare_nanos,
+                telemetry.preparation.eager_compile_nanos,
+                telemetry.compile_emit_nanos,
+                telemetry.compile_publish_nanos,
             ],
             artifact_hits: telemetry.compile_artifact_hits,
             dispatch_counts: [
-                telemetry.dispatch.guarded_chain_steps, telemetry.dispatch.scalar_leaf_entries,
-                telemetry.compact_call_entries, telemetry.dispatch.helper_dispatches,
-                telemetry.dispatch.property_helper_dispatches, telemetry.dispatch.pure_host_method_gets,
+                telemetry.dispatch.guarded_chain_steps,
+                telemetry.dispatch.scalar_leaf_entries,
+                telemetry.compact_call_entries,
+                telemetry.dispatch.helper_dispatches,
+                telemetry.dispatch.property_helper_dispatches,
+                telemetry.dispatch.pure_host_method_gets,
             ],
             helper_dispatch_histogram: self.document.helper_dispatch_histogram(),
             builtin_dispatch_histogram: self.document.builtin_dispatch_histogram(),
@@ -855,58 +868,6 @@ impl PageRuntimeDriver for PageNativeDriver {
             (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
             (None, None) => None,
         }
-    }
-}
-
-#[cfg(test)]
-mod budget_transport_tests {
-    use super::*;
-
-    #[test]
-    fn terminated_realm_retains_first_denial_in_host_stream() {
-        let mut document = EkojitDocument::from_html(
-            Arc::from("<!doctype html><title>budget transport</title>"),
-            DocumentConfig::default(),
-            NativePageDefect::None,
-        )
-        .expect("native document");
-        let retained = RefCell::new(None);
-        let healthy = crate::page_ekojit_bridge::host_runtime_errors(&document, &retained);
-        assert!(retained.borrow().is_none());
-        let cursor = healthy.last().map_or(0, |entry| entry.sequence);
-        let result = TypedNativeGuest::evaluate(
-            &mut document,
-            Arc::new(PageSource {
-                text: Arc::from("let n = 0; while (true) { n = n + 1; }"),
-                url: Arc::from("test://budget-transport/exhaust.js"),
-            }),
-        );
-        assert!(result.is_err(), "the real native execution must terminate");
-        let denial = document.native_budget_failure().expect("real budget denial");
-        assert_eq!(format!("{:?}", denial.reason), "InstructionBudget");
-        let counts = document.native_counts();
-        let first = crate::page_ekojit_bridge::host_runtime_errors(&document, &retained);
-        let failure = retained.borrow().as_ref().expect("host record").clone();
-        let payload: serde_json::Value = serde_json::from_str(&failure.message).unwrap();
-        assert_eq!(payload["budget_failure"]["requested"], denial.requested);
-        assert_eq!(payload["budget_failure"]["remaining"], denial.remaining);
-        assert_eq!(payload["budget_failure"]["first_failure"], denial.first_failure);
-        assert_eq!(payload["budget_failure"]["scope"], format!("{:?}", denial.scope));
-        assert_eq!(payload["budget_failure"]["resource"], "Instructions");
-        let delivered = PageNativeDriver::diagnostics(first, cursor, 1000);
-        assert!(delivered.entries.iter().any(|entry| entry.message == failure.message));
-        let next = delivered.next_sequence;
-        document.report_runtime_error(String::from("subsequent host-boundary failure"));
-        let second = crate::page_ekojit_bridge::host_runtime_errors(&document, &retained);
-        let stable = second.iter().find(|entry| entry.sequence == failure.sequence).unwrap();
-        assert_eq!(stable.message, failure.message);
-        let later = PageNativeDriver::diagnostics(second, next, 1000);
-        assert_eq!(later.entries.len(), 1);
-        assert_eq!(later.entries[0].message, "subsequent host-boundary failure");
-        let third = crate::page_ekojit_bridge::host_runtime_errors(&document, &retained);
-        assert!(PageNativeDriver::diagnostics(third, later.next_sequence, 1000).entries.is_empty());
-        assert_eq!(document.native_counts(), counts, "host snapshots must not execute guest code");
-        assert_eq!(document.native_budget_failure().unwrap(), denial);
     }
 }
 
@@ -1183,5 +1144,81 @@ impl izumo::DocumentHost for PageDocumentHost {
                 console: empty(console_after),
                 errors: empty(errors_after),
             })
+    }
+}
+
+#[cfg(test)]
+mod budget_transport_tests {
+    use super::*;
+
+    #[test]
+    fn terminated_realm_retains_first_denial_in_host_stream() {
+        let mut document = EkojitDocument::from_html(
+            Arc::from("<!doctype html><title>budget transport</title>"),
+            DocumentConfig::default(),
+            NativePageDefect::None,
+        )
+        .expect("native document");
+        let retained = RefCell::new(None);
+        let healthy = crate::page_ekojit_bridge::host_runtime_errors(&document, &retained);
+        assert!(retained.borrow().is_none());
+        let cursor = healthy.last().map_or(0, |entry| entry.sequence);
+        let result = TypedNativeGuest::evaluate(
+            &mut document,
+            Arc::new(PageSource {
+                text: Arc::from("let n = 0; while (true) { n = n + 1; }"),
+                url: Arc::from("test://budget-transport/exhaust.js"),
+            }),
+        );
+        assert!(result.is_err(), "the real native execution must terminate");
+        let denial = document
+            .native_budget_failure()
+            .expect("real budget denial");
+        assert_eq!(format!("{:?}", denial.reason), "InstructionBudget");
+        let counts = document.native_counts();
+        let first = crate::page_ekojit_bridge::host_runtime_errors(&document, &retained);
+        let failure = retained.borrow().as_ref().expect("host record").clone();
+        let payload: serde_json::Value = serde_json::from_str(&failure.message).unwrap();
+        assert_eq!(payload["budget_failure"]["requested"], denial.requested);
+        assert_eq!(payload["budget_failure"]["remaining"], denial.remaining);
+        assert_eq!(
+            payload["budget_failure"]["first_failure"],
+            denial.first_failure
+        );
+        assert_eq!(
+            payload["budget_failure"]["scope"],
+            format!("{:?}", denial.scope)
+        );
+        assert_eq!(payload["budget_failure"]["resource"], "Instructions");
+        let delivered = PageNativeDriver::diagnostics(first, cursor, 1000);
+        assert!(
+            delivered
+                .entries
+                .iter()
+                .any(|entry| entry.message == failure.message)
+        );
+        let next = delivered.next_sequence;
+        document.report_runtime_error(String::from("subsequent host-boundary failure"));
+        let second = crate::page_ekojit_bridge::host_runtime_errors(&document, &retained);
+        let stable = second
+            .iter()
+            .find(|entry| entry.sequence == failure.sequence)
+            .unwrap();
+        assert_eq!(stable.message, failure.message);
+        let later = PageNativeDriver::diagnostics(second, next, 1000);
+        assert_eq!(later.entries.len(), 1);
+        assert_eq!(later.entries[0].message, "subsequent host-boundary failure");
+        let third = crate::page_ekojit_bridge::host_runtime_errors(&document, &retained);
+        assert!(
+            PageNativeDriver::diagnostics(third, later.next_sequence, 1000)
+                .entries
+                .is_empty()
+        );
+        assert_eq!(
+            document.native_counts(),
+            counts,
+            "host snapshots must not execute guest code"
+        );
+        assert_eq!(document.native_budget_failure().unwrap(), denial);
     }
 }

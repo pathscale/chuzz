@@ -139,7 +139,8 @@ impl Tracking {
                     let wgpu::naga::AddressSpace::Storage { access } = global.space else {
                         continue;
                     };
-                    if !access.contains(wgpu::naga::StorageAccess::STORE) || entry[handle].is_empty()
+                    if !access.contains(wgpu::naga::StorageAccess::STORE)
+                        || entry[handle].is_empty()
                     {
                         continue;
                     }
