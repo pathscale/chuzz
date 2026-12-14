@@ -157,7 +157,6 @@ fn trace_native_phase_profile(document: &PageDocument) {
             "call_capture": call_capture,
         },
     });
-    #[cfg(feature = "native-dispatch-counts")]
     {
         let [chain_steps, leaf_entries, compact_entries, helper_dispatches, property_helpers, pure_host_gets] = profile.dispatch_counts;
         record["dispatch_counts"] = serde_json::json!({
@@ -1663,7 +1662,6 @@ fn serve_page(
     let native_profile = !policy.bot_child
         && std::env::var("CHUZZ_HEADLESS_NATIVE_PROFILE").as_deref() == Ok("1");
     let native_dispatch_counts = !policy.bot_child
-        && cfg!(feature = "native-dispatch-counts")
         && std::env::var("CHUZZ_HEADLESS_DISPATCH_COUNTS").as_deref() == Ok("1");
     let _submission_policy = policy.bot_child.then(FormSubmissionScope::restricted);
     let lookup_bridge = policy.bot_child && optional_env(PUBLIC_HTTPS_TARGET_ENV)?.is_some();

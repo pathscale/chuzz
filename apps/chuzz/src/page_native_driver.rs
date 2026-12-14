@@ -710,7 +710,7 @@ impl PageRuntimeDriver for PageNativeDriver {
 
     #[cfg(feature = "capture")]
     fn native_phase_profile(&self) -> Option<PageNativePhaseProfile> {
-        if !self.native_profiling && !cfg!(feature = "native-dispatch-counts") {
+        if !self.native_profiling {
             return None;
         }
         let (compilations, native_entries) = self.document.native_counts();
@@ -732,19 +732,14 @@ impl PageRuntimeDriver for PageNativeDriver {
                 telemetry.compile_emit_nanos, telemetry.compile_publish_nanos,
             ],
             artifact_hits: telemetry.compile_artifact_hits,
-            #[cfg(feature = "native-dispatch-counts")]
             dispatch_counts: [
                 telemetry.dispatch.guarded_chain_steps, telemetry.dispatch.scalar_leaf_entries,
                 telemetry.compact_call_entries, telemetry.dispatch.helper_dispatches,
                 telemetry.dispatch.property_helper_dispatches, telemetry.dispatch.pure_host_method_gets,
             ],
-            #[cfg(feature = "native-dispatch-counts")]
             helper_dispatch_histogram: self.document.helper_dispatch_histogram(),
-            #[cfg(feature = "native-dispatch-counts")]
             builtin_dispatch_histogram: self.document.builtin_dispatch_histogram(),
-            #[cfg(feature = "native-dispatch-counts")]
             constant_helper_dispatches: telemetry.dispatch.constant_helper_dispatches,
-            #[cfg(feature = "native-dispatch-counts")]
             dispatch_routes: [
                 telemetry.dispatch.call_same_module_successes,
                 telemetry.dispatch.call_ordinary_closures,
