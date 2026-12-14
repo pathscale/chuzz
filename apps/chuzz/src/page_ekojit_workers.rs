@@ -67,8 +67,16 @@ fn text_of(value: &HostValue) -> String {
 enum ToPage {
     Message(SerializedMessage),
     MessageError,
-    Error { message: String, filename: String, line: u32, column: u32 },
-    Console { level: String, message: String },
+    Error {
+        message: String,
+        filename: String,
+        line: u32,
+        column: u32,
+    },
+    Console {
+        level: String,
+        message: String,
+    },
 }
 
 /// The page's inbound queue, shared with every worker thread of that page.
@@ -263,10 +271,16 @@ const PAGE_SOURCE: &str = r#"(function (g) {
 })(globalThis);"#;
 
 /// Install `Worker` on a page realm. The page's network provider serves the worker scripts.
-pub(super) fn install_page(document: &mut EkojitDocument, net: Arc<NetProvider>) -> Result<(), String> {
+pub(super) fn install_page(
+    document: &mut EkojitDocument,
+    net: Arc<NetProvider>,
+) -> Result<(), String> {
     let state = Rc::new(PageWorkers {
         net,
-        inbox: Arc::new(PageInbox { events: Mutex::new(VecDeque::new()), waker: Mutex::new(None) }),
+        inbox: Arc::new(PageInbox {
+            events: Mutex::new(VecDeque::new()),
+            waker: Mutex::new(None),
+        }),
         workers: RefCell::new(HashMap::new()),
         next_id: Cell::new(1),
         pump: RefCell::new(None),
@@ -282,13 +296,18 @@ pub(super) fn install_page(document: &mut EkojitDocument, net: Arc<NetProvider>)
         })
         .map_err(|error| format!("worker installation failed: {error:?}"))?;
     document
-        .eval_source(Arc::new(PageSource { text: Arc::from(PAGE_SOURCE), url: Arc::from("chuzz:webapi-worker") }))
+        .eval_source(Arc::new(PageSource {
+            text: Arc::from(PAGE_SOURCE),
+            url: Arc::from("chuzz:webapi-worker"),
+        }))
         .map(|_| ())
         .map_err(|error| format!("worker installation failed: {error}"))
 }
 
 fn page_state(realm: &RealmHost<'_>) -> Result<Rc<PageWorkers>, NativeFailure> {
-    realm.state(PAGE_KEY).ok_or_else(|| refused("page worker state is unavailable"))
+    realm
+        .state(PAGE_KEY)
+        .ok_or_else(|| refused("page worker state is unavailable"))
 }
 
 fn page_create(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<HostValue, NativeFailure> {
@@ -297,7 +316,10 @@ fn page_create(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<HostValu
     let url = Url::parse(&href).map_err(|_| refused("invalid worker URL"))?;
     let module = args.get(1).map(text_of).as_deref() == Some("module");
     let name = args.get(2).map(text_of).unwrap_or_default();
-    state.workers.borrow_mut().retain(|_, signal| !signal.terminated());
+    state
+        .workers
+        .borrow_mut()
+        .retain(|_, signal| !signal.terminated());
     if state.workers.borrow().len() >= MAX_WORKERS {
         return Err(refused("worker limit"));
     }
@@ -305,7 +327,15 @@ fn page_create(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<HostValu
     state.next_id.set(id + 1);
     let signal = Arc::new(WorkerSignal::default());
     state.workers.borrow_mut().insert(id, Arc::clone(&signal));
-    let start = WorkerStart { id, url, module, name, net: Arc::clone(&state.net), page: Arc::clone(&state.inbox), signal };
+    let start = WorkerStart {
+        id,
+        url,
+        module,
+        name,
+        net: Arc::clone(&state.net),
+        page: Arc::clone(&state.inbox),
+        signal,
+    };
     drop(runtime().spawn(async move { run_worker(start) }));
     Ok(HostValue::Number(id as f64))
 }
@@ -329,7 +359,10 @@ fn page_post(realm: &mut RealmHost<'_>, _: &[HostValue]) -> Result<HostValue, Na
     Ok(HostValue::Boolean(true))
 }
 
-fn page_terminate(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<HostValue, NativeFailure> {
+fn page_terminate(
+    realm: &mut RealmHost<'_>,
+    args: &[HostValue],
+) -> Result<HostValue, NativeFailure> {
     let state = page_state(realm)?;
     if let Some(HostValue::Number(id)) = args.first()
         && let Some(signal) = state.workers.borrow_mut().remove(&(*id as u64))
@@ -339,7 +372,10 @@ fn page_terminate(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<HostV
     Ok(HostValue::Undefined)
 }
 
-fn page_register_pump(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<HostValue, NativeFailure> {
+fn page_register_pump(
+    realm: &mut RealmHost<'_>,
+    args: &[HostValue],
+) -> Result<HostValue, NativeFailure> {
     let state = page_state(realm)?;
     let callback = realm.retain_callback(args.first().ok_or_else(|| refused("pump required"))?)?;
     *state.pump.borrow_mut() = Some(callback);
@@ -347,7 +383,10 @@ fn page_register_pump(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<H
 }
 
 /// Page realm poll: remember the waker and deliver queued worker events. Returns whether any ran.
-pub(super) fn poll_page(realm: &mut RealmHost<'_>, waker: Option<&Waker>) -> Result<bool, NativeFailure> {
+pub(super) fn poll_page(
+    realm: &mut RealmHost<'_>,
+    waker: Option<&Waker>,
+) -> Result<bool, NativeFailure> {
     let Some(state) = realm.state::<PageWorkers>(PAGE_KEY) else {
         return Ok(false);
     };
@@ -362,13 +401,23 @@ pub(super) fn poll_page(realm: &mut RealmHost<'_>, waker: Option<&Waker>) -> Res
     };
     let mut delivered = 0;
     while delivered < MAX_EVENTS_PER_POLL {
-        let next = state.inbox.events.lock().ok().and_then(|mut events| events.pop_front());
+        let next = state
+            .inbox
+            .events
+            .lock()
+            .ok()
+            .and_then(|mut events| events.pop_front());
         let Some((id, event)) = next else { break };
         delivered += 1;
         let live = state.workers.borrow().contains_key(&id);
         let args = match event {
             ToPage::Console { level, message } => {
-                vec![HostValue::Number(id as f64), utf16("console"), utf16(&message), utf16(&level)]
+                vec![
+                    HostValue::Number(id as f64),
+                    utf16("console"),
+                    utf16(&message),
+                    utf16(&level),
+                ]
             }
             _ if !live => continue,
             ToPage::Message(message) => match realm.deserialize_message(message) {
@@ -376,7 +425,12 @@ pub(super) fn poll_page(realm: &mut RealmHost<'_>, waker: Option<&Waker>) -> Res
                 Err(_) => vec![HostValue::Number(id as f64), utf16("messageerror")],
             },
             ToPage::MessageError => vec![HostValue::Number(id as f64), utf16("messageerror")],
-            ToPage::Error { message, filename, line, column } => vec![
+            ToPage::Error {
+                message,
+                filename,
+                line,
+                column,
+            } => vec![
                 HostValue::Number(id as f64),
                 utf16("error"),
                 HostValue::Null,
@@ -512,7 +566,9 @@ const MESSAGE_PUMP: &str = r#"(function (scope, report) {
 })"#;
 
 fn scope_state(realm: &RealmHost<'_>) -> Result<Rc<WorkerScope>, NativeFailure> {
-    realm.state(SCOPE_KEY).ok_or_else(|| refused("worker scope state is unavailable"))
+    realm
+        .state(SCOPE_KEY)
+        .ok_or_else(|| refused("worker scope state is unavailable"))
 }
 
 fn scope_post(realm: &mut RealmHost<'_>, _: &[HostValue]) -> Result<HostValue, NativeFailure> {
@@ -537,10 +593,15 @@ fn scope_close(realm: &mut RealmHost<'_>, _: &[HostValue]) -> Result<HostValue, 
 
 fn scope_now(realm: &mut RealmHost<'_>, _: &[HostValue]) -> Result<HostValue, NativeFailure> {
     let scope = scope_state(realm)?;
-    Ok(HostValue::Number(scope.started.elapsed().as_secs_f64() * 1000.0))
+    Ok(HostValue::Number(
+        scope.started.elapsed().as_secs_f64() * 1000.0,
+    ))
 }
 
-fn scope_register_pump(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<HostValue, NativeFailure> {
+fn scope_register_pump(
+    realm: &mut RealmHost<'_>,
+    args: &[HostValue],
+) -> Result<HostValue, NativeFailure> {
     let scope = scope_state(realm)?;
     let callback = realm.retain_callback(args.first().ok_or_else(|| refused("pump required"))?)?;
     *scope.pump.borrow_mut() = Some(callback);
@@ -550,7 +611,15 @@ fn scope_register_pump(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<
 fn scope_error(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<HostValue, NativeFailure> {
     let scope = scope_state(realm)?;
     let message = args.first().map(text_of).unwrap_or_default();
-    scope.page.push(scope.id, ToPage::Error { message, filename: scope.url.to_string(), line: 0, column: 0 });
+    scope.page.push(
+        scope.id,
+        ToPage::Error {
+            message,
+            filename: scope.url.to_string(),
+            line: 0,
+            column: 0,
+        },
+    );
     Ok(HostValue::Undefined)
 }
 
@@ -567,7 +636,9 @@ fn scope_import(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<HostVal
 fn fetch_text(net: &Arc<NetProvider>, url: &Url) -> Result<String, String> {
     let net = Arc::clone(net);
     let request = Request::get(url.clone());
-    match nagoya::block_on(async move { nagoya::timeout(SCRIPT_DEADLINE, net.fetch_async(request)).await }) {
+    match nagoya::block_on(async move {
+        nagoya::timeout(SCRIPT_DEADLINE, net.fetch_async(request)).await
+    }) {
         Ok(Ok((_, bytes))) => Ok(crate::decode::decode_body(&bytes)),
         Ok(Err(error)) => Err(format!("{error:?}")),
         Err(_) => Err(String::from("timed out")),
@@ -575,20 +646,43 @@ fn fetch_text(net: &Arc<NetProvider>, url: &Url) -> Result<String, String> {
 }
 
 fn run_worker(start: WorkerStart) {
-    let WorkerStart { id, url, module, name, net, page, signal } = start;
+    let WorkerStart {
+        id,
+        url,
+        module,
+        name,
+        net,
+        page,
+        signal,
+    } = start;
     let report = |message: String| {
-        page.push(id, ToPage::Error { message, filename: url.to_string(), line: 0, column: 0 });
+        page.push(
+            id,
+            ToPage::Error {
+                message,
+                filename: url.to_string(),
+                line: 0,
+                column: 0,
+            },
+        );
     };
     let html = if module {
-        format!("<!doctype html><script type=\"module\" src=\"{}\"></script>", url.as_str().replace('"', "%22"))
+        format!(
+            "<!doctype html><script type=\"module\" src=\"{}\"></script>",
+            url.as_str().replace('"', "%22")
+        )
     } else {
         String::from("<!doctype html>")
     };
-    let config = DocumentConfig { base_url: Some(url.to_string()), ..Default::default() };
-    let mut document = match EkojitDocument::from_html(Arc::from(html), config, NativePageDefect::None) {
-        Ok(document) => document,
-        Err(error) => return report(format!("worker realm failed to start: {error}")),
+    let config = DocumentConfig {
+        base_url: Some(url.to_string()),
+        ..Default::default()
     };
+    let mut document =
+        match EkojitDocument::from_html(Arc::from(html), config, NativePageDefect::None) {
+            Ok(document) => document,
+            Err(error) => return report(format!("worker realm failed to start: {error}")),
+        };
     let scope = Rc::new(WorkerScope {
         id,
         url: url.clone(),
@@ -623,14 +717,26 @@ fn run_worker(start: WorkerStart) {
         quoted(&name),
         !module
     );
-    if let Err(error) = document.eval_source(Arc::new(PageSource { text: Arc::from(bootstrap), url: Arc::from("chuzz:worker-scope") })) {
+    if let Err(error) = document.eval_source(Arc::new(PageSource {
+        text: Arc::from(bootstrap),
+        url: Arc::from("chuzz:worker-scope"),
+    })) {
         return report(format!("worker scope failed to start: {error}"));
     }
     let scoped = document.with_realm_host(|realm| {
         realm.install_global_scope(
             "__chuzzWorkerScopeInstall",
-            &["postMessage", "close", "addEventListener", "removeEventListener", "dispatchEvent", "name",
-              "location", "navigator", "performance"],
+            &[
+                "postMessage",
+                "close",
+                "addEventListener",
+                "removeEventListener",
+                "dispatchEvent",
+                "name",
+                "location",
+                "navigator",
+                "performance",
+            ],
             &["document", "window", "__chuzzWorkerScopeInstall"],
         )?;
         if !module {
@@ -641,19 +747,35 @@ fn run_worker(start: WorkerStart) {
     if let Err(error) = scoped {
         return report(format!("worker scope failed to start: {error:?}"));
     }
-    let mut error_cursor = document.runtime_errors().last().map_or(0, |entry| entry.sequence);
-    let mut console_cursor = document.console_entries().last().map_or(0, |entry| entry.sequence);
+    let mut error_cursor = document
+        .runtime_errors()
+        .last()
+        .map_or(0, |entry| entry.sequence);
+    let mut console_cursor = document
+        .console_entries()
+        .last()
+        .map_or(0, |entry| entry.sequence);
     if module {
-        document.set_script_fetcher(crate::script_fetch::PageScripts::new(HashMap::new(), Arc::clone(&net), SCRIPT_DEADLINE));
+        document.set_script_fetcher(crate::script_fetch::PageScripts::new(
+            HashMap::new(),
+            Arc::clone(&net),
+            SCRIPT_DEADLINE,
+        ));
         if let Err(error) = document.execute_scripts() {
             report(format!("{error}"));
         }
     } else {
         match fetch_text(&net, &url) {
             Ok(text) => {
-                if let Err(error) = document.eval_source(Arc::new(PageSource { text: Arc::from(text), url: Arc::from(url.as_str()) })) {
+                if let Err(error) = document.eval_source(Arc::new(PageSource {
+                    text: Arc::from(text),
+                    url: Arc::from(url.as_str()),
+                })) {
                     report(format!("{error}"));
-                    error_cursor = document.runtime_errors().last().map_or(error_cursor, |entry| entry.sequence);
+                    error_cursor = document
+                        .runtime_errors()
+                        .last()
+                        .map_or(error_cursor, |entry| entry.sequence);
                 }
             }
             Err(error) => {
@@ -666,13 +788,23 @@ fn run_worker(start: WorkerStart) {
     let waker = Waker::from(Arc::clone(&signal));
     let mut queued = VecDeque::new();
     loop {
-        forward_diagnostics(&document, &page, id, &url, &mut error_cursor, &mut console_cursor);
+        forward_diagnostics(
+            &document,
+            &page,
+            id,
+            &url,
+            &mut error_cursor,
+            &mut console_cursor,
+        );
         if scope.closing.load(Ordering::Relaxed) {
             break;
         }
-        let deadline = document.next_timer_delay().map(|delay| Instant::now() + delay);
+        let deadline = document
+            .next_timer_delay()
+            .map(|delay| Instant::now() + delay);
         let busy = document.has_pending_jobs() || !queued.is_empty();
-        let (messages, terminated) = signal.wait(if busy { Some(Instant::now()) } else { deadline });
+        let (messages, terminated) =
+            signal.wait(if busy { Some(Instant::now()) } else { deadline });
         if terminated {
             break;
         }
@@ -691,7 +823,14 @@ fn run_worker(start: WorkerStart) {
             if let Err(failure) = delivered {
                 document.report_runtime_error(format!("{failure:?}"));
             }
-            forward_diagnostics(&document, &page, id, &url, &mut error_cursor, &mut console_cursor);
+            forward_diagnostics(
+                &document,
+                &page,
+                id,
+                &url,
+                &mut error_cursor,
+                &mut console_cursor,
+            );
             if signal.terminated() {
                 break;
             }
@@ -713,13 +852,27 @@ fn forward_diagnostics(
     for entry in document.console_entries() {
         if entry.sequence > *console_cursor {
             *console_cursor = entry.sequence;
-            page.push(id, ToPage::Console { level: entry.level.clone(), message: entry.message.clone() });
+            page.push(
+                id,
+                ToPage::Console {
+                    level: entry.level.clone(),
+                    message: entry.message.clone(),
+                },
+            );
         }
     }
     for entry in document.runtime_errors() {
         if entry.sequence > *error_cursor {
             *error_cursor = entry.sequence;
-            page.push(id, ToPage::Error { message: entry.message.clone(), filename: url.to_string(), line: 0, column: 0 });
+            page.push(
+                id,
+                ToPage::Error {
+                    message: entry.message.clone(),
+                    filename: url.to_string(),
+                    line: 0,
+                    column: 0,
+                },
+            );
         }
     }
 }

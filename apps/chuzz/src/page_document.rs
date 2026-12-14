@@ -11,7 +11,10 @@ use std::task::Context;
 use blitz_dom::{DocGuard, DocGuardMut, Document, DocumentConfig, NodeId};
 use blitz_traits::events::{BlitzPointerEvent, DomEvent, UiEvent};
 
+#[cfg(feature = "ekojit")]
 use crate::page_native_driver::default_page_runtime_factory;
+#[cfg(not(feature = "ekojit"))]
+use crate::page_public_driver::default_page_runtime_factory;
 use crate::page_script_host::ChuzzPageRuntimeHost;
 use crate::script_host::{HostError, HostInstallContext};
 
@@ -151,12 +154,12 @@ pub struct PageDocument {
 }
 
 impl PageDocument {
-    #[cfg(feature = "gui")]
+    #[cfg(any(feature = "gui", test))]
     pub(crate) fn driver_any(&self) -> &dyn std::any::Any {
         self.driver.as_ref()
     }
 
-    #[cfg(feature = "gui")]
+    #[cfg(any(feature = "gui", test))]
     pub(crate) fn driver_any_mut(&mut self) -> &mut dyn std::any::Any {
         self.driver.as_mut()
     }

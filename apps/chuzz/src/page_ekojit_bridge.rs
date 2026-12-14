@@ -422,7 +422,10 @@ fn to_ekojit(
             fields
                 .iter()
                 .map(|(key, value)| {
-                    Ok((key.encode_utf16().collect(), to_ekojit(realm, state, value)?))
+                    Ok((
+                        key.encode_utf16().collect(),
+                        to_ekojit(realm, state, value)?,
+                    ))
                 })
                 .collect::<Result<_, NativeFailure>>()?,
         ),
@@ -555,7 +558,9 @@ pub(super) fn host_runtime_errors(
     if retained.is_none()
         && let Some(failure) = document.native_budget_failure()
     {
-        let sequence = entries.last().map_or(1, |entry| entry.sequence.saturating_add(1));
+        let sequence = entries
+            .last()
+            .map_or(1, |entry| entry.sequence.saturating_add(1));
         // Share the preceding host diagnostic's ordering boundary. No guest
         // source, entry identity, or timestamp is inferred from the denial.
         let order = entries.last().map_or(0, |entry| entry.order);
@@ -572,7 +577,8 @@ pub(super) fn host_runtime_errors(
                     "remaining": failure.remaining,
                     "first_failure": failure.first_failure,
                 }
-            }).to_string(),
+            })
+            .to_string(),
             stack: String::new(),
         });
     }

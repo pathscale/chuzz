@@ -451,7 +451,10 @@ fn post_loss(
 }
 
 impl Bridge {
-    pub(crate) fn new(wake: crate::net_bridge::PageWake, jxl_decode_budget: JxlDecodeBudget) -> Self {
+    pub(crate) fn new(
+        wake: crate::net_bridge::PageWake,
+        jxl_decode_budget: JxlDecodeBudget,
+    ) -> Self {
         Self(Arc::new(Mutex::new(State {
             wake,
             jxl_decode_budget,

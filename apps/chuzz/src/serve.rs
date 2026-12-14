@@ -61,7 +61,14 @@ use blitz_control_protocol::condense;
 use blitz_control_protocol::document::{DocumentCapture, inspect_document, snapshot_document};
 use blitz_control_protocol::in_process::DocumentControl;
 use blitz_control_protocol::latest::Latest;
-use blitz_control_protocol::server::ControlBridgeRequest;
+#[cfg(unix)]
+pub(crate) use blitz_control_protocol::server::ControlBridgeRequest;
+#[cfg(not(unix))]
+pub(crate) enum ControlBridgeRequest {
+    Agent(blitz_control_protocol::AgentControlRequest),
+    Diagnostics(blitz_control_protocol::DiagnosticsRequest),
+    Targeted(blitz_control_protocol::TargetRequest),
+}
 use blitz_control_protocol::{
     AgentAction, AgentControlRequest, DebugError, DebugEvent, DebugResponse, DiagnosticsRequest,
     RendererMetrics, RevisionSet, WindowComposition,
@@ -450,13 +457,18 @@ fn reserve_proxy_bytes(
 /// `QA_INSPECT_PAGE` is how `ps-qa` tells a host which page to serve: it runs
 /// the binary named by `--host` with no arguments and that variable set. An
 /// explicit argument wins, so the same binary is usable by hand.
-#[cfg(feature = "reactor-witness")]
+#[cfg(all(feature = "reactor-witness", unix))]
 #[path = "serve_witness.rs"]
 mod reactor_witness_impl;
 
-#[cfg(feature = "reactor-witness")]
+#[cfg(all(feature = "reactor-witness", unix))]
 pub fn reactor_witness() -> Result<(), String> {
     reactor_witness_impl::run()
+}
+
+#[cfg(all(feature = "reactor-witness", not(unix)))]
+pub fn reactor_witness() -> Result<(), String> {
+    Err(String::from("reactor-witness requires unix"))
 }
 
 pub fn target_from(args: &[String]) -> Result<String, String> {
@@ -794,9 +806,9 @@ fn authorize_action(
                 if form.sensitive || form.download || form.new_window {
                     return Err(policy_denial("this form is outside the lookup policy"));
                 }
-                policy
-                    .validate_url(grant.destination())
-                    .map_err(|_| policy_denial("the form destination is outside the browser policy"))?;
+                policy.validate_url(grant.destination()).map_err(|_| {
+                    policy_denial("the form destination is outside the browser policy")
+                })?;
             }
             Ok(grant)
         }
@@ -836,8 +848,8 @@ fn dispatch_control_action(
     action: AgentAction,
     lookup_click: bool,
 ) -> Result<(), DebugError> {
-    let _submission = authorize_action(policy, document, &action, lookup_click)?
-        .map(FormSubmissionScope::allow);
+    let _submission =
+        authorize_action(policy, document, &action, lookup_click)?.map(FormSubmissionScope::allow);
     control.act(document, action)
 }
 
@@ -1342,7 +1354,8 @@ fn navigation_initiator(
     if policy.bot_child {
         policy.public_https_initiator(url, &current.unwrap_or_default())
     } else {
-        current.unwrap_or_else(|| Arc::new(blitz_traits::net::ResourcePolicy::default()).browser(url))
+        current
+            .unwrap_or_else(|| Arc::new(blitz_traits::net::ResourcePolicy::default()).browser(url))
     }
 }
 
@@ -1609,15 +1622,14 @@ fn serve_page(
                 headless_host_context(&url, &net_provider, &initiator),
             )?)
         } else {
-            let loaded = nagoya::block_on(
-                crate::document_loader::load_for_capture_with_navigation(
+            let loaded =
+                nagoya::block_on(crate::document_loader::load_for_capture_with_navigation(
                     blitz_traits::net::Request::get(url.clone()).initiator(initiator.clone()),
                     Arc::clone(&net_provider),
                     &prelude,
                     Some(Viewport::new(width, height, 1.0, ColorScheme::Dark)),
                     Some(Arc::clone(&navigation) as _),
-                ),
-            );
+                ));
             match loaded {
                 Ok(loaded) => loaded.into_page_document().ok_or(
                     "this build cannot run scripts, so it cannot host a page worth inspecting",
@@ -1738,7 +1750,10 @@ fn serve_page(
                     verbose(&format!("startup runtime error: {}", entry.message));
                 }
                 if batch.errors.lost > 0 {
-                    verbose(&format!("startup runtime errors lost: {}", batch.errors.lost));
+                    verbose(&format!(
+                        "startup runtime errors lost: {}",
+                        batch.errors.lost
+                    ));
                 }
             }
             Err(error) => verbose(&format!("startup diagnostics unavailable: {error}")),
@@ -2345,8 +2360,12 @@ mod terminated_realm_tests {
         let records = budget_records(&mut document);
         assert_eq!(records, vec![denial["budget_failure"].clone()]);
 
-        let carried = leave_document(&mut document, &first.origin().ascii_serialization(), &policy)
-            .expect("a terminated realm does not block leaving its document");
+        let carried = leave_document(
+            &mut document,
+            &first.origin().ascii_serialization(),
+            &policy,
+        )
+        .expect("a terminated realm does not block leaving its document");
         assert!(
             carried.is_none(),
             "storage of a terminated realm cannot be read"

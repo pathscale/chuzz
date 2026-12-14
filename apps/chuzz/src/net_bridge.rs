@@ -690,7 +690,10 @@ mod redirect_regression {
                         let (status, location) = match path.as_str() {
                             "/same" => ("307 Temporary Redirect", "/deny".to_owned()),
                             "/rewrite" => ("303 See Other", format!("http://{target_addr}{path}")),
-                            _ => ("307 Temporary Redirect", format!("http://{target_addr}{path}")),
+                            _ => (
+                                "307 Temporary Redirect",
+                                format!("http://{target_addr}{path}"),
+                            ),
                         };
                         write!(
                             stream,

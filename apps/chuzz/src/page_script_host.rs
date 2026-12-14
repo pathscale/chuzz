@@ -599,6 +599,7 @@ impl ChuzzPageRuntimeHost {
         self.state.callbacks.len()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn callback_is_live(&self, callback: &HostCallbackId) -> bool {
         self.state
             .callbacks

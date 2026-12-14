@@ -23,7 +23,11 @@ const JS_URL: &str = "chuzz://ui/__chuzz__/app.js";
 
 /// First line of a command's stdout, or `None` when it fails or prints nothing.
 fn first_line(cmd: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(cmd).args(args).output().ok()?;
+    let output = Command::new(cmd)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -65,24 +69,6 @@ fn stamp_build() {
 }
 
 #[cfg(feature = "gui")]
-fn only_file_with_extension(directory: &Path, extension: &str) -> PathBuf {
-    let mut matches = fs::read_dir(directory)
-        .unwrap_or_else(|error| panic!("cannot read {}: {error}", directory.display()))
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|value| value.to_str()) == Some(extension));
-    let path = matches
-        .next()
-        .unwrap_or_else(|| panic!("no .{extension} asset in {}", directory.display()));
-    assert!(
-        matches.next().is_none(),
-        "expected one .{extension} asset in {}",
-        directory.display()
-    );
-    path
-}
-
-#[cfg(feature = "gui")]
 fn compress_asset(path: &Path, output: &Path, quality: u32) -> usize {
     let input = caps::read_bytes(path)
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
@@ -100,72 +86,37 @@ fn compress_asset(path: &Path, output: &Path, quality: u32) -> usize {
     input.len()
 }
 
-/// Compile and Brotli-embed the Solid browser chrome using the same asset
-/// loading shape as AgencyZero's Blitz document factory.
 #[cfg(feature = "gui")]
-fn build_frontend() {
-    let manifest_dir = PathBuf::from(
-        std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"),
-    );
-    let frontend = manifest_dir.join("frontend");
-    caps::turn("build browser UI");
-    let mut command = Command::new("bun");
-    command
-        .args(["run", "build"])
-        .current_dir(&frontend)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    let mut child = command
-        .spawn()
-        .unwrap_or_else(|error| panic!("failed to start system bun: {error}"));
-    caps::child(child.id());
-    let stdout = child.stdout.take().expect("piped build stdout");
-    let stderr = child.stderr.take().expect("piped build stderr");
-    let runtime = nagoya::runtime::Runtime::new(2);
-    let stdout =
-        runtime.spawn(async move { caps::read_limited(stdout, caps::hard("input-bytes")) });
-    let stderr =
-        runtime.spawn(async move { caps::read_limited(stderr, caps::hard("input-bytes")) });
-    let stdout = nagoya::block_on(stdout)
-        .expect("build stdout task")
-        .expect("build stdout read");
-    let stderr = nagoya::block_on(stderr)
-        .expect("build stderr task")
-        .expect("build stderr read");
-    let status = child.wait().expect("wait for browser UI build");
-    caps::reaped(child.id());
-    let output = std::process::Output {
-        status,
-        stdout,
-        stderr,
-    };
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let tail = stderr.lines().rev().take(30).collect::<Vec<_>>();
-        panic!(
-            "Solid frontend build failed (if this says a `solid-layouts-*` \
-             binary is not found, run `bun install` in apps/chuzz/frontend; \
-             the prebuild step needs node_modules/.bin):\n{}",
-            tail.into_iter().rev().collect::<Vec<_>>().join("\n")
-        );
-    }
+fn env_flag(name: &str) -> bool {
+    println!("cargo:rerun-if-env-changed={name}");
+    std::env::var(name)
+        .map(|value| {
+            let trimmed = value.trim();
+            trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("yes")
+        })
+        .unwrap_or(false)
+}
 
-    let dist = manifest_dir.join("dist");
-    let css_path = only_file_with_extension(&dist.join("static/css"), "css");
-    let js_path = only_file_with_extension(&dist.join("static/js"), "js");
-    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
-    let quality = if std::env::var("PROFILE").as_deref() == Ok("release") {
-        9
-    } else {
-        2
+#[cfg(feature = "gui")]
+fn compress_bytes(input: &[u8], output: &Path, quality: u32) -> usize {
+    let mut compressed = CappedWriter {
+        file: fs::File::create(output).expect("write embedded Chuzz UI asset"),
+        written: 0,
     };
-    let css_len = compress_asset(&css_path, &out_dir.join("embedded.css.br"), quality);
-    let js_len = compress_asset(&js_path, &out_dir.join("embedded.js.br"), quality);
+    {
+        let mut encoder = CompressorWriter::new(&mut compressed, 4096, quality, 22);
+        encoder
+            .write_all(input)
+            .expect("compress embedded Chuzz UI asset");
+    }
+    compressed.flush().expect("write embedded Chuzz UI asset");
+    input.len()
+}
+
+#[cfg(feature = "gui")]
+fn write_embedded_module(out_dir: &Path, css_len: usize, js_len: usize) {
     let html = format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"color-scheme\" content=\"dark light\"><title>Chuzz</title><style>{CSS_MARKER}</style></head><body><div id=\"root\"></div><script>globalThis.__CHUZZ_BLITZ__=true</script><script src=\"{JS_URL}\"></script></body></html>"
     );
@@ -180,13 +131,158 @@ fn build_frontend() {
     );
     fs::write(out_dir.join("chuzz_embedded.rs"), generated)
         .expect("write embedded Chuzz UI module");
+}
+
+#[cfg(feature = "gui")]
+fn write_placeholder_frontend(out_dir: &Path, quality: u32) {
+    const PLACEHOLDER_CSS: &[u8] = b"html,body,#root{margin:0;width:100%;height:100%;background:#0c0e13;color:#e5e7eb;font-family:sans-serif;}";
+    const PLACEHOLDER_JS: &[u8] = b"(function(){var r=document.getElementById('root');if(r&&!r.firstChild){var s=document.createElement('div');s.className='app-shell';r.appendChild(s);}})();";
+    let css_len = compress_bytes(PLACEHOLDER_CSS, &out_dir.join("embedded.css.br"), quality);
+    let js_len = compress_bytes(PLACEHOLDER_JS, &out_dir.join("embedded.js.br"), quality);
+    write_embedded_module(out_dir, css_len, js_len);
+}
+
+#[cfg(feature = "gui")]
+fn find_only_file_with_extension(directory: &Path, extension: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(directory).ok()?;
+    let mut matches = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|value| value.to_str()) == Some(extension));
+    let path = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(path)
+}
+
+#[cfg(feature = "gui")]
+fn detect_js_runner() -> Option<&'static str> {
+    let candidates: &[&str] = if cfg!(windows) {
+        &["bun.exe", "bun", "npm.cmd", "npm", "pnpm.cmd", "pnpm"]
+    } else {
+        &["bun", "npm", "pnpm"]
+    };
+    candidates.iter().copied().find(|candidate| {
+        Command::new(candidate)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    })
+}
+
+/// Compile and Brotli-embed the Solid browser chrome using the same asset
+/// loading shape as AgencyZero's Blitz document factory.
+#[cfg(feature = "gui")]
+fn build_frontend() {
+    let manifest_dir = PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"),
+    );
+    let frontend = manifest_dir.join("frontend");
+    let dist = manifest_dir.join("dist");
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    let quality = if std::env::var("PROFILE").as_deref() == Ok("release") {
+        9
+    } else {
+        2
+    };
+
+    let prebuilt = env_flag("CHUZZ_PREBUILT_FRONTEND");
+    let skip_build = env_flag("CHUZZ_SKIP_FRONTEND_BUILD");
+
+    if !prebuilt && !skip_build {
+        let has_node_modules = frontend.join("node_modules").exists();
+        if let Some(runner) = has_node_modules.then(detect_js_runner).flatten() {
+            caps::turn("build browser UI");
+            let mut command = Command::new(runner);
+            command
+                .args(["run", "build"])
+                .current_dir(&frontend)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                command.process_group(0);
+            }
+            let mut child = command
+                .spawn()
+                .unwrap_or_else(|error| panic!("failed to start {runner}: {error}"));
+            caps::child(child.id());
+            let stdout = child.stdout.take().expect("piped build stdout");
+            let stderr = child.stderr.take().expect("piped build stderr");
+            let runtime = nagoya::runtime::Runtime::new(2);
+            let stdout =
+                runtime.spawn(async move { caps::read_limited(stdout, caps::hard("input-bytes")) });
+            let stderr =
+                runtime.spawn(async move { caps::read_limited(stderr, caps::hard("input-bytes")) });
+            let stdout = nagoya::block_on(stdout)
+                .expect("build stdout task")
+                .expect("build stdout read");
+            let stderr = nagoya::block_on(stderr)
+                .expect("build stderr task")
+                .expect("build stderr read");
+            let status = child.wait().expect("wait for browser UI build");
+            caps::reaped(child.id());
+            let output = std::process::Output {
+                status,
+                stdout,
+                stderr,
+            };
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let tail = stderr.lines().rev().take(30).collect::<Vec<_>>();
+                panic!(
+                    "Solid frontend build failed via `{runner} run build`:\n{}",
+                    tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+                );
+            }
+        } else {
+            let reason = if !has_node_modules {
+                "apps/chuzz/frontend/node_modules is absent"
+            } else {
+                "none of bun, npm, or pnpm were found on PATH"
+            };
+            println!(
+                "cargo:warning=skipping Solid frontend build ({reason}); reusing dist/ if present or embedding minimal placeholder"
+            );
+        }
+    }
+
+    let css_path = find_only_file_with_extension(&dist.join("static/css"), "css");
+    let js_path = find_only_file_with_extension(&dist.join("static/js"), "js");
+
+    match (css_path, js_path) {
+        (Some(css_path), Some(js_path)) => {
+            let css_len = compress_asset(&css_path, &out_dir.join("embedded.css.br"), quality);
+            let js_len = compress_asset(&js_path, &out_dir.join("embedded.js.br"), quality);
+            write_embedded_module(&out_dir, css_len, js_len);
+        }
+        _ if prebuilt => {
+            panic!(
+                "CHUZZ_PREBUILT_FRONTEND=1 was set, but {} does not contain static/css/*.css and static/js/*.js",
+                dist.display()
+            );
+        }
+        _ => {
+            if !skip_build {
+                println!(
+                    "cargo:warning=apps/chuzz/dist not found; embedding minimal placeholder UI"
+                );
+            }
+            write_placeholder_frontend(&out_dir, quality);
+        }
+    }
 
     for path in [
         "frontend/src",
         "frontend/local-ui/src",
         "frontend/local-ui/package.json",
         "frontend/package.json",
-        "frontend/bun.lock",
         "frontend/rsbuild.config.ts",
         "frontend/tsconfig.json",
     ] {

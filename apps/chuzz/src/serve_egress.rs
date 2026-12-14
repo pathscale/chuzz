@@ -57,9 +57,22 @@ impl Socket {
     }
 
     fn close_write(&self) {
+        #[cfg(unix)]
         // SAFETY: stream owns this descriptor throughout the call.
         unsafe {
             libc::shutdown(self.raw, libc::SHUT_WR);
+        }
+        #[cfg(windows)]
+        {
+            const SD_SEND: i32 = 1;
+            #[link(name = "ws2_32")]
+            unsafe extern "system" {
+                fn shutdown(s: usize, how: i32) -> i32;
+            }
+            // SAFETY: nagoya stores Winsock socket handles in `raw` as `c_int`.
+            unsafe {
+                shutdown((self.raw as u32) as usize, SD_SEND);
+            }
         }
     }
 }

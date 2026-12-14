@@ -416,10 +416,7 @@ impl PageNativeDriver {
     }
 
     fn host_runtime_errors(&self) -> Vec<DiagnosticEntry> {
-        crate::page_ekojit_bridge::host_runtime_errors(
-            &self.document,
-            &self.budget_diagnostic,
-        )
+        crate::page_ekojit_bridge::host_runtime_errors(&self.document, &self.budget_diagnostic)
     }
 
     fn page_host(&self) -> Ref<'_, ChuzzPageRuntimeHost> {
@@ -770,7 +767,9 @@ mod budget_transport_tests {
             }),
         );
         assert!(result.is_err(), "the real native execution must terminate");
-        let denial = document.native_budget_failure().expect("real budget denial");
+        let denial = document
+            .native_budget_failure()
+            .expect("real budget denial");
         assert_eq!(format!("{:?}", denial.reason), "InstructionBudget");
         let counts = document.native_counts();
         let first = crate::page_ekojit_bridge::host_runtime_errors(&document, &retained);
@@ -778,22 +777,44 @@ mod budget_transport_tests {
         let payload: serde_json::Value = serde_json::from_str(&failure.message).unwrap();
         assert_eq!(payload["budget_failure"]["requested"], denial.requested);
         assert_eq!(payload["budget_failure"]["remaining"], denial.remaining);
-        assert_eq!(payload["budget_failure"]["first_failure"], denial.first_failure);
-        assert_eq!(payload["budget_failure"]["scope"], format!("{:?}", denial.scope));
+        assert_eq!(
+            payload["budget_failure"]["first_failure"],
+            denial.first_failure
+        );
+        assert_eq!(
+            payload["budget_failure"]["scope"],
+            format!("{:?}", denial.scope)
+        );
         assert_eq!(payload["budget_failure"]["resource"], "Instructions");
         let delivered = PageNativeDriver::diagnostics(first, cursor, 1000);
-        assert!(delivered.entries.iter().any(|entry| entry.message == failure.message));
+        assert!(
+            delivered
+                .entries
+                .iter()
+                .any(|entry| entry.message == failure.message)
+        );
         let next = delivered.next_sequence;
         document.report_runtime_error(String::from("subsequent host-boundary failure"));
         let second = crate::page_ekojit_bridge::host_runtime_errors(&document, &retained);
-        let stable = second.iter().find(|entry| entry.sequence == failure.sequence).unwrap();
+        let stable = second
+            .iter()
+            .find(|entry| entry.sequence == failure.sequence)
+            .unwrap();
         assert_eq!(stable.message, failure.message);
         let later = PageNativeDriver::diagnostics(second, next, 1000);
         assert_eq!(later.entries.len(), 1);
         assert_eq!(later.entries[0].message, "subsequent host-boundary failure");
         let third = crate::page_ekojit_bridge::host_runtime_errors(&document, &retained);
-        assert!(PageNativeDriver::diagnostics(third, later.next_sequence, 1000).entries.is_empty());
-        assert_eq!(document.native_counts(), counts, "host snapshots must not execute guest code");
+        assert!(
+            PageNativeDriver::diagnostics(third, later.next_sequence, 1000)
+                .entries
+                .is_empty()
+        );
+        assert_eq!(
+            document.native_counts(),
+            counts,
+            "host snapshots must not execute guest code"
+        );
         assert_eq!(document.native_budget_failure().unwrap(), denial);
     }
 }
@@ -958,7 +979,7 @@ impl izumo::DocumentHost for PageDocumentHost {
         false
     }
 
-    #[cfg(all(feature = "gui", unix))]
+    #[cfg(feature = "gui")]
     fn agent(
         &self,
         document: &mut dyn Document,
@@ -974,7 +995,7 @@ impl izumo::DocumentHost for PageDocumentHost {
         }
     }
 
-    #[cfg(all(feature = "gui", unix))]
+    #[cfg(feature = "gui")]
     fn diagnostics(
         &self,
         document: &mut dyn Document,
@@ -1041,7 +1062,7 @@ impl izumo::DocumentHost for PageDocumentHost {
         }
     }
 
-    #[cfg(all(feature = "gui", unix))]
+    #[cfg(feature = "gui")]
     fn diagnostic_batch(
         &self,
         document: &dyn Document,

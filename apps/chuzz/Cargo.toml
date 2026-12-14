@@ -50,7 +50,7 @@ sandbox2-witness = ["blitz-net/sandbox2-witness"]
 # Off by default: TLS compatibility for servers that need RSA certificates or
 # AES-GCM (blitz-net legacy-bullshit). The strict ChaCha20 + ECC policy otherwise.
 legacy-bullshit = ["blitz-net/legacy-bullshit"]
-reactor-witness = ["blitz-control-protocol/client"]
+reactor-witness = []
 # The renderer choice follows AgencyZero's Blitz performance thesis: Vello on
 # wgpu, so macOS gets Metal and Linux/Windows keep Vulkan and D3D12 later.
 default = [
@@ -74,20 +74,15 @@ gui = [
   "dep:anyrender_vello_cpu",
   "dep:peniko",
   "blitz-control-protocol/capture",
-  # The window paints glyphs, so it wants real faces. On Linux this reaches
-  # parley's enumeration and therefore fontconfig, which is why it is here and
-  # not in the base dependencies. Rendered QA opts in through the same feature.
-  "system-fonts",
-  # A window plays sound. Headless hosts turn the device off at startup.
-  "device-audio",
+  # Keep Linux independent of system fontconfig/ALSA dev headers by default;
+  # callers can opt into `system-fonts` and `device-audio` explicitly.
+  "headless-fonts",
 ]
 
 # Most of the web builds its DOM in JavaScript: without this a script-rendered
 # page parses to an empty mount point and paints nothing.
 javascript = [
   "dep:blitz-script",
-  "dep:blitz-script-ekojit",
-  "dep:ekojit",
   # Real sites format dates, numbers and plurals through Intl before they
   # render anything; without it their bundles throw "Intl is not defined".
   "blitz-script/intl",
@@ -112,8 +107,11 @@ javascript = [
   "dep:ctap2",
   "dep:se-fido-store",
   "dep:sha2",
-  "dep:backend-se",
 ]
+# Public ES2023+ evaluator via ps-boa-engine alongside blitz-script::native::Guest.
+boa = ["dep:ps-boa-engine"]
+# Opt-in private Ekojit overlay marker (supplied out-of-tree via local-engine.sh).
+ekojit = []
 # Physical output is opt-in. Headless hosts disable it at startup even when
 # this feature is compiled. Live streams have a measurable device-free sink.
 device-audio = ["dep:cpal"]
@@ -196,8 +194,7 @@ blitz-html = { workspace = true, default-features = true }
 # cold, including a reload of the page you are already on.
 blitz-net = { workspace = true, features = ["cookies", "compression", "cache"] }
 blitz-script = { workspace = true, optional = true }
-blitz-script-ekojit = { workspace = true, optional = true }
-ekojit = { workspace = true, optional = true }
+ps-boa-engine = { workspace = true, optional = true }
 blitz-traits = { workspace = true, default-features = true }
 
 brotli.workspace = true
@@ -219,7 +216,6 @@ blitz-paint = { workspace = true, optional = true }
 png = { workspace = true, optional = true }
 flate2.workspace = true
 nagoya = { workspace = true, features = ["process"] }
-libc = "^0.2.189"
 rusty_alloc.workspace = true
 url.workspace = true
 zeroize = "^1.8"

@@ -21,15 +21,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let server = ControlServer::start_arc(bridge)?;
     let socket = server.socket_path().to_path_buf();
-    let descriptor = socket.with_extension("json");
+    let descriptor = server.descriptor_path().to_path_buf();
+    let address = server.address().to_owned();
     let reactor = Reactor::start()?;
     nagoya::block_on(async {
-        use std::os::unix::ffi::OsStrExt;
-        let stream = TcpStream::connect(
-            Addr::path(socket.as_os_str().as_bytes())?,
-            &reactor.handle(),
-        )
-        .await?;
+        let addr = if let Some(tcp) = address.strip_prefix("tcp://") {
+            let parsed: std::net::SocketAddr = tcp.parse()?;
+            match parsed {
+                std::net::SocketAddr::V4(v4) => Addr::V4(v4.ip().octets(), v4.port()),
+                std::net::SocketAddr::V6(v6) => {
+                    Addr::V6Scoped(v6.ip().octets(), v6.port(), v6.scope_id())
+                }
+            }
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                Addr::path(socket.as_os_str().as_bytes())?
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(std::io::Error::other(format!("unsupported address {address}")).into());
+            }
+        };
+        let stream = TcpStream::connect(addr, &reactor.handle()).await?;
         let mut stream = TransportStream::new(framed_json_neutral(NagoyaStream::new(stream)));
         let request = AgentControlRequest::Inspect {
             root: None,

@@ -4,6 +4,7 @@
 //! WebGPU work and page marks. Every call is a relaxed atomic load when the
 //! variable is unset; builds without the `javascript` feature get no-ops.
 
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
     Load,
@@ -12,7 +13,7 @@ pub(crate) enum Kind {
     Mark,
 }
 
-#[cfg(feature = "javascript")]
+#[cfg(all(feature = "javascript", feature = "ekojit"))]
 mod imp {
     use super::Kind;
     use ekojit::perf_trace::{self as trace, Cat};
@@ -61,7 +62,14 @@ mod imp {
     pub(crate) fn span_ms(kind: Kind, name: &str, start_ms: f64, end_ms: f64) {
         if trace::enabled() {
             let ns = |ms: f64| (ms.max(0.0) * 1e6) as u64;
-            trace::span(cat(kind), trace::intern(name), ns(start_ms), ns(end_ms), 0, 0);
+            trace::span(
+                cat(kind),
+                trace::intern(name),
+                ns(start_ms),
+                ns(end_ms),
+                0,
+                0,
+            );
         }
     }
 
@@ -72,7 +80,8 @@ mod imp {
     }
 }
 
-#[cfg(not(feature = "javascript"))]
+#[cfg(not(all(feature = "javascript", feature = "ekojit")))]
+#[allow(dead_code)]
 mod imp {
     use super::Kind;
     pub fn start_from_env() {}
@@ -88,5 +97,5 @@ mod imp {
     pub(crate) fn instant(_kind: Kind, _name: &str) {}
 }
 
-pub(crate) use imp::*;
 pub use imp::start_from_env;
+pub(crate) use imp::*;

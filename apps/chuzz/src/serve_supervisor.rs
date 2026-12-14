@@ -2,6 +2,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::{
     ffi::OsStrExt,
     fs::{OpenOptionsExt, PermissionsExt},
@@ -11,8 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Waker};
 use std::time::Duration;
 
+use crate::serve::ControlBridgeRequest;
 use blitz_control_protocol::latest::{Flag, Latest};
-use blitz_control_protocol::server::ControlBridgeRequest;
 use blitz_control_protocol::{
     self as protocol, AgentAction, AgentControlRequest, DebugDescriptor, DebugEvent, DebugResponse,
     DebugStream, DiagnosticsRequest, IncomingRequest, NagoyaStream, framed_json_neutral,
@@ -39,11 +40,16 @@ struct LookupClick {
 fn is_lookup_click_request(value: &serde_json::Value) -> bool {
     value.get("jsonrpc").and_then(serde_json::Value::as_str) == Some("2.0")
         && value.get("method").and_then(serde_json::Value::as_str) == Some("tools/call")
-        && value.pointer("/params/name").and_then(serde_json::Value::as_str)
+        && value
+            .pointer("/params/name")
+            .and_then(serde_json::Value::as_str)
             == Some(LOOKUP_CLICK_TOOL)
 }
 
-fn tools_list(id: JsonRpcId, lookup_bridge: bool) -> Result<WireMessage, protocol::DebugProtocolError> {
+fn tools_list(
+    id: JsonRpcId,
+    lookup_bridge: bool,
+) -> Result<WireMessage, protocol::DebugProtocolError> {
     let frame = protocol::encode_tools_list_response(id, true)?;
     if !lookup_bridge {
         return Ok(frame);
@@ -101,7 +107,10 @@ pub(super) fn ready(url: &Url) {
     }
 }
 
-pub(super) fn start_worker(sender: page_control::Sender, lookup_bridge: bool) -> Result<(), String> {
+pub(super) fn start_worker(
+    sender: page_control::Sender,
+    lookup_bridge: bool,
+) -> Result<(), String> {
     crate::sandbox::ensure()?;
     let _runtime = nagoya::runtime::background();
     static REACTOR: OnceLock<Result<Reactor, String>> = OnceLock::new();
@@ -112,6 +121,7 @@ pub(super) fn start_worker(sender: page_control::Sender, lookup_bridge: bool) ->
     let dirs = crate::sandbox::directories().ok_or("sandbox directories unavailable")?;
     let directory = dirs.cache.join("control");
     fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
         .map_err(|error| error.to_string())?;
     // Short: the socket lives under the cache directory and a Unix socket
@@ -126,25 +136,40 @@ pub(super) fn start_worker(sender: page_control::Sender, lookup_bridge: bool) ->
             & 0xffff
     );
     let descriptor = directory.join(format!("{instance}.json"));
-    let socket = descriptor.with_extension("sock");
-    let address = Addr::path(socket.as_os_str().as_bytes())
-        .map_err(|error| format!("control address: {error:?}"))?;
-    let listener =
-        TcpListener::bind(address, &reactor.handle()).map_err(|error| error.to_string())?;
-    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))
-        .map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    let (listener, published_address) = {
+        let socket = descriptor.with_extension("sock");
+        let address = Addr::path(socket.as_os_str().as_bytes())
+            .map_err(|error| format!("control address: {error:?}"))?;
+        let listener =
+            TcpListener::bind(address, &reactor.handle()).map_err(|error| error.to_string())?;
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))
+            .map_err(|error| error.to_string())?;
+        (listener, format!("unix://{}", socket.display()))
+    };
+    #[cfg(not(unix))]
+    let (listener, published_address) = {
+        let listener = TcpListener::bind(Addr::localhost(0), &reactor.handle())
+            .map_err(|error| error.to_string())?;
+        let port = listener
+            .local_addr()
+            .map_err(|error| error.to_string())?
+            .port();
+        (listener, format!("tcp://127.0.0.1:{port}"))
+    };
     let published = DebugDescriptor {
         protocol_version: protocol::DEBUG_PROTOCOL_VERSION,
         pid: std::process::id(),
         instance_id: instance,
-        address: format!("unix://{}", socket.display()),
+        address: published_address,
         renderer: "blitz".to_owned(),
         renderer_revision: env!("CARGO_PKG_VERSION").to_owned(),
     };
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options
         .open(&descriptor)
         .map_err(|error| error.to_string())?;
     serde_json::to_writer(&mut file, &published).map_err(|error| error.to_string())?;
@@ -285,7 +310,10 @@ async fn connection(work: Arc<ConnectionWork>) -> Arc<ConnectionWork> {
         let frame = match protocol::decode_wire_value(message) {
             Ok(value) if is_lookup_click_request(&value) => {
                 let id = protocol::peek_value_request_id(&value);
-                let args = value.pointer("/params/arguments").cloned().unwrap_or_default();
+                let args = value
+                    .pointer("/params/arguments")
+                    .cloned()
+                    .unwrap_or_default();
                 match (work.state.lookup_bridge, id, serde_json::from_value(args)) {
                     (true, Some(id), Ok(LookupClick { node_id })) => {
                         let request = ControlBridgeRequest::Agent(AgentControlRequest::Act(
@@ -411,12 +439,16 @@ pub(super) fn operation(operation: Operation) -> OperationGuard {
         Operation::Load => std::env::var("CHUZZ_ACTIVATION_SECS")
             .ok()
             .and_then(|secs| secs.parse::<u64>().ok())
-            .map_or(Duration::from_secs(60), |secs| Duration::from_secs(secs.max(60) * 2)),
+            .map_or(Duration::from_secs(60), |secs| {
+                Duration::from_secs(secs.max(60) * 2)
+            }),
         // CHUZZ_ACTIVATION_SECS (shared with the script runtime) lengthens this for heavy pages.
-        Operation::Poll | Operation::Resolve | Operation::Action => std::env::var("CHUZZ_ACTIVATION_SECS")
-            .ok()
-            .and_then(|secs| secs.parse::<u64>().ok())
-            .map_or(Duration::from_secs(15), Duration::from_secs),
+        Operation::Poll | Operation::Resolve | Operation::Action => {
+            std::env::var("CHUZZ_ACTIVATION_SECS")
+                .ok()
+                .and_then(|secs| secs.parse::<u64>().ok())
+                .map_or(Duration::from_secs(15), Duration::from_secs)
+        }
         Operation::Storage => Duration::from_secs(2),
         Operation::Request => Duration::from_secs(10),
     };

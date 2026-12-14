@@ -35,11 +35,9 @@ homepage = "https://github.com/pathscale/chuzz"
 blitz-dom = { package = "ps-blitz-dom", version = "^0.7.2" }
 blitz-html = { package = "ps-blitz-html", version = "^0.7.0" }
 blitz-net = { package = "ps-blitz-net", version = "^0.7.1" }
-blitz-script = { package = "ps-blitz-script", version = "^0.7.0" }
-# ekojit's page runtime. ekojit is private, so it comes from the private crates.vip registry
-# (pathscale app) until it is public; build with `cargo vip build` and a crates.vip token.
-blitz-script-ekojit = { package = "ps-blitz-script-ekojit", version = "^0.1.2", registry = "vip" }
-ekojit = { version = "^0.1.1", registry = "vip" }
+blitz-script = { package = "ps-blitz-script", version = "^0.7.1" }
+# Public ECMAScript VM used alongside blitz-script::native::Guest.
+ps-boa-engine = "^1.1.4"
 blitz-traits = { package = "ps-blitz-traits", version = "^0.7.1" }
 
 # The MCP framing the control server speaks, same source and feature as
@@ -121,7 +119,7 @@ cookie_store = "^0.22.1"
 psl = "^2"
 nagoya = { version = "^0.1.18", features = ["reactor"] }
 # Pure-Rust global allocator for every chuzz binary (owner decision: no C allocator).
-rusty_alloc = { package = "ps-rusty_alloc", version = "^2.3.3" }
+rusty_alloc = { package = "ps-rusty_alloc", version = "^2.3.3", features = ["std"] }
 url = "^2.5"
 worktable = "^1.13.9"
 # `diagnostics`, always, rather than behind a cargo feature.

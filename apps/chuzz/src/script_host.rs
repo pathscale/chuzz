@@ -472,7 +472,10 @@ mod to_json_tests {
             .into_iter()
             .collect(),
         );
-        assert_eq!(to_json(&options).unwrap(), serde_json::json!({ "label": "a" }));
+        assert_eq!(
+            to_json(&options).unwrap(),
+            serde_json::json!({ "label": "a" })
+        );
         let list = HostValue::Array(vec![HostValue::Undefined, HostValue::Number(2.0)]);
         assert_eq!(to_json(&list).unwrap(), serde_json::json!([null, 2]));
     }

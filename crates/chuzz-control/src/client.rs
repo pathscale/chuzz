@@ -110,9 +110,32 @@ impl Client {
         let address = descriptor["address"]
             .as_str()
             .ok_or("the descriptor has no address")?;
-        let path = address.strip_prefix("unix://").unwrap_or(address);
-        let addr = Addr::path(path.as_bytes())
-            .map_err(|_| std::io::Error::other("socket path is not a valid unix address"))?;
+        let addr = if let Some(tcp) = address.strip_prefix("tcp://") {
+            let parsed: std::net::SocketAddr = tcp.parse()?;
+            if !parsed.ip().is_loopback() {
+                return Err(std::io::Error::other("control address must be loopback").into());
+            }
+            match parsed {
+                std::net::SocketAddr::V4(v4) => Addr::V4(v4.ip().octets(), v4.port()),
+                std::net::SocketAddr::V6(v6) => {
+                    Addr::V6Scoped(v6.ip().octets(), v6.port(), v6.scope_id())
+                }
+            }
+        } else {
+            #[cfg(unix)]
+            {
+                let path = address.strip_prefix("unix://").unwrap_or(address);
+                Addr::path(path.as_bytes())
+                    .map_err(|_| std::io::Error::other("socket path is not a valid unix address"))?
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(std::io::Error::other(format!(
+                    "unsupported control address on this platform: {address}"
+                ))
+                .into());
+            }
+        };
         let stream = TcpStream::connect(addr, client_reactor()).await?;
         Ok(Self {
             stream: Box::new(TransportStream::new(framed_json_neutral(
