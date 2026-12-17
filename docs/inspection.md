@@ -689,6 +689,12 @@ QA deadlines, outside the bot budget: a control request and a local load have 10
 
 A page that stops answering inside a supervisor deadline returns `pageUnresponsive`.
 
+## chuzz-agent
+
+`chuzz-agent` is the second client: it keeps one headless page alive on a persistent profile
+and drives a web application through this socket from the terminal. Its first use is signing in
+to gemini.google.com and returning Gemini's replies on stdout. See [agent-cli.md](agent-cli.md).
+
 ## ps-qa
 
 `ps-qa` attaches to a descriptor and judges the renderer. Output is TOON. `--descriptor` selects the file. Otherwise it tries `target/blitz-control.json`, then the newest advertised descriptor. `--app` is the application profile (`ps-qa.ron` in the working directory). Sweeps, cover, inventory, `qa`, `run-plan`, `qa-hosted`, and `sweep-components` require that profile. Renderer readings such as `tree`, `metrics`, and `capture` do not.
