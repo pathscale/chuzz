@@ -856,6 +856,9 @@ fn browser_environment(
                 std::thread::available_parallelism().map_or(1, |value| value.get()) as f64,
             ),
         ),
+        // The page has a persistent cookie jar; sign-in flows refuse when this is not true.
+        ("cookieEnabled", EkojitValue::Boolean(true)),
+        ("onLine", EkojitValue::Boolean(true)),
     ]))
 }
 

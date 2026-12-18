@@ -410,6 +410,9 @@ impl RuntimeBridge for PublicPageBridge {
             "hardwareConcurrency",
             GuestValue::Number(std::thread::available_parallelism().map_or(1, |n| n.get()) as f64),
         );
+        // The page has a persistent cookie jar; sign-in flows refuse when this is not true.
+        navigator.put("cookieEnabled", GuestValue::Bool(true));
+        navigator.put("onLine", GuestValue::Bool(true));
         navigator.put("sendBeacon", GuestValue::native("Navigator.sendBeacon"));
         global.put("navigator", navigator);
 
