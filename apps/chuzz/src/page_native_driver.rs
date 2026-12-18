@@ -62,6 +62,7 @@ async fn fetch_document_script(
             body: None,
             credentials: String::from("same-origin"),
             no_cors_destination: Some("script"),
+            initiator: None,
         })
         .await
         .map_err(|error| FetchError::InvalidData(error.to_string()))?;

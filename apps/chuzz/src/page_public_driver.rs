@@ -701,6 +701,7 @@ impl blitz_script::ScriptFetcher for PageScriptFetcher {
             body: None,
             credentials: String::from("same-origin"),
             no_cors_destination: Some("script"),
+            initiator: None,
         }))
         .map_err(|error| FetchError::InvalidData(error.to_string()))?;
         if !(200..300).contains(&reply.status) {

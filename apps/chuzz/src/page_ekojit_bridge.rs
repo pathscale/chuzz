@@ -176,6 +176,7 @@ pub fn install(
             realm.register_intrinsic("__chuzzFormatDecimal", 2, format_decimal)?;
             realm.register_intrinsic("__chuzzMonotonicNow", 0, monotonic_now)?;
             realm.register_intrinsic("__chuzzTimeOrigin", 0, time_origin)?;
+            realm.register_intrinsic("__chuzzResourceTimings", 0, resource_timings)?;
             if crate::profile::enabled() {
                 realm.register_intrinsic("__chuzzProfileMark", 3, profile_mark)?;
             }
@@ -981,6 +982,40 @@ fn time_origin(
     _args: &[EkojitValue],
 ) -> Result<EkojitValue, NativeFailure> {
     Ok(EkojitValue::Number(bridge_state(realm)?.time_origin_ms))
+}
+
+/// `__chuzzResourceTimings()`: network loads completed since the last call,
+/// oldest first, on the `performance.now()` clock. Entries hold no cookies,
+/// headers or request bodies.
+fn resource_timings(
+    realm: &mut RealmHost<'_>,
+    _args: &[EkojitValue],
+) -> Result<EkojitValue, NativeFailure> {
+    let state = bridge_state(realm)?;
+    let records = state
+        .host
+        .borrow()
+        .take_resource_records()
+        .map_err(host_error)?;
+    let millis =
+        |at: std::time::Instant| at.saturating_duration_since(state.started).as_secs_f64() * 1000.0;
+    let text = |value: &str| EkojitValue::Utf16(value.encode_utf16().collect());
+    Ok(EkojitValue::Array(
+        records
+            .iter()
+            .map(|entry| {
+                record([
+                    ("name", text(&entry.name)),
+                    ("initiatorType", text(entry.initiator)),
+                    // The transport does not report the negotiated protocol.
+                    ("nextHopProtocol", text("")),
+                    ("startTime", EkojitValue::Number(millis(entry.start))),
+                    ("responseEnd", EkojitValue::Number(millis(entry.end))),
+                    ("size", EkojitValue::Number(entry.body_bytes as f64)),
+                ])
+            })
+            .collect(),
+    ))
 }
 
 fn cookie_get(

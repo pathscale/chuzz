@@ -1284,6 +1284,29 @@ const SCHEDULING: &str = r#"(function (g) {
       throw new DOMException('Unknown performance mark', 'SyntaxError');
     }
     function point(value) { return typeof value === 'number' ? value : find(String(value)); }
+    // Resource Timing: the native host queues completed network loads and the buffer keeps the first
+    // resourceLimit of them until the page clears it.
+    var resources = [], resourceLimit = 250;
+    var pullResources = typeof __chuzzResourceTimings === 'function' ? __chuzzResourceTimings : null;
+    function collect() {
+      if (!pullResources) { return; }
+      var fresh = pullResources();
+      for (var i = 0; i < fresh.length && resources.length < resourceLimit; i++) {
+        var item = fresh[i];
+        resources.push({
+          name: item.name, entryType: 'resource', startTime: item.startTime, duration: item.responseEnd - item.startTime,
+          initiatorType: item.initiatorType, nextHopProtocol: item.nextHopProtocol, fetchStart: item.startTime,
+          responseEnd: item.responseEnd, transferSize: item.size, encodedBodySize: item.size, decodedBodySize: item.size
+        });
+      }
+    }
+    // Every entry ordered by startTime; equal times keep their insertion order.
+    function listing() {
+      collect();
+      var ordered = entries.concat(resources).map(function (entry, index) { return { entry: entry, index: index }; });
+      ordered.sort(function (a, b) { return (a.entry.startTime - b.entry.startTime) || (a.index - b.index); });
+      return ordered.map(function (item) { return item.entry; });
+    }
     g.performance = {
       timeOrigin: __chuzzTimeOrigin(), now: __chuzzMonotonicNow,
       mark: function (name, options) { return add({ name: String(name), entryType: 'mark', startTime: options && options.startTime !== undefined ? Number(options.startTime) : __chuzzMonotonicNow(), duration: 0, detail: options && options.detail !== undefined ? options.detail : null }); },
@@ -1300,9 +1323,14 @@ const SCHEDULING: &str = r#"(function (g) {
         var from = start === undefined ? 0 : point(start); var to = end === undefined ? __chuzzMonotonicNow() : point(end);
         return add({ name: String(name), entryType: 'measure', startTime: from, duration: to - from, detail: detail });
       },
-      getEntries: function () { return entries.slice(); },
-      getEntriesByType: function (type) { return entries.filter(function (entry) { return entry.entryType === type; }); },
-      getEntriesByName: function (name, type) { return entries.filter(function (entry) { return entry.name === name && (type === undefined || entry.entryType === type); }); },
+      getEntries: function () { return listing(); },
+      getEntriesByType: function (type) { return listing().filter(function (entry) { return entry.entryType === type; }); },
+      getEntriesByName: function (name, type) { return listing().filter(function (entry) { return entry.name === name && (type === undefined || entry.entryType === type); }); },
+      clearResourceTimings: function () { collect(); resources = []; },
+      setResourceTimingBufferSize: function (size) {
+        if (arguments.length === 0) { throw new TypeError('setResourceTimingBufferSize requires a size'); }
+        resourceLimit = Math.min(Number(size) >>> 0, 65536);
+      },
       clearMarks: function (name) { entries = entries.filter(function (entry) { return entry.entryType !== 'mark' || (name !== undefined && entry.name !== String(name)); }); },
       clearMeasures: function (name) { entries = entries.filter(function (entry) { return entry.entryType !== 'measure' || (name !== undefined && entry.name !== String(name)); }); }
     };
@@ -1350,7 +1378,7 @@ const SCHEDULING: &str = r#"(function (g) {
       try {
         var resolved = new URL(String(url), location.href).href;
         var body = data == null ? null : typeof data === 'string' ? __chuzzEncodeUtf8(data) : __chuzzCopyBytes(data._bytes || data);
-        __chuzzNetAsync({ url: resolved, method: 'POST', headers: [], body: body, credentials: 'include' }, function () {});
+        __chuzzNetAsync({ url: resolved, method: 'POST', headers: [], body: body, credentials: 'include', initiator: 'beacon' }, function () {});
         return true;
       } catch (error) { return false; }
     };

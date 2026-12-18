@@ -255,7 +255,21 @@ impl ChuzzPageRuntimeHost {
             config.deadline,
             config.signal.clone(),
             Arc::clone(&config.lifetime),
-        ))
+        )
+        .with_timings(config.wake.clone()))
+    }
+
+    /// Completed network loads since the last call, for the page's Resource Timing buffer.
+    #[cfg(feature = "ekojit")]
+    pub(crate) fn take_resource_records(
+        &self,
+    ) -> Result<Vec<crate::net_bridge::ResourceRecord>, HostError> {
+        self.ensure_live()?;
+        let config = self
+            .config
+            .as_ref()
+            .ok_or_else(|| HostError::new("InvalidStateError", "page host has no configuration"))?;
+        Ok(config.wake.take_resources())
     }
 
     /// The exact base URL supplied to the native hosts during installation.

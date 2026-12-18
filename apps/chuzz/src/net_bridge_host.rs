@@ -145,6 +145,15 @@ fn parse_request(value: &HostValue) -> Result<super::NetRequest, HostError> {
         body: parse_body(fields.get("body"))?,
         credentials: field_string(fields, "credentials", Some("same-origin"))?,
         no_cors_destination: None,
+        initiator: match fields.get("initiator") {
+            Some(value) => match strict_string(value, "initiator")?.as_str() {
+                "fetch" => Some("fetch"),
+                "xmlhttprequest" => Some("xmlhttprequest"),
+                "beacon" => Some("beacon"),
+                _ => None,
+            },
+            None => None,
+        },
     })
 }
 
@@ -350,10 +359,11 @@ fn install_async(
         config.signal.clone(),
         Arc::clone(&config.lifetime),
     );
+    // Workers keep their own timeline, so only the page records Resource Timing.
     let network = if http_only {
         network.http_only()
     } else {
-        network
+        network.with_timings(config.wake.clone())
     };
     let completions = Arc::new(Mutex::new(Vec::new()));
     host.set_state(

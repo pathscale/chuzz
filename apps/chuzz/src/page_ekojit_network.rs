@@ -354,7 +354,7 @@ const SOURCE: &str = r#"(function (g, workerBase) {
           }
         }
         var request;
-        try { request = requestRecord(input, init); }
+        try { request = requestRecord(input, init); request.initiator = 'fetch'; }
         catch (error) { settled = true; cleanup(); reject(error); return; }
         // Request getters can synchronously abort while normalization runs.
         if (settled) return;
@@ -398,7 +398,7 @@ const SOURCE: &str = r#"(function (g, workerBase) {
     if (this.readyState !== 1 || this._sent) throw new TypeError('XHR is not opened or is already sending');
     var sequence = this._sequence, generation = ++this._send_generation, async = this._async;
     this._sent = true;
-    var request = { url: this._url, method: this._method, headers: [], body: body == null ? null : bytesOf(body), credentials: this.withCredentials ? 'include' : 'same-origin' };
+    var request = { url: this._url, method: this._method, headers: [], body: body == null ? null : bytesOf(body), credentials: this.withCredentials ? 'include' : 'same-origin', initiator: 'xmlhttprequest' };
     this._headers.forEach(function (value, name) { request.headers.push([name, value]); });
     function sameSend() { return self._sequence === sequence && self._send_generation === generation; }
     function active() { return sameSend() && self._sent; }

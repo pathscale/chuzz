@@ -3,9 +3,10 @@
 #[path = "net_bridge_host.rs"]
 pub mod native_host;
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::task::Waker;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use blitz_traits::net::{Credentials, Url};
 use blitz_traits::platform::http::{HeaderName, HeaderValue, Method};
@@ -17,11 +18,29 @@ use crate::document_loader::NetProvider;
 
 const MAX_FETCH_REDIRECTS: usize = 20;
 
+/// One completed page network load, kept until the page's Resource Timing
+/// buffer collects it. Carries no cookies, headers or request bodies.
+#[cfg_attr(not(feature = "ekojit"), allow(dead_code))]
+pub(crate) struct ResourceRecord {
+    /// Final URL of the load.
+    pub(crate) name: String,
+    pub(crate) initiator: &'static str,
+    pub(crate) start: Instant,
+    pub(crate) end: Instant,
+    /// Body bytes, or 0 for a cross-origin load without Timing-Allow-Origin.
+    pub(crate) body_bytes: u64,
+}
+
+/// Loads completed but not yet collected by the page. Further loads are dropped
+/// while the queue is full, like a full resource timing buffer.
+const PENDING_RESOURCE_LIMIT: usize = 1024;
+
 #[derive(Default)]
 struct WakeState {
     waker: Option<Waker>,
     shell: Option<Arc<dyn ShellProvider>>,
     retired: bool,
+    resources: VecDeque<ResourceRecord>,
 }
 
 /// Publish results before waking the document. Never hold a queue lock while
@@ -35,6 +54,7 @@ impl PageWake {
             waker: None,
             shell: Some(shell),
             retired: false,
+            resources: VecDeque::new(),
         })))
     }
 
@@ -43,6 +63,21 @@ impl PageWake {
         state.retired = true;
         state.waker.take();
         state.shell.take();
+        state.resources.clear();
+    }
+
+    pub(crate) fn record_resource(&self, record: ResourceRecord) {
+        let mut state = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        if !state.retired && state.resources.len() < PENDING_RESOURCE_LIMIT {
+            state.resources.push_back(record);
+        }
+    }
+
+    /// Completed loads since the last call, oldest first.
+    #[cfg(feature = "ekojit")]
+    pub(crate) fn take_resources(&self) -> Vec<ResourceRecord> {
+        let mut state = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        state.resources.drain(..).collect()
     }
 
     pub fn bind(&self, waker: Option<&Waker>) {
@@ -89,6 +124,22 @@ pub struct NetRequest {
     /// and keep CORS.
     #[serde(skip)]
     pub no_cors_destination: Option<&'static str>,
+    /// Resource Timing initiatorType named by the caller; when unset it is
+    /// derived from the fetch destination.
+    #[serde(skip)]
+    pub initiator: Option<&'static str>,
+}
+
+impl NetRequest {
+    fn initiator_type(&self) -> &'static str {
+        match (self.initiator, self.no_cors_destination) {
+            (Some(kind), _) => kind,
+            (None, Some("script")) => "script",
+            (None, Some("style")) => "link",
+            (None, Some("image")) => "img",
+            _ => "other",
+        }
+    }
 }
 
 fn get_method() -> String {
@@ -150,6 +201,8 @@ pub(crate) struct NetworkHost {
     signal: blitz_traits::net::AbortSignal,
     lifetime: Arc<blitz_dom::release::Teardown>,
     allow_data: bool,
+    /// The document's resource timing queue; unset for workers.
+    timings: Option<PageWake>,
 }
 
 impl NetworkHost {
@@ -167,11 +220,18 @@ impl NetworkHost {
             signal,
             lifetime,
             allow_data: true,
+            timings: None,
         }
     }
 
     pub(super) fn http_only(mut self) -> Self {
         self.allow_data = false;
+        self
+    }
+
+    /// Record each completed load into this document's Resource Timing queue.
+    pub(crate) fn with_timings(mut self, wake: PageWake) -> Self {
+        self.timings = Some(wake);
         self
     }
 
@@ -341,6 +401,8 @@ impl NetworkHost {
     }
 
     async fn perform_inner(&self, request: NetRequest) -> Result<NetReply, String> {
+        let started = Instant::now();
+        let initiator = request.initiator_type();
         let mut url = Url::options()
             .base_url(self.base.as_ref())
             .parse(&request.url)
@@ -531,6 +593,12 @@ impl NetworkHost {
             }
             wire = next;
         };
+        let responded = Instant::now();
+        // Sizes of a cross-origin load are hidden unless it opts in.
+        let sizes_visible = document_origin.as_ref() == Some(&response.url.origin())
+            || header_tokens(&response, "timing-allow-origin")
+                .iter()
+                .any(|value| value == "*" || value.eq_ignore_ascii_case(&origin));
         let exposed = header_tokens(&response, "access-control-expose-headers");
         let headers = response
             .headers
@@ -555,6 +623,17 @@ impl NetworkHost {
             .filter_map(|(name, value)| value.to_str().ok().map(|value| (name.as_str(), value)))
             .collect::<Vec<_>>();
         let bytes = Vec::from(response.body);
+        if let Some(wake) = &self.timings
+            && matches!(response.url.scheme(), "http" | "https")
+        {
+            wake.record_resource(ResourceRecord {
+                name: response.url.to_string(),
+                initiator,
+                start: started,
+                end: responded,
+                body_bytes: if sizes_visible { bytes.len() as u64 } else { 0 },
+            });
+        }
         Ok(NetReply {
             status: response.status.as_u16(),
             status_text: response.status.canonical_reason().unwrap_or("").to_owned(),
@@ -741,6 +820,7 @@ mod redirect_regression {
                 body: Some(BODY.to_vec()),
                 credentials: "omit".to_owned(),
                 no_cors_destination: None,
+                initiator: None,
             }))
         };
         let probe = ("x-probe", "present");
