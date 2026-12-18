@@ -28,7 +28,7 @@ pub enum Command {
     Status { output: OutputMode },
     Ask(AskCommand),
     New { output: OutputMode },
-    Logout { output: OutputMode },
+    Logout { output: OutputMode, keep_data: bool },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -58,7 +58,7 @@ pub fn usage_text() -> String {
         "  status [--json]",
         "  ask [--file <PATH>] [--json] [--stream] [PROMPT]",
         "  new [--json]",
-        "  logout [--json]",
+        "  logout [--json] [--keep-data]   (default: stop host, remove cookies and site storage)",
         "",
         "Global options:",
         "  --profile <DIR>        Override profile directory (must remain short enough for Unix socket path)",
@@ -192,8 +192,15 @@ where
             }
         }
         "logout" => {
+            // --keep-data is logout-only; strip it before the shared flag parser.
+            let keep_data = tail.iter().any(|arg| arg == "--keep-data");
+            let shared_tail: Vec<String> = tail
+                .iter()
+                .filter(|arg| arg.as_str() != "--keep-data")
+                .cloned()
+                .collect();
             if parse_simple_flags(
-                tail,
+                &shared_tail,
                 &mut profile_override,
                 &mut headless_bin,
                 &mut timeout_ms,
@@ -203,6 +210,7 @@ where
             }
             Command::Logout {
                 output: tail_output,
+                keep_data,
             }
         }
         "ask" => match parse_ask_flags(

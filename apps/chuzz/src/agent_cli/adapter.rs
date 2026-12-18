@@ -7,6 +7,11 @@ pub struct SiteAdapter {
     pub url: &'static str,
     pub signed_out_hosts: &'static [&'static str],
     pub sign_in_selectors: &'static [&'static str],
+    /// Selectors for a signed-in account control (positive evidence).
+    pub account_selectors: &'static [&'static str],
+    /// An aria-label containing one of these, followed by ':', '(' or '-' and a
+    /// non-empty name or email, counts as account evidence.
+    pub account_label_prefixes: &'static [&'static str],
     pub editor_selectors: &'static [&'static str],
     pub send_selectors: &'static [&'static str],
     pub response_selectors: &'static [&'static str],
@@ -22,6 +27,8 @@ pub static GEMINI_ADAPTER: SiteAdapter = SiteAdapter {
         "button[aria-label*='Sign in' i]",
         "a[href*='accounts.google.com/ServiceLogin']",
     ],
+    account_selectors: &["a[href*='accounts.google.com/SignOutOptions']"],
+    account_label_prefixes: &["Google Account"],
     editor_selectors: &[
         "div[role='textbox'][aria-label*='prompt' i]",
         "div[role='textbox'][aria-label*='Gemini' i]",

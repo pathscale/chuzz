@@ -61,6 +61,43 @@ struct PageProbe {
     matched_send_selector: Option<String>,
     matched_busy_selector: Option<String>,
     matched_sign_in_selector: Option<String>,
+    #[serde(default)]
+    matched_account_evidence: Option<String>,
+}
+
+/// Sign-in state from positive evidence only. `Unknown` is never treated as
+/// signed in.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AuthState {
+    SignedIn,
+    SignedOut,
+    Unknown,
+}
+
+impl AuthState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::SignedIn => "signed_in",
+            Self::SignedOut => "signed_out",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AuthStatus {
+    state: AuthState,
+    reason: String,
+}
+
+impl AuthStatus {
+    fn new(state: AuthState, reason: impl Into<String>) -> Self {
+        Self {
+            state,
+            reason: reason.into(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -73,6 +110,8 @@ struct StatusReport {
     pid: u32,
     reattached: bool,
     signed_in: bool,
+    auth_state: AuthState,
+    auth_reason: String,
     title: String,
     href: String,
     ready_state: String,
@@ -81,6 +120,19 @@ struct StatusReport {
     matched_send_selector: Option<String>,
     matched_busy_selector: Option<String>,
     matched_sign_in_selector: Option<String>,
+    matched_account_evidence: Option<String>,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LogoutReport {
+    site: String,
+    action: &'static str,
+    profile_dir: String,
+    stopped_previous_host: bool,
+    kept_data: bool,
+    removed: Vec<session::RemovedEntry>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -180,18 +232,17 @@ async fn run_command(
         session::resolve_profile_dir(adapter.name, invocation.profile_override.as_deref())?;
 
     match &invocation.command {
-        Command::Logout { output } => {
-            let stopped = session::logout_session(&profile_dir)?;
-            let report = ActionReport {
+        Command::Logout { output, keep_data } => {
+            let outcome = session::logout_session(&profile_dir, *keep_data)?;
+            let report = LogoutReport {
                 site: adapter.name.to_owned(),
                 action: "logout",
                 profile_dir: profile_dir.display().to_string(),
-                descriptor_path: None,
-                pid: None,
-                href: None,
-                stopped_previous_host: stopped,
+                stopped_previous_host: outcome.stopped,
+                kept_data: *keep_data,
+                removed: outcome.removed,
             };
-            print_action_report(*output, &report)?;
+            print_logout_report(*output, &report)?;
             Ok(EXIT_OK)
         }
         Command::Status { output } => {
@@ -205,7 +256,8 @@ async fn run_command(
             .await?;
             session::wait_for_idle(&mut attached.client, invocation.timeout).await?;
             let probe = probe_page(&mut attached.client, adapter, invocation.timeout).await?;
-            let signed_in = classify_signed_in(adapter, &probe);
+            let auth = classify_auth(adapter, &probe);
+            let signed_in = auth.state == AuthState::SignedIn;
             let report = StatusReport {
                 site: adapter.name.to_owned(),
                 adapter_url: adapter.url.to_owned(),
@@ -214,6 +266,8 @@ async fn run_command(
                 pid: attached.record.pid,
                 reattached: attached.reattached,
                 signed_in,
+                auth_state: auth.state,
+                auth_reason: auth.reason,
                 title: probe.title,
                 href: probe.href,
                 ready_state: probe.ready_state,
@@ -222,6 +276,7 @@ async fn run_command(
                 matched_send_selector: probe.matched_send_selector,
                 matched_busy_selector: probe.matched_busy_selector,
                 matched_sign_in_selector: probe.matched_sign_in_selector,
+                matched_account_evidence: probe.matched_account_evidence,
             };
             print_status_report(*output, &report)?;
             if signed_in {
@@ -241,7 +296,8 @@ async fn run_command(
             .await?;
             session::wait_for_idle(&mut attached.client, invocation.timeout).await?;
             let probe = probe_page(&mut attached.client, adapter, invocation.timeout).await?;
-            let signed_in = classify_signed_in(adapter, &probe);
+            let auth = classify_auth(adapter, &probe);
+            let signed_in = auth.state == AuthState::SignedIn;
             let report = StatusReport {
                 site: adapter.name.to_owned(),
                 adapter_url: adapter.url.to_owned(),
@@ -250,6 +306,8 @@ async fn run_command(
                 pid: attached.record.pid,
                 reattached: attached.reattached,
                 signed_in,
+                auth_state: auth.state,
+                auth_reason: auth.reason,
                 title: probe.title,
                 href: probe.href,
                 ready_state: probe.ready_state,
@@ -258,15 +316,18 @@ async fn run_command(
                 matched_send_selector: probe.matched_send_selector,
                 matched_busy_selector: probe.matched_busy_selector,
                 matched_sign_in_selector: probe.matched_sign_in_selector,
+                matched_account_evidence: probe.matched_account_evidence,
             };
             print_status_report(*output, &report)?;
             if signed_in {
                 Ok(EXIT_OK)
             } else {
                 eprintln!(
-                    "chuzz-agent: profile {} is not signed in at {}; authenticate in chuzz-gui with CHUZZ_PROFILE_DIR={} and CHUZZ_CACHE_DIR={} or drive the sign-in flow over descriptor {}",
+                    "chuzz-agent: profile {} is {} at {} ({}); authenticate in chuzz-gui with CHUZZ_PROFILE_DIR={} and CHUZZ_CACHE_DIR={} or drive the sign-in flow over descriptor {}",
                     profile_dir.display(),
+                    report.auth_state.as_str(),
                     report.href,
+                    report.auth_reason,
                     profile_dir.display(),
                     profile_dir.display(),
                     attached.record.descriptor_path
@@ -367,6 +428,10 @@ async fn probe_page(
         .map_err(|error| CliError::runtime(format!("encoding busy selectors: {error}")))?;
     let sign_in_json = serde_json::to_string(adapter.sign_in_selectors)
         .map_err(|error| CliError::runtime(format!("encoding sign-in selectors: {error}")))?;
+    let account_json = serde_json::to_string(adapter.account_selectors)
+        .map_err(|error| CliError::runtime(format!("encoding account selectors: {error}")))?;
+    let prefixes_json = serde_json::to_string(adapter.account_label_prefixes)
+        .map_err(|error| CliError::runtime(format!("encoding account label prefixes: {error}")))?;
 
     let script = format!(
         "(function() {{\
@@ -378,10 +443,50 @@ async fn probe_page(
                 }}\
                 return null;\
             }}\
+            function visible(el, dflt) {{\
+                try {{\
+                    for (var n = el; n && n.nodeType === 1; n = n.parentElement) {{\
+                        if (n.hidden || n.getAttribute('aria-hidden') === 'true') return false;\
+                        if (typeof getComputedStyle === 'function') {{\
+                            var s = getComputedStyle(n);\
+                            if (s && (s.display === 'none' || s.visibility === 'hidden')) return false;\
+                        }}\
+                    }}\
+                    return true;\
+                }} catch (_e) {{ return dflt; }}\
+            }}\
+            function firstVisible(list, dflt) {{\
+                for (var i = 0; i < list.length; i++) {{\
+                    try {{\
+                        var found = document.querySelectorAll(list[i]);\
+                        for (var j = 0; j < found.length; j++) {{\
+                            if (visible(found[j], dflt)) return list[i];\
+                        }}\
+                    }} catch (_e) {{}}\
+                }}\
+                return null;\
+            }}\
+            function accountEvidence(selectors, prefixes) {{\
+                var sel = firstVisible(selectors, false);\
+                if (sel !== null) return sel;\
+                var labelled = document.querySelectorAll('[aria-label]');\
+                for (var i = 0; i < labelled.length; i++) {{\
+                    var label = String(labelled[i].getAttribute('aria-label') || '');\
+                    var lower = label.toLowerCase();\
+                    for (var k = 0; k < prefixes.length; k++) {{\
+                        var at = lower.indexOf(String(prefixes[k]).toLowerCase());\
+                        if (at < 0) continue;\
+                        var rest = label.slice(at + prefixes[k].length).trim();\
+                        if (rest.length > 1 && ':(-'.indexOf(rest.charAt(0)) >= 0 && rest.slice(1).trim().length > 0 && visible(labelled[i], false)) return 'aria-label:' + prefixes[k];\
+                    }}\
+                }}\
+                return null;\
+            }}\
             var editor = firstMatch({editors_json});\
             var send = firstMatch({sends_json});\
             var busy = firstMatch({busy_json});\
-            var signIn = firstMatch({sign_in_json});\
+            var signIn = firstVisible({sign_in_json}, true);\
+            var account = accountEvidence({account_json}, {prefixes_json});\
             return {{\
                 title: String(document.title || ''),\
                 href: String(location.href || ''),\
@@ -390,7 +495,8 @@ async fn probe_page(
                 matchedEditorSelector: editor,\
                 matchedSendSelector: send,\
                 matchedBusySelector: busy,\
-                matchedSignInSelector: signIn\
+                matchedSignInSelector: signIn,\
+                matchedAccountEvidence: account\
             }};\
         }})()"
     );
@@ -400,23 +506,63 @@ async fn probe_page(
         .map_err(|error| CliError::runtime(format!("decoding page status probe: {error}")))
 }
 
+/// True only for positive evidence of a signed-in session. Unknown is not
+/// signed in.
 fn classify_signed_in(adapter: &SiteAdapter, probe: &PageProbe) -> bool {
-    if let Ok(parsed) = url::Url::parse(&probe.href)
-        && let Some(host) = parsed.host_str()
-        && adapter
-            .signed_out_hosts
-            .iter()
-            .any(|candidate| host.eq_ignore_ascii_case(candidate))
+    classify_auth(adapter, probe).state == AuthState::SignedIn
+}
+
+/// Signed in only when the page is on the adapter's own host, shows account
+/// evidence and has no visible sign-in control. The prompt editor says nothing
+/// about auth: signed-out users see it too.
+fn classify_auth(adapter: &SiteAdapter, probe: &PageProbe) -> AuthStatus {
+    let page_host = url::Url::parse(&probe.href)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase));
+    let Some(page_host) = page_host else {
+        return AuthStatus::new(AuthState::Unknown, "page has no host in its URL");
+    };
+    if adapter
+        .signed_out_hosts
+        .iter()
+        .any(|candidate| page_host.eq_ignore_ascii_case(candidate))
     {
-        return false;
+        return AuthStatus::new(
+            AuthState::SignedOut,
+            format!("page is on sign-in host {page_host}"),
+        );
     }
-    if probe.editor_present && probe.matched_sign_in_selector.is_none() {
-        return true;
+    let home_host = url::Url::parse(adapter.url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase));
+    if home_host.as_deref() != Some(page_host.as_str()) {
+        return AuthStatus::new(
+            AuthState::Unknown,
+            format!(
+                "page host {page_host} is not {}",
+                home_host.as_deref().unwrap_or("the site host")
+            ),
+        );
     }
-    if probe.matched_sign_in_selector.is_some() {
-        return false;
+    if let Some(selector) = &probe.matched_sign_in_selector {
+        return AuthStatus::new(
+            AuthState::SignedOut,
+            format!("visible sign-in control matched {selector}"),
+        );
     }
-    probe.editor_present
+    if let Some(evidence) = &probe.matched_account_evidence {
+        return AuthStatus::new(
+            AuthState::SignedIn,
+            format!("account control present ({evidence}) and no visible sign-in control"),
+        );
+    }
+    AuthStatus::new(
+        AuthState::Unknown,
+        format!(
+            "no visible sign-in control and no account evidence (prompt editor present: {})",
+            probe.editor_present
+        ),
+    )
 }
 
 fn print_status_report(mode: OutputMode, report: &StatusReport) -> Result<(), CliError> {
@@ -446,7 +592,36 @@ fn print_status_report(mode: OutputMode, report: &StatusReport) -> Result<(), Cl
             if let Some(selector) = &report.matched_editor_selector {
                 println!("editor_selector: {selector}");
             }
+            println!("auth: {}", report.auth_state.as_str());
+            println!("auth_reason: {}", report.auth_reason);
             println!("signed_in: {}", report.signed_in);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn print_logout_report(mode: OutputMode, report: &LogoutReport) -> Result<(), CliError> {
+    match mode {
+        OutputMode::Json => {
+            let line = serde_json::to_string_pretty(report)
+                .map_err(|error| CliError::runtime(format!("serializing report JSON: {error}")))?;
+            println!("{line}");
+        }
+        OutputMode::Text => {
+            println!("site: {}", report.site);
+            println!("action: logout");
+            println!("profile: {}", report.profile_dir);
+            println!("stopped_host: {}", report.stopped_previous_host);
+            if report.kept_data {
+                println!("removed: nothing (--keep-data); cookies and site storage kept");
+            } else if report.removed.is_empty() {
+                println!("removed: nothing (no cookies or site storage found)");
+            } else {
+                for entry in &report.removed {
+                    println!("removed: {} ({} files)", entry.path, entry.files);
+                }
+            }
         }
     }
     Ok(())

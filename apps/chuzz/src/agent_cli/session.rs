@@ -105,12 +105,17 @@ fn default_profile_root() -> Result<PathBuf, CliError> {
     }
 }
 
+/// Create the profile directory if it is missing (mode 0700, made by this
+/// client), otherwise validate it as is. An existing directory is never
+/// chmod-ed: a wrong owner, a symlink or a wide mode is refused.
 fn ensure_private_profile_dir(target: &Path) -> Result<(), CliError> {
     if let Some(parent) = target.parent()
         && !parent.as_os_str().is_empty()
         && !parent.exists()
     {
-        fs::create_dir_all(parent).map_err(|error| {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(parent).map_err(|error| {
             CliError::runtime(format!(
                 "creating profile parent directory {}: {error}",
                 parent.display()
@@ -118,37 +123,25 @@ fn ensure_private_profile_dir(target: &Path) -> Result<(), CliError> {
         })?;
     }
 
-    if let Ok(meta) = fs::symlink_metadata(target) {
-        if meta.file_type().is_symlink() {
+    // create() fails with AlreadyExists for an existing entry (including a
+    // symlink), so there is no check-then-create race. Validate in that case.
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    match builder.create(target) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
             return Err(CliError::runtime(format!(
-                "refusing symlinked profile directory {}",
-                target.display()
-            )));
-        }
-        if !meta.is_dir() {
-            return Err(CliError::runtime(format!(
-                "profile path {} exists and is not a directory",
-                target.display()
-            )));
-        }
-    } else {
-        let mut builder = fs::DirBuilder::new();
-        builder.mode(0o700);
-        builder.create(target).map_err(|error| {
-            CliError::runtime(format!(
                 "creating profile directory {}: {error}",
                 target.display()
-            ))
-        })?;
+            )));
+        }
     }
-
-    fs::set_permissions(target, fs::Permissions::from_mode(0o700)).map_err(|error| {
-        CliError::runtime(format!(
-            "setting 0700 permissions on profile directory {}: {error}",
-            target.display()
-        ))
-    })?;
     verify_private_directory(target)
+}
+
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
 }
 
 fn verify_private_directory(path: &Path) -> Result<(), CliError> {
@@ -159,24 +152,31 @@ fn verify_private_directory(path: &Path) -> Result<(), CliError> {
         ))
     })?;
     let euid = unsafe { libc::geteuid() };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if meta.file_type().is_symlink() {
         return Err(CliError::runtime(format!(
-            "profile path {} must be a real directory, not a symlink",
+            "refusing symlinked profile directory {}",
+            path.display()
+        )));
+    }
+    if !meta.is_dir() {
+        return Err(CliError::runtime(format!(
+            "profile path {} exists and is not a directory",
             path.display()
         )));
     }
     if meta.uid() != euid {
         return Err(CliError::runtime(format!(
-            "profile directory {} is owned by uid {}, expected effective uid {euid}",
+            "profile directory {} is owned by uid {}, expected effective uid {euid}; refusing to use it",
             path.display(),
             meta.uid()
         )));
     }
     if meta.mode() & 0o077 != 0 {
         return Err(CliError::runtime(format!(
-            "profile directory {} must have mode 0700 (found {:04o})",
+            "profile directory {} has mode {:04o}, wider than 0700; refusing to change it. Review it, then run: chmod 700 {}",
             path.display(),
-            meta.mode() & 0o777
+            meta.mode() & 0o777,
+            shell_quote(path)
         )));
     }
     Ok(())
@@ -479,8 +479,28 @@ fn classify_client_error(operation: &str, detail: &str) -> CliError {
     }
 }
 
-pub fn logout_session(profile_dir: &Path) -> Result<bool, CliError> {
+/// Profile entries that hold the signed-in state: the cookie jar and the
+/// persisted site (local) storage.
+const LOGOUT_DATA_ENTRIES: [&str; 2] = ["cookies", "local-storage.json"];
+const LOGOUT_EXIT_WAIT: Duration = Duration::from_secs(5);
+
+/// One entry removed by logout: its path and how many files it held.
+#[derive(Clone, Debug, Serialize)]
+pub struct RemovedEntry {
+    pub path: String,
+    pub files: u64,
+}
+
+pub struct LogoutOutcome {
+    pub stopped: bool,
+    pub removed: Vec<RemovedEntry>,
+}
+
+/// Stop the host. Unless `keep_data`, also remove the cookie jar and site
+/// storage so the profile is really signed out.
+pub fn logout_session(profile_dir: &Path, keep_data: bool) -> Result<LogoutOutcome, CliError> {
     let mut stopped = false;
+    let mut signalled_pid: Option<i32> = None;
     if let Some(record) = read_session_record(profile_dir)? {
         let descriptor_matches = discover(Some(&record.descriptor_path))
             .ok()
@@ -493,6 +513,7 @@ pub fn logout_session(profile_dir: &Path) -> Result<bool, CliError> {
             let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
             if rc == 0 {
                 stopped = true;
+                signalled_pid = Some(pid);
             }
         }
         let _ = fs::remove_file(&record.descriptor_path);
@@ -500,25 +521,93 @@ pub fn logout_session(profile_dir: &Path) -> Result<bool, CliError> {
         let _ = fs::remove_file(sock);
     }
     remove_session_record(profile_dir)?;
-    let cookies_dir = profile_dir.join("cookies");
-    if cookies_dir.exists() {
-        fs::remove_dir_all(&cookies_dir).map_err(|error| {
-            CliError::runtime(format!(
-                "removing cookie store {}: {error}",
-                cookies_dir.display()
-            ))
-        })?;
+    let mut removed = Vec::new();
+    if keep_data {
+        return Ok(LogoutOutcome { stopped, removed });
     }
-    let local_storage_file = profile_dir.join("local-storage.json");
-    if local_storage_file.exists() {
-        fs::remove_file(&local_storage_file).map_err(|error| {
-            CliError::runtime(format!(
-                "removing localStorage {}: {error}",
-                local_storage_file.display()
-            ))
-        })?;
+    // The host rewrites cookies as they change, so it must be gone before the
+    // data is removed or the session could be written back.
+    if let Some(pid) = signalled_pid
+        && !wait_for_exit(pid, LOGOUT_EXIT_WAIT)
+    {
+        return Err(CliError::runtime(format!(
+            "chuzz-headless pid {pid} did not exit within {} s after SIGTERM; cookies and site storage were not removed. Stop it and run logout again, or use --keep-data",
+            LOGOUT_EXIT_WAIT.as_secs()
+        )));
     }
-    Ok(stopped)
+    for name in LOGOUT_DATA_ENTRIES {
+        let path = profile_dir.join(name);
+        if let Some(item) = remove_profile_entry(&path)? {
+            removed.push(item);
+        }
+    }
+    Ok(LogoutOutcome { stopped, removed })
+}
+
+/// Remove one profile entry (file or directory tree) and report its path and
+/// the number of files it held. Symlinks are refused, contents never read.
+fn remove_profile_entry(path: &Path) -> Result<Option<RemovedEntry>, CliError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(CliError::runtime(format!(
+                "inspecting {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(CliError::runtime(format!(
+            "refusing to remove symlinked profile entry {}",
+            path.display()
+        )));
+    }
+    let (files, result) = if meta.is_dir() {
+        (count_files(path), fs::remove_dir_all(path))
+    } else {
+        (1, fs::remove_file(path))
+    };
+    result.map_err(|error| CliError::runtime(format!("removing {}: {error}", path.display())))?;
+    Ok(Some(RemovedEntry {
+        path: path.display().to_string(),
+        files,
+    }))
+}
+
+fn count_files(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0;
+    for entry in entries.flatten() {
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => total += count_files(&entry.path()),
+            Ok(_) => total += 1,
+            Err(_) => {}
+        }
+    }
+    total
+}
+
+fn wait_for_exit(pid: i32, limit: Duration) -> bool {
+    let step = Duration::from_millis(50);
+    let mut waited = Duration::ZERO;
+    while waited < limit {
+        if pid_gone(pid) {
+            return true;
+        }
+        std::thread::sleep(step);
+        waited += step;
+    }
+    pid_gone(pid)
+}
+
+fn pid_gone(pid: i32) -> bool {
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return false;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
 }
 
 fn resolve_headless_binary(explicit: Option<&Path>) -> Result<PathBuf, CliError> {
