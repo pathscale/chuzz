@@ -8,7 +8,7 @@
 
 use super::adapter::SiteAdapter;
 use super::args::{AskCommand, CliInvocation, OutputMode};
-use super::{AuthState, CliError, EXIT_NOT_SIGNED_IN, EXIT_OK, classify_auth, probe_page, session};
+use super::{AuthState, CliError, EXIT_NOT_SIGNED_IN, EXIT_OK, classify_auth, probe_settled, session};
 use blitz_control_protocol::client::Client;
 use blitz_control_protocol::{AgentAction, InputCommand, KeyPhase, Modifiers, SemanticNode};
 use serde::Deserialize;
@@ -306,7 +306,7 @@ pub(super) async fn run_ask(
     .await?;
     let client = &mut attached.client;
     session::wait_for_idle(client, timeout).await?;
-    let mut probe = probe_page(client, adapter, timeout).await?;
+    let mut probe = probe_settled(client, adapter, timeout).await?;
 
     // Precondition: on the site (or its sign-in host, which means signed out).
     let site_host = host_of(adapter.url).unwrap_or_default();
@@ -319,7 +319,7 @@ pub(super) async fn run_ask(
         eprintln!("chuzz-agent: page is not on {site_host}; loading {}", adapter.url);
         session::navigate(client, adapter.url, timeout).await?;
         session::wait_for_idle(client, timeout).await?;
-        probe = probe_page(client, adapter, timeout).await?;
+        probe = probe_settled(client, adapter, timeout).await?;
     }
     // Only positive evidence counts: signed out and unknown both stop here.
     let auth = classify_auth(adapter, &probe);
