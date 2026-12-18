@@ -495,12 +495,16 @@ pub(super) fn operation(operation: Operation) -> OperationGuard {
             .map_or(Duration::from_secs(60), |secs| {
                 Duration::from_secs(secs.max(60) * 2)
             }),
-        // CHUZZ_ACTIVATION_SECS (shared with the script runtime) lengthens this for heavy pages.
+        // Process-kill backstop only: it must never fire before the engine's own script budget
+        // (60 s, or CHUZZ_ACTIVATION_SECS, which terminates guest script gracefully). So it is
+        // twice that budget: 120 s by default, like a load.
         Operation::Poll(..) | Operation::Resolve | Operation::Action => {
             std::env::var("CHUZZ_ACTIVATION_SECS")
                 .ok()
                 .and_then(|secs| secs.parse::<u64>().ok())
-                .map_or(Duration::from_secs(15), Duration::from_secs)
+                .map_or(Duration::from_secs(120), |secs| {
+                    Duration::from_secs(secs.max(60) * 2)
+                })
         }
         Operation::Storage => Duration::from_secs(2),
         Operation::Request => Duration::from_secs(10),
@@ -527,6 +531,7 @@ pub(super) fn operation(operation: Operation) -> OperationGuard {
 
 async fn deadline(work: Arc<Deadline>) -> Arc<Deadline> {
     let arm_delay = work.poll_trace.as_ref().map(|trace| trace.start.elapsed());
+    let started = Instant::now();
     if nagoya::timeout(work.duration, work.done.raised())
         .await
         .is_err()
@@ -541,7 +546,11 @@ async fn deadline(work: Arc<Deadline>) -> Arc<Deadline> {
                     work.duration.as_millis(),
                 );
             } else {
-                eprintln!("chuzz: page-execution-deadline: Poll");
+                eprintln!(
+                    "chuzz: page-execution-deadline: Poll site={site} id={id} elapsed_ms={} budget_ms={}",
+                    started.elapsed().as_millis(),
+                    work.duration.as_millis(),
+                );
             }
         } else {
             eprintln!("chuzz: page-execution-deadline: {:?}", work.operation);
