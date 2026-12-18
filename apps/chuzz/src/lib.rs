@@ -110,6 +110,7 @@ mod page_ekojit_compat;
 mod page_ekojit_network;
 #[cfg(all(feature = "javascript", feature = "ekojit"))]
 mod page_ekojit_workers;
+pub(crate) mod init_scripts;
 #[cfg(all(feature = "javascript", feature = "ekojit"))]
 mod page_native_driver;
 #[cfg(all(feature = "javascript", any(not(feature = "ekojit"), feature = "v8")))]

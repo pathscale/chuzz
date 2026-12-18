@@ -586,6 +586,9 @@ impl Browser {
             });
             izumo::set_page_diagnostics_handler(|document, request| {
                 use blitz_control_protocol::{DebugResponse, DiagnosticsRequest};
+                if let Some(response) = crate::init_scripts::handle(&request) {
+                    return response;
+                }
                 if let DiagnosticsRequest::Evaluate { script } = request {
                     let result = if let Some(page) = (document as &mut dyn std::any::Any)
                         .downcast_mut::<crate::page_document::PageDocument>(

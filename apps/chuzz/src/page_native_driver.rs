@@ -42,6 +42,8 @@ pub(super) struct PageNativeDriver {
     poll_hooks: Vec<izumo::DocumentPollHook>,
     #[cfg(feature = "gui")]
     deferred_scripts: Vec<(Arc<str>, Arc<str>)>,
+    /// Whether the diagnostics init scripts have run in this document.
+    init_scripts_ran: bool,
 }
 
 struct PageScriptFetcher(crate::net_bridge::NetworkHost);
@@ -179,6 +181,7 @@ pub(super) fn default_page_runtime_factory(
         poll_hooks: Vec::new(),
         #[cfg(feature = "gui")]
         deferred_scripts: Vec::new(),
+        init_scripts_ran: false,
     }))
 }
 
@@ -636,6 +639,16 @@ impl PageRuntimeDriver for PageNativeDriver {
     }
 
     fn execute_scripts(&mut self) -> Result<(), String> {
+        // Diagnostics init scripts run once, before the document's first script. A failing
+        // one is reported like any page error and does not stop the page.
+        if !self.init_scripts_ran {
+            self.init_scripts_ran = true;
+            for (index, script) in crate::init_scripts::snapshot().iter().enumerate() {
+                if let Err(error) = self.evaluate(script, &format!("<init script {index}>")) {
+                    eprintln!("chuzz: init script {index} failed: {error}");
+                }
+            }
+        }
         TypedNativeGuest::execute_scripts(&mut self.document).map_err(|error| error.to_string())
     }
 
@@ -1057,6 +1070,9 @@ impl izumo::DocumentHost for PageDocumentHost {
         use blitz_control_protocol::{
             DebugResponse, DiagnosticsRequest, RevisionSet, SnapshotRequest,
         };
+        if let Some(response) = crate::init_scripts::handle(&request) {
+            return response;
+        }
         let Some(page) = page_mut(document) else {
             return host_error(
                 "unsupportedDocument",

@@ -2402,6 +2402,12 @@ fn serve_page(
                         Err(error) => DebugResponse::Error(error),
                     }
                 }
+                ControlBridgeRequest::Diagnostics(
+                    request @ (DiagnosticsRequest::AddInitScript { .. }
+                    | DiagnosticsRequest::ClearInitScripts),
+                ) if !policy.bot_child => {
+                    crate::init_scripts::handle(&request).unwrap_or(DebugResponse::Ack)
+                }
                 ControlBridgeRequest::Diagnostics(DiagnosticsRequest::Evaluate { script })
                     if !policy.bot_child =>
                 {
