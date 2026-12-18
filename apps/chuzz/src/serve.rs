@@ -2050,9 +2050,22 @@ fn serve_page(
         let wait = if document.has_pending_jobs() {
             Some(std::time::Duration::ZERO)
         } else {
-            document
+            let timer = document
                 .next_timer_deadline_ns()
-                .map(|due| std::time::Duration::from_nanos(due.saturating_sub(nagoya::now_ns())))
+                .map(|due| std::time::Duration::from_nanos(due.saturating_sub(nagoya::now_ns())));
+            // A CSS transition or animation boundary is a wake-up too: pages wait on
+            // transitionend (Google sign-in arms each step on it), and nothing else
+            // ticks the document while no request arrives. Waking at the exact
+            // boundary, not every frame, keeps idle spinners off the CPU.
+            let css = document.inner().next_css_event_time().map(|due| {
+                std::time::Duration::from_secs_f64(
+                    (due - animation_clock.elapsed().as_secs_f64()).max(0.0),
+                )
+            });
+            match (timer, css) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
         };
         let received = match queued_request.take() {
             Some(pair) => Ok(pair),
