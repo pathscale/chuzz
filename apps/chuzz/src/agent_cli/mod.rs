@@ -470,8 +470,10 @@ async fn probe_page(
                 }}\
                 return null;\
             }}\
+            /* Account controls count hidden too: Gemini's side-nav layout hides the top-bar\
+               account link with CSS, and a signed-out page has no account link at all. */\
             function accountEvidence(selectors, prefixes) {{\
-                var sel = firstVisible(selectors, false);\
+                var sel = firstMatch(selectors);\
                 if (sel !== null) return sel;\
                 var labelled = document.querySelectorAll('[aria-label]');\
                 for (var i = 0; i < labelled.length; i++) {{\
@@ -481,7 +483,7 @@ async fn probe_page(
                         var at = lower.indexOf(String(prefixes[k]).toLowerCase());\
                         if (at < 0) continue;\
                         var rest = label.slice(at + prefixes[k].length).trim();\
-                        if (rest.length > 1 && ':(-'.indexOf(rest.charAt(0)) >= 0 && rest.slice(1).trim().length > 0 && visible(labelled[i], false)) return 'aria-label:' + prefixes[k];\
+                        if (rest.length > 1 && ':(-'.indexOf(rest.charAt(0)) >= 0 && rest.slice(1).trim().length > 0) return 'aria-label:' + prefixes[k];\
                     }}\
                 }}\
                 return null;\

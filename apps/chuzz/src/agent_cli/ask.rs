@@ -24,6 +24,8 @@ const SEND_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const SEND_READY_WAIT: Duration = Duration::from_secs(5);
 /// How long a send may take to show any effect before the Enter fallback.
 const SEND_ACK_WAIT: Duration = Duration::from_secs(15);
+/// How long a freshly loaded app may take to render its mode toggles.
+const MODE_READY_WAIT: Duration = Duration::from_secs(10);
 /// Idle polls with an empty reply before giving up on extraction (10 s).
 const EMPTY_IDLE_POLLS: u32 = 20;
 /// Longest prompt typed one key at a time; longer ones go in chunks.
@@ -176,6 +178,29 @@ __HELPERS__
 // (only its busy state matters then).
 const STATE_JS: &str = r#"(function () {
 __HELPERS__
+  // A screen-reader live region (no box, no text) can keep aria-busy set
+  // after the reply is done; only a rendered or non-empty element is work.
+  function working(el) {
+    var r = el.getBoundingClientRect();
+    return (r.width > 0 && r.height > 0) || squeeze(el.textContent).length > 0;
+  }
+  // A body element can be an empty placeholder (Gemini Task mode keeps its
+  // reply outside the markdown container): use the first one with text.
+  function firstWithText(list, root) {
+    for (var i = 0; i < list.length; i++) {
+      var n = all(list[i], root);
+      for (var j = 0; j < n.length; j++) if (squeeze(textOf(n[j])).length) return n[j];
+    }
+    return null;
+  }
+  // The reply element's text without its screen-reader announcements, which
+  // repeat what is already shown.
+  function spokenless(el) {
+    var copy = el.cloneNode(true);
+    var live = all('[aria-live], [role="status"], [role="alert"], [role="log"]', copy);
+    for (var i = 0; i < live.length; i++) if (live[i] !== copy && live[i].parentNode) live[i].parentNode.removeChild(live[i]);
+    return squeeze(copy.textContent).length ? textOf(copy) : textOf(el);
+  }
   var base = __BASE__;
   var c = counts();
   var resp = null;
@@ -189,15 +214,15 @@ __HELPERS__
   for (var j = 0; j < S.busy.length && !busy; j++) busy = all(S.busy[j]).length > 0;
   if (resp) {
     for (var k = 0; k < S.responseBusy.length && !busy; k++) {
-      busy = all(S.responseBusy[k], resp).length > 0;
-      if (!busy) { try { busy = resp.matches(S.responseBusy[k]); } catch (_e) {} }
+      busy = all(S.responseBusy[k], resp).some(working);
+      if (!busy) { try { busy = resp.matches(S.responseBusy[k]) && working(resp); } catch (_e) {} }
     }
   }
   return {
     counts: c,
     fresh: fresh,
     busy: busy,
-    text: fresh ? textOf(first(S.responseText, resp) || resp) : '',
+    text: fresh ? (textOf(firstWithText(S.responseText, resp)) || spokenless(resp)) : '',
     editorChars: squeeze(textOf(editor())).length,
     href: String(location.href || '')
   };
@@ -704,10 +729,16 @@ async fn select_mode(
             adapter.mode_names.join(", ")
         )));
     };
-    let snapshot = session::inspect(client, timeout).await?;
+    // The app renders its toggles after the editor; give it a moment.
+    let ready_by = Instant::now() + MODE_READY_WAIT;
+    let mut snapshot = session::inspect(client, timeout).await?;
     let is_toggle = |node: &&SemanticNode, wanted: &str| {
         node.visible && node.enabled && node.name.trim().eq_ignore_ascii_case(wanted)
     };
+    while !snapshot.nodes.iter().any(|node| is_toggle(&node, name)) && Instant::now() < ready_by {
+        nagoya::sleep(SEND_POLL_INTERVAL).await;
+        snapshot = session::inspect(client, timeout).await?;
+    }
     let Some(node) = snapshot.nodes.iter().find(|node| is_toggle(node, name)) else {
         let shown: Vec<&str> = adapter
             .mode_names
