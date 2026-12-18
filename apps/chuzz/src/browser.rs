@@ -750,9 +750,12 @@ impl Browser {
         let _ = app.emit("status-changed", status);
     }
 
+    /// Run the document's poll hooks soon. `poll_document` drains what was
+    /// pushed and reports whether the browser UI changed; the wake itself is
+    /// not a change, or every surface paint event would schedule another paint.
     fn wake_document(&self) {
         if let Some(app) = self.app() {
-            app.script_queue().enqueue_task(|| {});
+            app.script_queue().wake();
         }
     }
 
