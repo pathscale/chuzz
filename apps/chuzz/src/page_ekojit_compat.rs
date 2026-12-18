@@ -353,6 +353,180 @@ const COMPAT: &str = r#"(function (g) {
     g.NodeFilter = nodeFilter;
   }
 
+  // DOM traversal (DOM standard, section 6): TreeWalker and NodeIterator over the
+  // live tree through parentNode, firstChild, lastChild and the sibling links.
+  (function () {
+    function filterNode(traversal, node) {
+      if (traversal._active) { throw new DOMException('Filter is running', 'InvalidStateError'); }
+      var bit = 1 << (node.nodeType - 1);
+      if (!(traversal.whatToShow & bit)) { return 3; }
+      var filter = traversal.filter;
+      if (filter === null || filter === undefined) { return 1; }
+      traversal._active = true;
+      try {
+        var result = typeof filter === 'function' ? filter.call(undefined, node) : filter.acceptNode(node);
+        return Number(result) || 0;
+      } finally {
+        traversal._active = false;
+      }
+    }
+    function checkRoot(root) {
+      if (!root || typeof root.nodeType !== 'number') { throw new TypeError('Traversal root must be a Node'); }
+    }
+    function TreeWalker(root, whatToShow, filter) {
+      checkRoot(root);
+      this.root = root;
+      this.whatToShow = whatToShow === undefined ? 0xffffffff : (whatToShow >>> 0);
+      this.filter = filter === undefined ? null : filter;
+      this.currentNode = root;
+      this._active = false;
+    }
+    TreeWalker.prototype.parentNode = function () {
+      var node = this.currentNode;
+      while (node && node !== this.root) {
+        node = node.parentNode;
+        if (node && filterNode(this, node) === 1) { this.currentNode = node; return node; }
+      }
+      return null;
+    };
+    function traverseChildren(walker, first) {
+      var node = first ? walker.currentNode.firstChild : walker.currentNode.lastChild;
+      while (node) {
+        var result = filterNode(walker, node);
+        if (result === 1) { walker.currentNode = node; return node; }
+        if (result === 3) {
+          var child = first ? node.firstChild : node.lastChild;
+          if (child) { node = child; continue; }
+        }
+        while (node) {
+          var sibling = first ? node.nextSibling : node.previousSibling;
+          if (sibling) { node = sibling; break; }
+          var parent = node.parentNode;
+          if (!parent || parent === walker.root || parent === walker.currentNode) { return null; }
+          node = parent;
+        }
+      }
+      return null;
+    }
+    TreeWalker.prototype.firstChild = function () { return traverseChildren(this, true); };
+    TreeWalker.prototype.lastChild = function () { return traverseChildren(this, false); };
+    function traverseSiblings(walker, next) {
+      var node = walker.currentNode;
+      if (node === walker.root) { return null; }
+      while (true) {
+        var sibling = next ? node.nextSibling : node.previousSibling;
+        while (sibling) {
+          node = sibling;
+          var result = filterNode(walker, node);
+          if (result === 1) { walker.currentNode = node; return node; }
+          sibling = next ? node.firstChild : node.lastChild;
+          if (result === 2 || !sibling) { sibling = next ? node.nextSibling : node.previousSibling; }
+        }
+        node = node.parentNode;
+        if (!node || node === walker.root) { return null; }
+        if (filterNode(walker, node) === 1) { return null; }
+      }
+    }
+    TreeWalker.prototype.nextSibling = function () { return traverseSiblings(this, true); };
+    TreeWalker.prototype.previousSibling = function () { return traverseSiblings(this, false); };
+    TreeWalker.prototype.previousNode = function () {
+      var node = this.currentNode;
+      while (node !== this.root) {
+        var sibling = node.previousSibling;
+        while (sibling) {
+          node = sibling;
+          var result = filterNode(this, node);
+          while (result !== 2 && node.lastChild) {
+            node = node.lastChild;
+            result = filterNode(this, node);
+          }
+          if (result === 1) { this.currentNode = node; return node; }
+          sibling = node.previousSibling;
+        }
+        if (node === this.root || !node.parentNode) { return null; }
+        node = node.parentNode;
+        if (filterNode(this, node) === 1) { this.currentNode = node; return node; }
+      }
+      return null;
+    };
+    TreeWalker.prototype.nextNode = function () {
+      var node = this.currentNode, result = 1;
+      while (true) {
+        while (result !== 2 && node.firstChild) {
+          node = node.firstChild;
+          result = filterNode(this, node);
+          if (result === 1) { this.currentNode = node; return node; }
+        }
+        var sibling = null, temporary = node;
+        while (temporary) {
+          if (temporary === this.root) { return null; }
+          sibling = temporary.nextSibling;
+          if (sibling) { node = sibling; break; }
+          temporary = temporary.parentNode;
+        }
+        if (!temporary) { return null; }
+        result = filterNode(this, node);
+        if (result === 1) { this.currentNode = node; return node; }
+      }
+    };
+    function NodeIterator(root, whatToShow, filter) {
+      checkRoot(root);
+      this.root = root;
+      this.referenceNode = root;
+      this.pointerBeforeReferenceNode = true;
+      this.whatToShow = whatToShow === undefined ? 0xffffffff : (whatToShow >>> 0);
+      this.filter = filter === undefined ? null : filter;
+      this._active = false;
+    }
+    function following(node, root) {
+      if (node.firstChild) { return node.firstChild; }
+      while (node && node !== root) {
+        if (node.nextSibling) { return node.nextSibling; }
+        node = node.parentNode;
+      }
+      return null;
+    }
+    function preceding(node, root) {
+      if (node === root) { return null; }
+      var sibling = node.previousSibling;
+      if (!sibling) { return node.parentNode; }
+      while (sibling.lastChild) { sibling = sibling.lastChild; }
+      return sibling;
+    }
+    function traverseIterator(iterator, next) {
+      var node = iterator.referenceNode, before = iterator.pointerBeforeReferenceNode;
+      while (true) {
+        if (next) {
+          if (!before) { node = following(node, iterator.root); if (!node) { return null; } }
+          else { before = false; }
+        } else {
+          if (before) { node = preceding(node, iterator.root); if (!node) { return null; } }
+          else { before = true; }
+        }
+        if (filterNode(iterator, node) === 1) { break; }
+      }
+      iterator.referenceNode = node;
+      iterator.pointerBeforeReferenceNode = before;
+      return node;
+    }
+    NodeIterator.prototype.nextNode = function () { return traverseIterator(this, true); };
+    NodeIterator.prototype.previousNode = function () { return traverseIterator(this, false); };
+    NodeIterator.prototype.detach = function () {};
+    if (typeof g.TreeWalker === 'undefined') { g.TreeWalker = TreeWalker; }
+    if (typeof g.NodeIterator === 'undefined') { g.NodeIterator = NodeIterator; }
+    function createTreeWalker(root, whatToShow, filter) { return new TreeWalker(root, whatToShow, filter); }
+    function createNodeIterator(root, whatToShow, filter) { return new NodeIterator(root, whatToShow, filter); }
+    var targets = [];
+    if (g.Document && g.Document.prototype) { targets.push(g.Document.prototype); }
+    if (g.document) { targets.push(g.document); }
+    for (var t = 0; t < targets.length; t++) {
+      try {
+        if (typeof targets[t].createTreeWalker !== 'function') { targets[t].createTreeWalker = createTreeWalker; }
+        if (typeof targets[t].createNodeIterator !== 'function') { targets[t].createNodeIterator = createNodeIterator; }
+      } catch (error) {}
+    }
+  })();
+
   if (typeof g.matchMedia === 'undefined') {
     function splitMediaClauses(text) {
       var clauses = [], start = 0;
