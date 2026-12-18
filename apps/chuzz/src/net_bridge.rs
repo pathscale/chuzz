@@ -543,6 +543,15 @@ impl NetworkHost {
                 }
             }
 
+            // `credentials: include` carries cookies on a same-site hop, as
+            // browsers do; a cross-site (third-party) hop stays without them.
+            let same_site = credentials == Credentials::Include
+                && self
+                    .net
+                    .initiator()
+                    .document_url()
+                    .is_some_and(|document| crate::cookie_store::same_site(document, &wire.url));
+            wire.set_credentials_for_url(same_site);
             let mut response = fetch_response_owned(&self.net, wire, &self.lifetime)
                 .await
                 .map_err(|error| error.to_string())?;

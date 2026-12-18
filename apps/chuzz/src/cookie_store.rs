@@ -871,6 +871,23 @@ fn valid_cookie_prefix(cookie: &StoredCookie<'_>, url: &Url) -> bool {
     true
 }
 
+/// Schemeful same-site: both HTTPS (or both HTTP) with the same registrable
+/// domain under the compiled public suffix list. An IP or a bare suffix host is
+/// its own site.
+pub(crate) fn same_site(a: &Url, b: &Url) -> bool {
+    fn site(url: &Url) -> Option<String> {
+        let host = url.host_str()?.to_ascii_lowercase();
+        let site = match url.host() {
+            Some(url::Host::Domain(_)) => psl::domain_str(&host).unwrap_or(&host).to_owned(),
+            _ => host,
+        };
+        Some(site)
+    }
+    a.scheme() == b.scheme()
+        && matches!(a.scheme(), "http" | "https")
+        && site(a).is_some_and(|site_a| site(b).is_some_and(|site_b| site_a == site_b))
+}
+
 /// Reject a Domain attribute naming an ICANN or private public suffix.
 ///
 /// `cookie_store` exposes PSL enforcement but deliberately ships without list

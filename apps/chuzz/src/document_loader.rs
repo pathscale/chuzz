@@ -270,7 +270,9 @@ impl NetProvider {
         } else {
             let request = Self::with_default_language(request);
             let mut wire =
-                blitz_traits::platform::FetchRequest::get(request.url).method(request.method);
+                blitz_traits::platform::FetchRequest::get(request.url)
+                    .method(request.method)
+                    .credentials_for_url();
             wire.headers = request.headers;
             wire.signal = request.signal;
             wire.initiator = request.initiator;
