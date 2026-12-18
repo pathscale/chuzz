@@ -12,10 +12,20 @@ pub struct SiteAdapter {
     /// An aria-label containing one of these, followed by ':', '(' or '-' and a
     /// non-empty name or email, counts as account evidence.
     pub account_label_prefixes: &'static [&'static str],
+    /// The prompt box (a contenteditable rich text editor on Gemini).
     pub editor_selectors: &'static [&'static str],
+    /// The send control; the first enabled match is clicked.
     pub send_selectors: &'static [&'static str],
+    /// Accessible names of the send control, for the semantic-tree fallback.
+    pub send_names: &'static [&'static str],
+    /// One element per model reply. Counted before sending to spot the new one.
     pub response_selectors: &'static [&'static str],
+    /// The reply body inside a response element; the element itself if none match.
+    pub response_text_selectors: &'static [&'static str],
+    /// Document-wide signs that a reply is still being generated.
     pub busy_selectors: &'static [&'static str],
+    /// Signs of generation checked only inside the newest response.
+    pub response_busy_selectors: &'static [&'static str],
 }
 
 pub static GEMINI_ADAPTER: SiteAdapter = SiteAdapter {
@@ -43,17 +53,18 @@ pub static GEMINI_ADAPTER: SiteAdapter = SiteAdapter {
         "button[aria-label*='Submit' i]",
         "button.send-button",
     ],
+    send_names: &["Send message", "Send", "Submit"],
     response_selectors: &[
-        "[data-message-author-role='model']",
-        "message-content",
         "model-response",
+        "[data-message-author-role='model']",
         ".model-response-text",
     ],
+    response_text_selectors: &["message-content", ".markdown", ".model-response-text"],
     busy_selectors: &[
         "button[aria-label*='Stop response' i]",
         "button[aria-label*='Stop generating' i]",
-        "[aria-busy='true']",
     ],
+    response_busy_selectors: &["[aria-busy='true']"],
 };
 
 static ADAPTERS: &[&SiteAdapter] = &[&GEMINI_ADAPTER];

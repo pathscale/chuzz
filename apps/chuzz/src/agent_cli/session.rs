@@ -1,7 +1,9 @@
 use super::CliError;
 use super::adapter::SiteAdapter;
 use blitz_control_protocol::client::{Client, discover};
-use blitz_control_protocol::{AgentControlRequest, DebugResponse, DiagnosticsRequest};
+use blitz_control_protocol::{
+    AgentAction, AgentControlRequest, AgentSnapshot, DebugResponse, DiagnosticsRequest,
+};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -13,6 +15,8 @@ const SESSION_FILE_NAME: &str = "agent-session.json";
 const SESSION_TEMP_FILE_NAME: &str = "agent-session.json.tmp";
 const HEADLESS_LOG_FILE_NAME: &str = "headless.stderr.log";
 const SOCKET_SUFFIX_RESERVE: &str = "ffffffffffff.sock";
+// Deep enough for app shells that nest the prompt box in many custom elements.
+const INSPECT_MAX_DEPTH: u32 = 64;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -445,6 +449,44 @@ pub async fn navigate(client: &mut Client, url: &str, timeout: Duration) -> Resu
         Ok(Err(error)) => Err(classify_client_error("navigate", &error.to_string())),
         Err(_) => Err(CliError::timeout(format!(
             "navigate timed out after {} ms",
+            timeout.as_millis()
+        ))),
+    }
+}
+
+/// Read the page's semantic tree (node ids for `act`).
+pub async fn inspect(client: &mut Client, timeout: Duration) -> Result<AgentSnapshot, CliError> {
+    let request = AgentControlRequest::Inspect {
+        root: None,
+        max_depth: INSPECT_MAX_DEPTH,
+    };
+    match nagoya::timeout(timeout, client.agent(&request)).await {
+        Ok(Ok(answer)) => match answer.response {
+            DebugResponse::AgentSnapshot(snapshot) => Ok(snapshot),
+            other => Err(CliError::runtime(format!(
+                "unexpected inspect response: {other:?}"
+            ))),
+        },
+        Ok(Err(error)) => Err(classify_client_error("inspect", &error.to_string())),
+        Err(_) => Err(CliError::timeout(format!(
+            "inspect timed out after {} ms",
+            timeout.as_millis()
+        ))),
+    }
+}
+
+/// Run one agent action (focus, click, key input) and wait for the page to settle.
+pub async fn act(
+    client: &mut Client,
+    action: AgentAction,
+    timeout: Duration,
+) -> Result<(), CliError> {
+    let request = AgentControlRequest::Act(action);
+    match nagoya::timeout(timeout, client.agent(&request)).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(error)) => Err(classify_client_error("act", &error.to_string())),
+        Err(_) => Err(CliError::timeout(format!(
+            "act timed out after {} ms",
             timeout.as_millis()
         ))),
     }

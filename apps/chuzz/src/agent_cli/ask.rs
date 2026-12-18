@@ -1,0 +1,898 @@
+//! `ask`: put a prompt into the site's editor, send it, wait for the reply to
+//! settle and print it.
+//!
+//! Selectors live in the site adapter (`adapter.rs`). Page scripts only read
+//! the DOM, tag the two controls the engine must target (editor, send button),
+//! and insert prompt text when engine key input does not reach a
+//! contenteditable editor.
+
+use super::adapter::SiteAdapter;
+use super::args::{AskCommand, CliInvocation, OutputMode};
+use super::{AuthState, CliError, EXIT_NOT_SIGNED_IN, EXIT_OK, classify_auth, probe_page, session};
+use blitz_control_protocol::client::Client;
+use blitz_control_protocol::{AgentAction, InputCommand, KeyPhase, Modifiers, SemanticNode};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use std::io::Write;
+use std::time::{Duration, Instant};
+
+/// Reply polling cadence; "settled" means two equal polls this far apart.
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Cadence while waiting for the send button or for the send to take.
+const SEND_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// How long the send button may stay disabled after the text is in.
+const SEND_READY_WAIT: Duration = Duration::from_secs(5);
+/// How long a send may take to show any effect before the Enter fallback.
+const SEND_ACK_WAIT: Duration = Duration::from_secs(15);
+/// Idle polls with an empty reply before giving up on extraction (10 s).
+const EMPTY_IDLE_POLLS: u32 = 20;
+/// Longest prompt typed one key at a time; longer ones go in chunks.
+const KEY_PATH_MAX_CHARS: usize = 256;
+/// Prompt bytes per page text insertion call.
+const CHUNK_MAX_BYTES: usize = 4096;
+/// Attribute the page scripts set so the semantic tree can name the control.
+const TAG_ATTR: &str = "data-chuzz-agent";
+
+// Shared page helpers. `__SELECTORS__` becomes the adapter's selector table.
+const HELPERS_JS: &str = r#"
+var S = __SELECTORS__;
+function all(sel, root) {
+  try { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); } catch (_e) { return []; }
+}
+function first(list, root) {
+  for (var i = 0; i < list.length; i++) { var n = all(list[i], root); if (n.length) return n[0]; }
+  return null;
+}
+function textOf(el) {
+  if (!el) return '';
+  var t = el.innerText;
+  if (typeof t !== 'string') t = el.textContent;
+  return t ? String(t) : '';
+}
+function squeeze(t) { return String(t || '').replace(/[\s\u0085\u00a0\u200b\ufeff]+/g, ''); }
+function tagged(name) { var n = all('[' + S.tag + '="' + name + '"]'); return n.length ? n[0] : null; }
+function untag(name) { var n = all('[' + S.tag + '="' + name + '"]'); for (var i = 0; i < n.length; i++) n[i].removeAttribute(S.tag); }
+function editor() { return tagged('editor') || first(S.editor); }
+function counts() { var out = []; for (var i = 0; i < S.response.length; i++) out.push(all(S.response[i]).length); return out; }
+function upper(node) { return String((node && node.nodeName) || '').toUpperCase(); }
+function caretToEnd(el) {
+  try {
+    var r = document.createRange();
+    r.selectNodeContents(el);
+    r.collapse(false);
+    var s = window.getSelection();
+    s.removeAllRanges();
+    s.addRange(r);
+  } catch (_e) {}
+}
+function fireInput(el, kind) {
+  var ev = null;
+  try { ev = new InputEvent('input', { bubbles: true, inputType: kind }); } catch (_e) {}
+  if (!ev) { try { ev = new Event('input', { bubbles: true }); } catch (_e) {} }
+  if (ev) { try { el.dispatchEvent(ev); } catch (_e) {} }
+}
+function lastBlock(el) {
+  var b = el.lastElementChild;
+  if (!b || (upper(b) !== 'P' && upper(b) !== 'DIV')) { b = document.createElement('p'); el.appendChild(b); }
+  return b;
+}
+"#;
+
+// Tag and focus the editor. Reports how much text it already holds.
+const TAG_EDITOR_JS: &str = r#"(function () {
+__HELPERS__
+  untag('editor');
+  var el = first(S.editor);
+  if (!el) return { found: false, chars: 0 };
+  el.setAttribute(S.tag, 'editor');
+  try { el.focus(); } catch (_e) {}
+  caretToEnd(el);
+  return { found: true, chars: squeeze(textOf(el)).length };
+})()"#;
+
+// The editor text without whitespace, for comparison with the prompt.
+const EDITOR_TEXT_JS: &str = r#"(function () {
+__HELPERS__
+  var el = editor();
+  return { found: el !== null, text: el ? squeeze(textOf(el)) : '' };
+})()"#;
+
+// Empty the editor with DOM node calls (never innerHTML).
+const CLEAR_EDITOR_JS: &str = r#"(function () {
+__HELPERS__
+  var el = editor();
+  if (!el) return false;
+  while (el.firstChild) el.removeChild(el.firstChild);
+  var p = document.createElement('p');
+  p.appendChild(document.createElement('br'));
+  el.appendChild(p);
+  fireInput(el, 'deleteContentBackward');
+  caretToEnd(el);
+  return true;
+})()"#;
+
+// Insert one chunk at the end of the editor. `null` pieces are line breaks.
+// Mode "auto" tries execCommand on the first piece and falls back to DOM
+// text nodes; the answer names the mode so later chunks reuse it.
+const INSERT_JS: &str = r#"(function () {
+__HELPERS__
+  var mode = __MODE__;
+  var pieces = __PIECES__;
+  var el = editor();
+  if (!el) return { ok: false, how: 'noEditor' };
+  try { el.focus(); } catch (_e) {}
+  caretToEnd(el);
+  var start = 0;
+  if (mode === 'auto') {
+    mode = 'dom';
+    if (pieces.length && pieces[0] !== null && typeof document.execCommand === 'function') {
+      var before = textOf(el);
+      try { document.execCommand('insertText', false, pieces[0]); } catch (_e) {}
+      if (textOf(el) !== before) { mode = 'execCommand'; start = 1; }
+    }
+  }
+  for (var i = start; i < pieces.length; i++) {
+    var piece = pieces[i];
+    if (mode === 'execCommand') {
+      var ok = false;
+      try {
+        ok = piece === null
+          ? document.execCommand('insertParagraph', false)
+          : document.execCommand('insertText', false, piece);
+      } catch (_e) {}
+      if (!ok) return { ok: false, how: mode };
+    } else if (piece === null) {
+      var p = document.createElement('p');
+      p.appendChild(document.createElement('br'));
+      el.appendChild(p);
+    } else {
+      var block = lastBlock(el);
+      if (block.childNodes.length === 1 && upper(block.firstChild) === 'BR') block.removeChild(block.firstChild);
+      block.appendChild(document.createTextNode(piece));
+    }
+  }
+  if (mode === 'dom') { fireInput(el, 'insertText'); caretToEnd(el); }
+  return { ok: true, how: mode };
+})()"#;
+
+// Tag the first enabled send button.
+const TAG_SEND_JS: &str = r#"(function () {
+__HELPERS__
+  untag('send');
+  for (var i = 0; i < S.send.length; i++) {
+    var list = all(S.send[i]);
+    for (var j = 0; j < list.length; j++) {
+      var b = list[j];
+      if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
+      b.setAttribute(S.tag, 'send');
+      return { found: true, enabled: true };
+    }
+  }
+  return { found: first(S.send) !== null, enabled: false };
+})()"#;
+
+// Reply state. With a baseline, the reply is the newest element of the first
+// response selector whose count grew; without one, the newest existing reply
+// (only its busy state matters then).
+const STATE_JS: &str = r#"(function () {
+__HELPERS__
+  var base = __BASE__;
+  var c = counts();
+  var resp = null;
+  var fresh = false;
+  for (var i = 0; i < S.response.length; i++) {
+    var n = all(S.response[i]);
+    if (base !== null && c[i] > (base[i] || 0)) { resp = n[n.length - 1]; fresh = true; break; }
+    if (base === null && resp === null && n.length) resp = n[n.length - 1];
+  }
+  var busy = false;
+  for (var j = 0; j < S.busy.length && !busy; j++) busy = all(S.busy[j]).length > 0;
+  if (resp) {
+    for (var k = 0; k < S.responseBusy.length && !busy; k++) {
+      busy = all(S.responseBusy[k], resp).length > 0;
+      if (!busy) { try { busy = resp.matches(S.responseBusy[k]); } catch (_e) {} }
+    }
+  }
+  return {
+    counts: c,
+    fresh: fresh,
+    busy: busy,
+    text: fresh ? textOf(first(S.responseText, resp) || resp) : '',
+    editorChars: squeeze(textOf(editor())).length,
+    href: String(location.href || '')
+  };
+})()"#;
+
+#[derive(Deserialize)]
+struct EditorTag {
+    found: bool,
+    chars: u64,
+}
+
+#[derive(Deserialize)]
+struct EditorText {
+    found: bool,
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct InsertResult {
+    ok: bool,
+    how: String,
+}
+
+#[derive(Deserialize)]
+struct SendTag {
+    found: bool,
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PageState {
+    counts: Vec<u64>,
+    fresh: bool,
+    busy: bool,
+    text: String,
+    editor_chars: u64,
+    href: String,
+}
+
+/// The page scripts with the adapter's selectors filled in.
+struct Scripts {
+    helpers: String,
+}
+
+impl Scripts {
+    fn new(adapter: &SiteAdapter) -> Self {
+        let table = serde_json::json!({
+            "editor": adapter.editor_selectors,
+            "send": adapter.send_selectors,
+            "response": adapter.response_selectors,
+            "responseText": adapter.response_text_selectors,
+            "busy": adapter.busy_selectors,
+            "responseBusy": adapter.response_busy_selectors,
+            "tag": TAG_ATTR,
+        });
+        Self {
+            helpers: HELPERS_JS.replace("__SELECTORS__", &js_literal(&table)),
+        }
+    }
+
+    fn build(&self, template: &str) -> String {
+        template.replace("__HELPERS__", &self.helpers)
+    }
+
+    fn state(&self, base: Option<&[u64]>) -> String {
+        let base = match base {
+            Some(counts) => js_literal(&serde_json::json!(counts)),
+            None => "null".to_owned(),
+        };
+        self.build(STATE_JS).replace("__BASE__", &base)
+    }
+
+    fn insert(&self, mode: &str, pieces: &[Option<String>]) -> String {
+        // Pieces go in last so prompt text is never scanned for placeholders.
+        self.build(INSERT_JS)
+            .replace("__MODE__", &js_literal(&serde_json::json!(mode)))
+            .replace("__PIECES__", &js_literal(&serde_json::json!(pieces)))
+    }
+}
+
+/// JSON is a JS expression once U+2028 and U+2029 are escaped.
+fn js_literal(value: &serde_json::Value) -> String {
+    value
+        .to_string()
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+pub(super) async fn run_ask(
+    reactor_handle: &nagoya::reactor::Handle,
+    profile_dir: &std::path::Path,
+    adapter: &'static SiteAdapter,
+    invocation: &CliInvocation,
+    ask: &AskCommand,
+    prompt: &str,
+) -> Result<i32, CliError> {
+    let timeout = invocation.timeout;
+    let mut attached = session::ensure_session(
+        reactor_handle,
+        profile_dir,
+        adapter,
+        invocation.headless_bin.as_deref(),
+        timeout,
+    )
+    .await?;
+    let client = &mut attached.client;
+    session::wait_for_idle(client, timeout).await?;
+    let mut probe = probe_page(client, adapter, timeout).await?;
+
+    // Precondition: on the site (or its sign-in host, which means signed out).
+    let site_host = host_of(adapter.url).unwrap_or_default();
+    let page_host = host_of(&probe.href).unwrap_or_default();
+    let on_sign_in_host = adapter
+        .signed_out_hosts
+        .iter()
+        .any(|host| page_host.eq_ignore_ascii_case(host));
+    if page_host != site_host && !on_sign_in_host {
+        eprintln!("chuzz-agent: page is not on {site_host}; loading {}", adapter.url);
+        session::navigate(client, adapter.url, timeout).await?;
+        session::wait_for_idle(client, timeout).await?;
+        probe = probe_page(client, adapter, timeout).await?;
+    }
+    // Only positive evidence counts: signed out and unknown both stop here.
+    let auth = classify_auth(adapter, &probe);
+    if auth.state != AuthState::SignedIn {
+        eprintln!(
+            "chuzz-agent: not signed in to {} in profile {} (auth {}: {}); run `chuzz-agent {} login` first",
+            adapter.name,
+            profile_dir.display(),
+            auth.state.as_str(),
+            auth.reason,
+            adapter.name
+        );
+        return Ok(EXIT_NOT_SIGNED_IN);
+    }
+
+    let scripts = Scripts::new(adapter);
+    let started = Instant::now();
+    let deadline = started + ask.response_timeout;
+
+    // A reply still streaming from an earlier ask would be mistaken for ours.
+    let mut state: PageState =
+        eval_as(client, scripts.state(None), timeout, "reading reply state").await?;
+    while state.busy {
+        if Instant::now() >= deadline {
+            return Err(CliError::timeout(format!(
+                "an earlier reply was still being generated after {} s",
+                ask.response_timeout.as_secs()
+            )));
+        }
+        nagoya::sleep(POLL_INTERVAL).await;
+        state = eval_as(client, scripts.state(None), timeout, "reading reply state").await?;
+    }
+    let baseline = state.counts;
+
+    let text = normalize_prompt(prompt);
+    insert_prompt(client, &scripts, adapter, &text, timeout).await?;
+    send_prompt(client, &scripts, adapter, &baseline, timeout).await?;
+    eprintln!("chuzz-agent: prompt sent; waiting for the reply");
+
+    let mut out = Output::new(ask.output, ask.stream);
+    let result = await_reply(
+        client,
+        &scripts,
+        &baseline,
+        deadline,
+        ask.response_timeout,
+        timeout,
+        &mut out,
+    )
+    .await;
+    match result {
+        Ok((reply, href)) => {
+            out.finish(adapter.name, &reply, &href, started.elapsed())?;
+            Ok(EXIT_OK)
+        }
+        Err(error) => {
+            out.abort();
+            Err(error)
+        }
+    }
+}
+
+fn host_of(href: &str) -> Option<String> {
+    url::Url::parse(href)
+        .ok()?
+        .host_str()
+        .map(str::to_ascii_lowercase)
+}
+
+/// Unix line endings, outer whitespace trimmed. Inner newlines stay.
+fn normalize_prompt(prompt: &str) -> String {
+    prompt
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .trim()
+        .to_owned()
+}
+
+/// Text with every whitespace and zero-width character removed; matches the
+/// page's `squeeze`, so editor content compares equal however it is wrapped.
+fn squeeze(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '\u{200b}' | '\u{feff}'))
+        .collect()
+}
+
+async fn eval_as<T: DeserializeOwned>(
+    client: &mut Client,
+    script: String,
+    timeout: Duration,
+    what: &str,
+) -> Result<T, CliError> {
+    let value = session::evaluate(client, script, timeout).await?;
+    // The decode error can quote page text, so it is not passed on.
+    serde_json::from_value(value)
+        .map_err(|_| CliError::runtime(format!("{what}: the page answered in an unexpected shape")))
+}
+
+async fn editor_text(
+    client: &mut Client,
+    scripts: &Scripts,
+    timeout: Duration,
+) -> Result<String, CliError> {
+    let script = scripts.build(EDITOR_TEXT_JS);
+    let answer: EditorText = eval_as(client, script, timeout, "reading the prompt editor").await?;
+    if !answer.found {
+        return Err(CliError::runtime("the prompt editor disappeared while typing"));
+    }
+    Ok(answer.text)
+}
+
+async fn clear_editor(
+    client: &mut Client,
+    scripts: &Scripts,
+    timeout: Duration,
+) -> Result<(), CliError> {
+    session::evaluate(client, scripts.build(CLEAR_EDITOR_JS), timeout).await?;
+    Ok(())
+}
+
+fn tagged_node<'a>(nodes: &'a [SemanticNode], name: &str) -> Option<&'a SemanticNode> {
+    nodes
+        .iter()
+        .find(|node| node.attributes.get(TAG_ATTR).map(String::as_str) == Some(name))
+}
+
+/// Give the editor engine focus so key input goes to it. Page focus from the
+/// tag script stays as the fallback.
+async fn focus_editor(client: &mut Client, timeout: Duration) -> Result<(), CliError> {
+    let snapshot = match session::inspect(client, timeout).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            eprintln!("chuzz-agent: {}; using page focus", error.message);
+            return Ok(());
+        }
+    };
+    let node = tagged_node(&snapshot.nodes, "editor").or_else(|| {
+        snapshot
+            .nodes
+            .iter()
+            .find(|node| node.role.eq_ignore_ascii_case("textbox") && node.visible && node.enabled)
+    });
+    let Some(node) = node else {
+        eprintln!("chuzz-agent: prompt editor is not in the semantic tree; using page focus");
+        return Ok(());
+    };
+    let focus = AgentAction::Focus { node_id: node.id };
+    if let Err(error) = session::act(client, focus, timeout).await {
+        eprintln!(
+            "chuzz-agent: engine focus on the prompt editor failed ({}); using page focus",
+            error.message
+        );
+    }
+    Ok(())
+}
+
+async fn press_key(
+    client: &mut Client,
+    key: &str,
+    code: &str,
+    modifiers: Modifiers,
+    timeout: Duration,
+) -> Result<(), CliError> {
+    for phase in [KeyPhase::Down, KeyPhase::Up] {
+        let input = InputCommand::Key {
+            phase,
+            key: key.to_owned(),
+            code: code.to_owned(),
+            modifiers,
+        };
+        session::act(client, AgentAction::Input(input), timeout).await?;
+    }
+    Ok(())
+}
+
+/// One character through engine key input. A newline is Shift+Enter, the
+/// line break that does not send.
+async fn press_char(client: &mut Client, c: char, timeout: Duration) -> Result<(), CliError> {
+    if c == '\n' {
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        return press_key(client, "Enter", "Enter", shift, timeout).await;
+    }
+    let code = match c {
+        'a'..='z' | 'A'..='Z' => format!("Key{}", c.to_ascii_uppercase()),
+        '0'..='9' => format!("Digit{c}"),
+        ' ' => "Space".to_owned(),
+        _ => String::new(),
+    };
+    let modifiers = Modifiers {
+        shift: c.is_ascii_uppercase(),
+        ..Modifiers::default()
+    };
+    press_key(client, &c.to_string(), &code, modifiers, timeout).await
+}
+
+/// Put the prompt in the editor and check it landed.
+///
+/// Short prompts go through engine key input when the first key shows up in
+/// the editor. Otherwise (long prompts, or no contenteditable text insertion
+/// in the engine) the text goes in chunks through page text insertion.
+async fn insert_prompt(
+    client: &mut Client,
+    scripts: &Scripts,
+    adapter: &SiteAdapter,
+    prompt: &str,
+    timeout: Duration,
+) -> Result<(), CliError> {
+    let tag: EditorTag =
+        eval_as(client, scripts.build(TAG_EDITOR_JS), timeout, "finding the prompt editor").await?;
+    if !tag.found {
+        return Err(CliError::runtime(format!(
+            "no prompt editor matched the {} adapter's editor selectors; run `chuzz-agent {} status` to see the page state",
+            adapter.name, adapter.name
+        )));
+    }
+    if tag.chars > 0 {
+        eprintln!("chuzz-agent: clearing a draft left in the prompt editor");
+        clear_editor(client, scripts, timeout).await?;
+    }
+    focus_editor(client, timeout).await?;
+
+    let expected = squeeze(prompt);
+    let char_count = prompt.chars().count();
+    let keyable = char_count <= KEY_PATH_MAX_CHARS
+        && prompt.chars().all(|c| c == '\n' || !c.is_control());
+
+    if keyable && let Some(first) = prompt.chars().next() {
+        press_char(client, first, timeout).await?;
+        let after_first = editor_text(client, scripts, timeout).await?;
+        if after_first == squeeze(&first.to_string()) {
+            for c in prompt.chars().skip(1) {
+                press_char(client, c, timeout).await?;
+            }
+            if editor_text(client, scripts, timeout).await? == expected {
+                eprintln!("chuzz-agent: typed the prompt ({char_count} chars) with key input");
+                return Ok(());
+            }
+            eprintln!(
+                "chuzz-agent: key input did not reproduce the prompt; retyping with page text insertion"
+            );
+            clear_editor(client, scripts, timeout).await?;
+        } else if !after_first.is_empty() {
+            clear_editor(client, scripts, timeout).await?;
+        }
+    }
+
+    insert_with_page_text(client, scripts, prompt, timeout).await?;
+    let landed = editor_text(client, scripts, timeout).await?;
+    if landed != expected {
+        return Err(CliError::runtime(format!(
+            "the prompt did not land in the editor: it holds {} of {} expected non-space characters",
+            landed.chars().count(),
+            expected.chars().count()
+        )));
+    }
+    Ok(())
+}
+
+async fn insert_with_page_text(
+    client: &mut Client,
+    scripts: &Scripts,
+    prompt: &str,
+    timeout: Duration,
+) -> Result<(), CliError> {
+    let chunks = chunk_pieces(prompt_pieces(prompt));
+    let mut mode = "auto".to_owned();
+    for chunk in &chunks {
+        let result: InsertResult = eval_as(
+            client,
+            scripts.insert(&mode, chunk),
+            timeout,
+            "inserting prompt text",
+        )
+        .await?;
+        if !result.ok {
+            return Err(CliError::runtime(format!(
+                "page text insertion ({}) stopped partway through the prompt",
+                result.how
+            )));
+        }
+        if mode == "auto" {
+            eprintln!(
+                "chuzz-agent: inserting the prompt ({} chars, {} chunk(s)) with page text insertion ({})",
+                prompt.chars().count(),
+                chunks.len(),
+                result.how
+            );
+            mode = result.how;
+        }
+    }
+    Ok(())
+}
+
+/// Text runs of at most `CHUNK_MAX_BYTES`, with `None` for each line break.
+fn prompt_pieces(prompt: &str) -> Vec<Option<String>> {
+    let mut pieces = Vec::new();
+    for (index, line) in prompt.split('\n').enumerate() {
+        if index > 0 {
+            pieces.push(None);
+        }
+        let mut rest = line;
+        while !rest.is_empty() {
+            let mut cut = rest.len().min(CHUNK_MAX_BYTES);
+            while !rest.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            pieces.push(Some(rest[..cut].to_owned()));
+            rest = &rest[cut..];
+        }
+    }
+    pieces
+}
+
+/// Group pieces into page calls of about `CHUNK_MAX_BYTES` each.
+fn chunk_pieces(pieces: Vec<Option<String>>) -> Vec<Vec<Option<String>>> {
+    let mut chunks: Vec<Vec<Option<String>>> = Vec::new();
+    let mut current: Vec<Option<String>> = Vec::new();
+    let mut bytes = 0usize;
+    for piece in pieces {
+        let size = piece.as_ref().map_or(1, String::len);
+        if !current.is_empty() && bytes + size > CHUNK_MAX_BYTES {
+            chunks.push(std::mem::take(&mut current));
+            bytes = 0;
+        }
+        bytes += size;
+        current.push(piece);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+fn is_send_button(node: &SemanticNode, adapter: &SiteAdapter) -> bool {
+    node.role.eq_ignore_ascii_case("button")
+        && node.enabled
+        && node.visible
+        && adapter
+            .send_names
+            .iter()
+            .any(|name| node.name.trim().eq_ignore_ascii_case(name))
+}
+
+/// Click the enabled send button, else press Enter in the editor; then make
+/// sure the send took (new reply, busy indicator, or emptied editor).
+async fn send_prompt(
+    client: &mut Client,
+    scripts: &Scripts,
+    adapter: &SiteAdapter,
+    baseline: &[u64],
+    timeout: Duration,
+) -> Result<(), CliError> {
+    // The button enables once the app has seen the text.
+    let ready_by = Instant::now() + SEND_READY_WAIT;
+    let what = "finding the send button";
+    let mut tag: SendTag = eval_as(client, scripts.build(TAG_SEND_JS), timeout, what).await?;
+    while !tag.enabled && Instant::now() < ready_by {
+        nagoya::sleep(SEND_POLL_INTERVAL).await;
+        tag = eval_as(client, scripts.build(TAG_SEND_JS), timeout, what).await?;
+    }
+
+    let mut clicked = false;
+    if tag.enabled {
+        let nodes = match session::inspect(client, timeout).await {
+            Ok(snapshot) => snapshot.nodes,
+            Err(error) => {
+                eprintln!("chuzz-agent: {}", error.message);
+                Vec::new()
+            }
+        };
+        let node = tagged_node(&nodes, "send")
+            .or_else(|| nodes.iter().find(|node| is_send_button(node, adapter)));
+        if let Some(node) = node {
+            let click = AgentAction::Click { node_id: node.id };
+            match session::act(client, click, timeout).await {
+                Ok(()) => clicked = true,
+                Err(error) => eprintln!("chuzz-agent: send click failed ({})", error.message),
+            }
+        }
+    }
+    if !clicked {
+        eprintln!(
+            "chuzz-agent: {}; pressing Enter in the editor",
+            if tag.found {
+                "send button is not clickable"
+            } else {
+                "no send button found"
+            }
+        );
+        focus_editor(client, timeout).await?;
+        press_key(client, "Enter", "Enter", Modifiers::default(), timeout).await?;
+    }
+    if send_took(client, scripts, baseline, timeout).await? {
+        return Ok(());
+    }
+    if clicked {
+        eprintln!("chuzz-agent: the send click had no effect; pressing Enter in the editor");
+        focus_editor(client, timeout).await?;
+        press_key(client, "Enter", "Enter", Modifiers::default(), timeout).await?;
+        if send_took(client, scripts, baseline, timeout).await? {
+            return Ok(());
+        }
+    }
+    Err(CliError::runtime(
+        "the prompt was not sent: no reply appeared, nothing went busy and the editor kept its text",
+    ))
+}
+
+async fn send_took(
+    client: &mut Client,
+    scripts: &Scripts,
+    baseline: &[u64],
+    timeout: Duration,
+) -> Result<bool, CliError> {
+    let give_up = Instant::now() + SEND_ACK_WAIT;
+    loop {
+        let state: PageState =
+            eval_as(client, scripts.state(Some(baseline)), timeout, "reading reply state").await?;
+        if state.fresh || state.busy || state.editor_chars == 0 {
+            return Ok(true);
+        }
+        if Instant::now() >= give_up {
+            return Ok(false);
+        }
+        nagoya::sleep(SEND_POLL_INTERVAL).await;
+    }
+}
+
+/// Poll until the new reply exists, nothing is busy, and its text is
+/// non-empty and equal across two polls `POLL_INTERVAL` apart.
+async fn await_reply(
+    client: &mut Client,
+    scripts: &Scripts,
+    baseline: &[u64],
+    deadline: Instant,
+    limit: Duration,
+    timeout: Duration,
+    out: &mut Output,
+) -> Result<(String, String), CliError> {
+    let mut previous: Option<String> = None;
+    let mut empty_idle = 0u32;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(CliError::timeout(format!(
+                "no complete reply within {} s (raise --timeout-secs)",
+                limit.as_secs()
+            )));
+        }
+        let state: PageState =
+            eval_as(client, scripts.state(Some(baseline)), timeout, "reading reply state").await?;
+        if state.fresh {
+            let text = state.text.trim().to_owned();
+            out.progress(&text)?;
+            if state.busy {
+                empty_idle = 0;
+            } else if text.is_empty() {
+                empty_idle += 1;
+                if empty_idle >= EMPTY_IDLE_POLLS {
+                    return Err(CliError::extraction(
+                        "the reply finished but its text is empty; the adapter's response text selectors may be stale",
+                    ));
+                }
+            } else if previous.as_deref() == Some(text.as_str()) {
+                return Ok((text, state.href));
+            }
+            previous = Some(text);
+        }
+        nagoya::sleep(POLL_INTERVAL).await;
+    }
+}
+
+fn write_stdout(text: &str) -> Result<(), CliError> {
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+        .map_err(|error| CliError::runtime(format!("writing to stdout: {error}")))
+}
+
+/// stdout for `ask`: the reply only. With `--stream` the text appears as it
+/// grows; JSON mode streams `{"delta": ...}` lines before the final object.
+struct Output {
+    mode: OutputMode,
+    stream: bool,
+    printed: String,
+    diverged: bool,
+}
+
+impl Output {
+    fn new(mode: OutputMode, stream: bool) -> Self {
+        Self {
+            mode,
+            stream,
+            printed: String::new(),
+            diverged: false,
+        }
+    }
+
+    fn emit_delta(&mut self, delta: &str) -> Result<(), CliError> {
+        if delta.is_empty() {
+            return Ok(());
+        }
+        match self.mode {
+            OutputMode::Text => write_stdout(delta)?,
+            OutputMode::Json => {
+                write_stdout(&format!("{}\n", serde_json::json!({ "delta": delta })))?;
+            }
+        }
+        self.printed.push_str(delta);
+        Ok(())
+    }
+
+    /// Print only appended text. A rewrite stops streaming until completion.
+    fn progress(&mut self, text: &str) -> Result<(), CliError> {
+        if !self.stream || self.diverged {
+            return Ok(());
+        }
+        if !text.starts_with(self.printed.as_str()) {
+            self.diverged = true;
+            eprintln!(
+                "chuzz-agent: the reply was rewritten while streaming; the rest prints when it completes"
+            );
+            return Ok(());
+        }
+        let delta = text[self.printed.len()..].to_owned();
+        self.emit_delta(&delta)
+    }
+
+    fn finish(
+        &mut self,
+        site: &str,
+        reply: &str,
+        href: &str,
+        elapsed: Duration,
+    ) -> Result<(), CliError> {
+        let prefix_ok = reply.starts_with(self.printed.as_str());
+        if self.stream && prefix_ok {
+            let rest = reply[self.printed.len()..].to_owned();
+            self.emit_delta(&rest)?;
+        }
+        match self.mode {
+            OutputMode::Text => {
+                if !self.stream {
+                    write_stdout(reply)?;
+                } else if !prefix_ok {
+                    // Streamed text is not a prefix of the final reply.
+                    eprintln!(
+                        "chuzz-agent: the streamed text differs from the final reply; printing it in full"
+                    );
+                    write_stdout("\n")?;
+                    write_stdout(reply)?;
+                }
+                write_stdout("\n")
+            }
+            OutputMode::Json => {
+                let object = serde_json::json!({
+                    "site": site,
+                    "response": reply,
+                    "href": href,
+                    "elapsedMs": u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                });
+                write_stdout(&format!("{object}\n"))
+            }
+        }
+    }
+
+    /// End a partly streamed text line so the error does not run into it.
+    fn abort(&self) {
+        if self.stream && self.mode == OutputMode::Text && !self.printed.is_empty() {
+            let _ = write_stdout("\n");
+        }
+    }
+}

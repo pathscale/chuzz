@@ -20,6 +20,8 @@ pub struct AskCommand {
     pub prompt: PromptSource,
     pub output: OutputMode,
     pub stream: bool,
+    /// How long `ask` waits for the reply to finish, from just before sending.
+    pub response_timeout: Duration,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -47,6 +49,7 @@ pub enum ParseOutcome {
 }
 
 const DEFAULT_TIMEOUT_MS: u64 = 60_000;
+const DEFAULT_ASK_TIMEOUT_SECS: u64 = 180;
 
 pub fn usage_text() -> String {
     [
@@ -56,7 +59,8 @@ pub fn usage_text() -> String {
         "Commands:",
         "  login [--json]",
         "  status [--json]",
-        "  ask [--file <PATH>] [--json] [--stream] [PROMPT]",
+        "  ask [--file <PATH>] [--json] [--stream] [--timeout-secs <S>] [PROMPT]",
+        "                         --timeout-secs: wait for the reply (default: 180)",
         "  new [--json]",
         "  logout [--json] [--keep-data]   (default: stop host, remove cookies and site storage)",
         "",
@@ -307,6 +311,7 @@ fn parse_ask_flags(
 ) -> Result<Option<AskCommand>, String> {
     let mut output = OutputMode::Text;
     let mut stream = false;
+    let mut response_timeout_secs = DEFAULT_ASK_TIMEOUT_SECS;
     let mut file_path: Option<PathBuf> = None;
     let mut positional_parts: Vec<String> = Vec::new();
     let mut literal_only = false;
@@ -331,6 +336,18 @@ fn parse_ask_flags(
             }
             "--stream" => {
                 stream = true;
+                i += 1;
+            }
+            "--timeout-secs" => {
+                i += 1;
+                let value = tail
+                    .get(i)
+                    .ok_or_else(|| "--timeout-secs requires a positive integer".to_owned())?;
+                response_timeout_secs = value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|secs| *secs > 0)
+                    .ok_or_else(|| format!("invalid --timeout-secs value '{value}'"))?;
                 i += 1;
             }
             "--file" => {
@@ -403,6 +420,7 @@ fn parse_ask_flags(
         prompt,
         output,
         stream,
+        response_timeout: Duration::from_secs(response_timeout_secs),
     }))
 }
 

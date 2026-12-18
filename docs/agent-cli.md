@@ -103,26 +103,96 @@ chuzz-agent gemini ask --file task.md
 cat task.md | chuzz-agent gemini ask
 chuzz-agent gemini ask --json "Review this implementation"
 chuzz-agent gemini ask --stream "Write a Rust implementation"
+chuzz-agent gemini ask --timeout-secs 600 --file long-task.md
 chuzz-agent gemini new              # start a new conversation
 chuzz-agent gemini logout           # stop the host, remove cookies and site storage
 chuzz-agent gemini logout --keep-data  # only stop the host
 ```
 
 Global options: `--profile <dir>`, `--headless-bin <path>` (else `CHUZZ_HEADLESS_BIN`, else
-`chuzz-headless` next to `chuzz-agent`), `--timeout-ms <ms>` (default 60000).
+`chuzz-headless` next to `chuzz-agent`), `--timeout-ms <ms>` (default 60000, per control
+request). `ask --timeout-secs <s>` bounds the wait for the whole reply (default 180).
 
 The prompt comes from the argument, from `--file`, or from stdin when neither is given. Multiline
-text is kept as is. The reply goes to stdout: plain text by default, with code blocks kept
-intact, or one JSON object with `--json`. Everything else goes to stderr.
+text is kept as is; outer whitespace is trimmed. The reply goes to stdout and nothing else does:
+the trimmed `innerText` of the newest model reply plus a newline, or one JSON object
+(`site`, `response`, `href`, `elapsedMs`) with `--json`. Progress and diagnostics go to stderr.
+
+`ask` continues the conversation the host has open. `new` loads https://gemini.google.com/app,
+which is a fresh chat; the next `ask` starts there.
+
+With `--stream`, text is printed as the reply grows, appended only. If the page rewrites text
+already printed, streaming pauses; at completion the rest is printed when the final reply still
+starts with what was printed, otherwise the final reply follows in full after a newline (stderr
+says so). With `--json --stream`, each new piece is a `{"delta": "..."}` line before the final
+object.
 
 | Exit code | Meaning |
 | --- | --- |
 | 0 | Success |
 | 2 | Usage error |
 | 3 | Not signed in, or sign-in state unknown (run `login`) |
-| 4 | Timed out |
-| 5 | Page or runtime error |
+| 4 | Timed out (control request, or no complete reply within `--timeout-secs`) |
+| 5 | Page or runtime error (no editor, prompt did not land, send had no effect) |
+| 6 | Reply finished but no text could be extracted |
 | 130 | Interrupted |
+
+## How `ask` drives the page
+
+All selectors are in the adapter table (`apps/chuzz/src/agent_cli/adapter.rs`); the steps are
+in `apps/chuzz/src/agent_cli/ask.rs`. Every step uses the existing control requests: `evaluate`,
+`waitForIdle`, `inspect`, and `act` (focus, click, key input).
+
+1. Preconditions. Reattach or start the host. If the page is not on gemini.google.com (and not
+   on the Google sign-in host) load the adapter URL. The sign-in check is the same probe and
+   classifier `status` uses (see [How sign-in state is decided](#how-sign-in-state-is-decided)).
+   `ask` goes on only when `auth` is `signed_in`. For `signed_out` and `unknown` it exits 3 and
+   stderr names the state and the reason, never the account.
+2. Baseline. Wait while an earlier reply is still generating, then count the elements matching
+   each response selector.
+3. Prompt. A page script finds the editor, tags it `data-chuzz-agent="editor"`, focuses it and
+   empties any leftover draft with DOM node calls. The tagged node is looked up in the semantic
+   tree and given engine focus. Prompts up to 256 characters are typed with engine key input
+   (Shift+Enter for line breaks) if the first key shows up in the editor. Otherwise the text is
+   inserted at the end of the editor in 4 KiB chunks by a page script: `execCommand('insertText')`
+   when the page supports it, else DOM text nodes in `<p>` blocks plus an `input` event, which
+   the editor's mutation observer picks up. Never `innerHTML`. The editor text is then compared
+   with the prompt, whitespace ignored.
+4. Send. The first enabled send button is tagged and clicked through the semantic tree; with no
+   enabled button, Enter is pressed in the editor. The send counts as taken when a new reply
+   appears, something goes busy, or the editor empties within 15 s; otherwise Enter is tried once.
+5. Completion. Every 500 ms: the newest element of the first response selector whose count
+   grew is the reply. It is done when no busy selector matches and its text is non-empty and the
+   same as on the previous poll. Polls sleep between `evaluate` calls and stop at the deadline.
+6. Extraction. The reply text is the `innerText` (else `textContent`) of the first
+   response-text match inside the reply, else of the reply element, trimmed.
+
+| Adapter field | Gemini value | Used for |
+| --- | --- | --- |
+| `editor_selectors` | `div[role='textbox'][aria-label*='prompt' i]`, ..., `div.ql-editor[contenteditable='true']` | Prompt box |
+| `send_selectors` | `button[aria-label*='Send message' i]`, `button[aria-label='Send']`, `button[aria-label*='Submit' i]`, `button.send-button` | Send button (first enabled) |
+| `send_names` | `Send message`, `Send`, `Submit` | Semantic fallback for the send button |
+| `response_selectors` | `model-response`, `[data-message-author-role='model']`, `.model-response-text` | One element per reply |
+| `response_text_selectors` | `message-content`, `.markdown`, `.model-response-text` | Reply body inside a reply |
+| `busy_selectors` | `button[aria-label*='Stop response' i]`, `button[aria-label*='Stop generating' i]` | Generating, anywhere |
+| `response_busy_selectors` | `[aria-busy='true']` | Generating, inside the newest reply |
+
+When Gemini changes its markup, update the table; `status --json` shows which editor, send,
+busy and sign-in selectors matched.
+
+### Manual check
+
+On a signed-in profile:
+
+1. `chuzz-agent gemini new`, then `chuzz-agent gemini ask "Reply with the single word PONG"`.
+   Expect `PONG` on stdout, exit 0, and stderr naming the insertion path used.
+2. `chuzz-agent gemini ask "What word did you just reply with?"` continues the chat (mentions
+   PONG).
+3. `printf 'line one\nline two\n' | chuzz-agent gemini ask --stream` prints text as it grows and
+   ends with a newline. Add `--json` to see delta lines and the final object.
+4. `chuzz-agent gemini ask --timeout-secs 1 "Write a long essay"` exits 4.
+5. `chuzz-agent --profile <empty dir> gemini ask hi` exits 3, prints the auth state and reason,
+   and says to run `login`.
 
 ## Logout
 
@@ -155,11 +225,13 @@ chuzz gets a matching `rsa-verify` feature and this command switches to it.
 
 ## What the engine still has to provide
 
-`login`, `status`, `new` and `logout` work. `ask` stops with a message naming what is
-missing, because these are browser capabilities Chuzz does not have yet, not client work:
+`login`, `status`, `new`, `logout` and `ask` are implemented. These browser capabilities are
+still missing, and are fixed in the engine, not the client:
 
 - Typing into a `contenteditable` element. Gemini's prompt box is one. The control protocol's
-  value setting refuses it, and key input has no text-insertion default action.
+  value setting refuses it, and key input has no text-insertion default action. Until it does,
+  `ask` falls back to page text insertion (step 3 above); once key input types into
+  `contenteditable`, short prompts take the key path with no client change.
 - The JavaScript the Gemini and Google sign-in pages run: `Date`, labeled statements,
   `super.x`, tagged templates, generators, non-blocking `await`, dynamically inserted scripts,
   ES modules with `import()`, and `XMLHttpRequest`/`fetch` with streamed responses, among others.

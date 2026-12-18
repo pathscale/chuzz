@@ -1,10 +1,12 @@
 pub mod adapter;
 pub mod args;
 #[cfg(unix)]
+mod ask;
+#[cfg(unix)]
 pub mod session;
 
 use adapter::{SiteAdapter, find_adapter, known_adapter_names};
-use args::{AskCommand, CliInvocation, Command, OutputMode, ParseOutcome, parse_args, read_prompt};
+use args::{CliInvocation, Command, OutputMode, ParseOutcome, parse_args, read_prompt};
 use serde::{Deserialize, Serialize};
 
 pub const EXIT_OK: i32 = 0;
@@ -12,6 +14,7 @@ pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_NOT_SIGNED_IN: i32 = 3;
 pub const EXIT_TIMEOUT: i32 = 4;
 pub const EXIT_RUNTIME: i32 = 5;
+pub const EXIT_EXTRACTION: i32 = 6;
 pub const EXIT_INTERRUPTED: i32 = 130;
 
 #[derive(Debug)]
@@ -38,6 +41,13 @@ impl CliError {
     pub fn runtime(message: impl Into<String>) -> Self {
         Self {
             code: EXIT_RUNTIME,
+            message: message.into(),
+        }
+    }
+
+    pub fn extraction(message: impl Into<String>) -> Self {
+        Self {
+            code: EXIT_EXTRACTION,
             message: message.into(),
         }
     }
@@ -360,7 +370,7 @@ async fn run_command(
             Ok(EXIT_OK)
         }
         Command::Ask(ask) => {
-            run_ask_stub(
+            ask::run_ask(
                 reactor_handle,
                 &profile_dir,
                 adapter,
@@ -371,47 +381,6 @@ async fn run_command(
             .await
         }
     }
-}
-
-#[cfg(unix)]
-async fn run_ask_stub(
-    reactor_handle: &nagoya::reactor::Handle,
-    profile_dir: &std::path::Path,
-    adapter: &'static SiteAdapter,
-    invocation: &CliInvocation,
-    ask: &AskCommand,
-    prompt: &str,
-) -> Result<i32, CliError> {
-    let mut attached = session::ensure_session(
-        reactor_handle,
-        profile_dir,
-        adapter,
-        invocation.headless_bin.as_deref(),
-        invocation.timeout,
-    )
-    .await?;
-    session::wait_for_idle(&mut attached.client, invocation.timeout).await?;
-    let probe = probe_page(&mut attached.client, adapter, invocation.timeout).await?;
-    if !classify_signed_in(adapter, &probe) {
-        eprintln!(
-            "chuzz-agent: not signed in to {} in profile {}; run `chuzz-agent {} login` first",
-            adapter.name,
-            profile_dir.display(),
-            adapter.name
-        );
-        return Ok(EXIT_NOT_SIGNED_IN);
-    }
-    let mode = match (ask.output, ask.stream) {
-        (OutputMode::Json, true) => "json+stream",
-        (OutputMode::Json, false) => "json",
-        (OutputMode::Text, true) => "text+stream",
-        (OutputMode::Text, false) => "text",
-    };
-    Err(CliError::runtime(format!(
-        "ask is not implemented yet ({} bytes prepared for site '{}', mode {mode}): missing contenteditable prompt insertion (blitz-control-protocol SetValue rejects contenteditable with notEditable and blitz-dom InputCommand::Key has no contenteditable text-insertion default action), send-button dispatch, and busy/response completion polling",
-        prompt.len(),
-        adapter.name
-    )))
 }
 
 #[cfg(unix)]
@@ -504,12 +473,6 @@ async fn probe_page(
     let value = session::evaluate(client, script, timeout).await?;
     serde_json::from_value::<PageProbe>(value)
         .map_err(|error| CliError::runtime(format!("decoding page status probe: {error}")))
-}
-
-/// True only for positive evidence of a signed-in session. Unknown is not
-/// signed in.
-fn classify_signed_in(adapter: &SiteAdapter, probe: &PageProbe) -> bool {
-    classify_auth(adapter, probe).state == AuthState::SignedIn
 }
 
 /// Signed in only when the page is on the adapter's own host, shows account
