@@ -7,6 +7,8 @@ pub struct SiteAdapter {
     pub url: &'static str,
     pub signed_out_hosts: &'static [&'static str],
     pub sign_in_selectors: &'static [&'static str],
+    /// Visible text of a sign-in link or button that has no label or href to match.
+    pub sign_in_names: &'static [&'static str],
     /// Selectors for a signed-in account control (positive evidence).
     pub account_selectors: &'static [&'static str],
     /// An aria-label containing one of these, followed by ':', '(' or '-' and a
@@ -37,6 +39,7 @@ pub static GEMINI_ADAPTER: SiteAdapter = SiteAdapter {
         "button[aria-label*='Sign in' i]",
         "a[href*='accounts.google.com/ServiceLogin']",
     ],
+    sign_in_names: &["Sign in"],
     account_selectors: &["a[href*='accounts.google.com/SignOutOptions']"],
     account_label_prefixes: &["Google Account"],
     editor_selectors: &[

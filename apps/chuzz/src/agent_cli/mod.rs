@@ -265,7 +265,7 @@ async fn run_command(
             )
             .await?;
             session::wait_for_idle(&mut attached.client, invocation.timeout).await?;
-            let probe = probe_page(&mut attached.client, adapter, invocation.timeout).await?;
+            let probe = probe_settled(&mut attached.client, adapter, invocation.timeout).await?;
             let auth = classify_auth(adapter, &probe);
             let signed_in = auth.state == AuthState::SignedIn;
             let report = StatusReport {
@@ -305,7 +305,7 @@ async fn run_command(
             )
             .await?;
             session::wait_for_idle(&mut attached.client, invocation.timeout).await?;
-            let probe = probe_page(&mut attached.client, adapter, invocation.timeout).await?;
+            let probe = probe_settled(&mut attached.client, adapter, invocation.timeout).await?;
             let auth = classify_auth(adapter, &probe);
             let signed_in = auth.state == AuthState::SignedIn;
             let report = StatusReport {
@@ -356,7 +356,7 @@ async fn run_command(
             .await?;
             session::navigate(&mut attached.client, adapter.url, invocation.timeout).await?;
             session::wait_for_idle(&mut attached.client, invocation.timeout).await?;
-            let probe = probe_page(&mut attached.client, adapter, invocation.timeout).await?;
+            let probe = probe_settled(&mut attached.client, adapter, invocation.timeout).await?;
             let report = ActionReport {
                 site: adapter.name.to_owned(),
                 action: "new",
@@ -383,6 +383,35 @@ async fn run_command(
     }
 }
 
+/// Longest wait for a single-page app to render after the page reports idle.
+#[cfg(unix)]
+const SETTLE_WINDOW: std::time::Duration = std::time::Duration::from_secs(45);
+#[cfg(unix)]
+const SETTLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Probe until the page shows something that decides auth (a sign-in control
+/// or account evidence). Idle comes before an app
+/// renders its lazily loaded parts, so a single probe can see an empty shell.
+#[cfg(unix)]
+async fn probe_settled(
+    client: &mut blitz_control_protocol::client::Client,
+    adapter: &SiteAdapter,
+    timeout: std::time::Duration,
+) -> Result<PageProbe, CliError> {
+    let give_up = std::time::Instant::now() + SETTLE_WINDOW.min(timeout);
+    loop {
+        let probe = probe_page(client, adapter, timeout).await?;
+        // The editor shows for signed-out users too; only these decide auth.
+        let settled =
+            probe.matched_sign_in_selector.is_some() || probe.matched_account_evidence.is_some();
+        if settled || std::time::Instant::now() >= give_up {
+            return Ok(probe);
+        }
+        nagoya::sleep(SETTLE_INTERVAL).await;
+        session::wait_for_idle(client, timeout).await?;
+    }
+}
+
 #[cfg(unix)]
 async fn probe_page(
     client: &mut blitz_control_protocol::client::Client,
@@ -397,6 +426,8 @@ async fn probe_page(
         .map_err(|error| CliError::runtime(format!("encoding busy selectors: {error}")))?;
     let sign_in_json = serde_json::to_string(adapter.sign_in_selectors)
         .map_err(|error| CliError::runtime(format!("encoding sign-in selectors: {error}")))?;
+    let sign_in_names_json = serde_json::to_string(adapter.sign_in_names)
+        .map_err(|error| CliError::runtime(format!("encoding sign-in names: {error}")))?;
     let account_json = serde_json::to_string(adapter.account_selectors)
         .map_err(|error| CliError::runtime(format!("encoding account selectors: {error}")))?;
     let prefixes_json = serde_json::to_string(adapter.account_label_prefixes)
@@ -455,6 +486,16 @@ async fn probe_page(
             var send = firstMatch({sends_json});\
             var busy = firstMatch({busy_json});\
             var signIn = firstVisible({sign_in_json}, true);\
+            if (signIn === null) {{\
+                var names = {sign_in_names_json};\
+                var controls = document.querySelectorAll('a, button');\
+                for (var c = 0; c < controls.length && signIn === null; c++) {{\
+                    var text = String(controls[c].textContent || '').trim();\
+                    for (var m = 0; m < names.length; m++) {{\
+                        if (text === names[m] && visible(controls[c], true)) {{ signIn = 'text:' + names[m]; break; }}\
+                    }}\
+                }}\
+            }}\
             var account = accountEvidence({account_json}, {prefixes_json});\
             return {{\
                 title: String(document.title || ''),\
