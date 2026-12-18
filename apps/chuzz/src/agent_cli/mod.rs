@@ -401,9 +401,10 @@ async fn probe_settled(
     let give_up = std::time::Instant::now() + SETTLE_WINDOW.min(timeout);
     loop {
         let probe = probe_page(client, adapter, timeout).await?;
-        // The editor shows for signed-out users too; only these decide auth.
-        let settled =
-            probe.matched_sign_in_selector.is_some() || probe.matched_account_evidence.is_some();
+        // Done as soon as auth is decided either way (a sign-in control, account
+        // evidence, or the sign-in host itself). The editor shows for signed-out
+        // users too, so it decides nothing.
+        let settled = classify_auth(adapter, &probe).state != AuthState::Unknown;
         if settled || std::time::Instant::now() >= give_up {
             return Ok(probe);
         }
