@@ -261,6 +261,7 @@ async fn run_command(
                 &profile_dir,
                 adapter,
                 invocation.headless_bin.as_deref(),
+                adapter.url,
                 invocation.timeout,
             )
             .await?;
@@ -301,6 +302,7 @@ async fn run_command(
                 &profile_dir,
                 adapter,
                 invocation.headless_bin.as_deref(),
+                adapter.sign_in_url,
                 invocation.timeout,
             )
             .await?;
@@ -351,6 +353,7 @@ async fn run_command(
                 &profile_dir,
                 adapter,
                 invocation.headless_bin.as_deref(),
+                adapter.url,
                 invocation.timeout,
             )
             .await?;

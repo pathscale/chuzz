@@ -301,6 +301,7 @@ pub(super) async fn run_ask(
         profile_dir,
         adapter,
         invocation.headless_bin.as_deref(),
+        adapter.url,
         timeout,
     )
     .await?;

@@ -205,6 +205,7 @@ pub async fn ensure_session(
     profile_dir: &Path,
     adapter: &SiteAdapter,
     headless_override: Option<&Path>,
+    start_url: &str,
     timeout: Duration,
 ) -> Result<AttachedSession, CliError> {
     if let Some(existing) = read_session_record(profile_dir)? {
@@ -231,6 +232,7 @@ pub async fn ensure_session(
         profile_dir,
         adapter,
         headless_override,
+        start_url,
         timeout,
     )
     .await
@@ -278,6 +280,7 @@ async fn spawn_session(
     profile_dir: &Path,
     adapter: &SiteAdapter,
     headless_override: Option<&Path>,
+    start_url: &str,
     timeout: Duration,
 ) -> Result<AttachedSession, CliError> {
     let headless_bin = resolve_headless_binary(headless_override)?;
@@ -287,7 +290,7 @@ async fn spawn_session(
 
     let mut command = nagoya::process::Command::new(&headless_bin);
     command
-        .arg(adapter.url)
+        .arg(start_url)
         .env("CHUZZ_HEADLESS_MODE", "qa")
         .env("CHUZZ_PROFILE_DIR", profile_dir)
         .env("CHUZZ_CACHE_DIR", profile_dir)
@@ -357,7 +360,7 @@ async fn spawn_session(
         site: adapter.name.to_owned(),
         pid,
         descriptor_path: canonical_descriptor.display().to_string(),
-        initial_url: adapter.url.to_owned(),
+        initial_url: start_url.to_owned(),
     };
     write_session_record(profile_dir, &record)?;
 

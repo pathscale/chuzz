@@ -5,6 +5,8 @@ use serde::Serialize;
 pub struct SiteAdapter {
     pub name: &'static str,
     pub url: &'static str,
+    /// Where `login` starts a new session: the site's sign-in page, returning to `url`.
+    pub sign_in_url: &'static str,
     pub signed_out_hosts: &'static [&'static str],
     pub sign_in_selectors: &'static [&'static str],
     /// Visible text of a sign-in link or button that has no label or href to match.
@@ -35,6 +37,7 @@ pub struct SiteAdapter {
 pub static GEMINI_ADAPTER: SiteAdapter = SiteAdapter {
     name: "gemini",
     url: "https://gemini.google.com/app",
+    sign_in_url: "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fgemini.google.com%2Fapp",
     signed_out_hosts: &["accounts.google.com"],
     sign_in_selectors: &[
         "a[aria-label*='Sign in' i]",
