@@ -22,6 +22,8 @@ pub struct AskCommand {
     pub stream: bool,
     /// How long `ask` waits for the reply to finish, from just before sending.
     pub response_timeout: Duration,
+    /// A composer mode to switch to before sending (Gemini: Chat or Task).
+    pub mode: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -59,8 +61,9 @@ pub fn usage_text() -> String {
         "Commands:",
         "  login [--json]",
         "  status [--json]",
-        "  ask [--file <PATH>] [--json] [--stream] [--timeout-secs <S>] [PROMPT]",
+        "  ask [--file <PATH>] [--json] [--stream] [--timeout-secs <S>] [--mode <NAME>] [PROMPT]",
         "                         --timeout-secs: wait for the reply (default: 180)",
+        "                         --mode: switch the composer first (gemini: chat, task)",
         "  new [--json]",
         "  logout [--json] [--keep-data]   (default: stop host, remove cookies and site storage)",
         "",
@@ -313,6 +316,7 @@ fn parse_ask_flags(
     let mut stream = false;
     let mut response_timeout_secs = DEFAULT_ASK_TIMEOUT_SECS;
     let mut file_path: Option<PathBuf> = None;
+    let mut mode: Option<String> = None;
     let mut positional_parts: Vec<String> = Vec::new();
     let mut literal_only = false;
     let mut i = 0usize;
@@ -348,6 +352,15 @@ fn parse_ask_flags(
                     .ok()
                     .filter(|secs| *secs > 0)
                     .ok_or_else(|| format!("invalid --timeout-secs value '{value}'"))?;
+                i += 1;
+            }
+            "--mode" => {
+                i += 1;
+                let value = tail
+                    .get(i)
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| "--mode requires a mode name (e.g. task)".to_owned())?;
+                mode = Some(value.trim().to_owned());
                 i += 1;
             }
             "--file" => {
@@ -421,6 +434,7 @@ fn parse_ask_flags(
         output,
         stream,
         response_timeout: Duration::from_secs(response_timeout_secs),
+        mode,
     }))
 }
 

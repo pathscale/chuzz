@@ -20,6 +20,8 @@ pub struct SiteAdapter {
     pub send_selectors: &'static [&'static str],
     /// Accessible names of the send control, for the semantic-tree fallback.
     pub send_names: &'static [&'static str],
+    /// Accessible names of the composer's mode toggles (`ask --mode`).
+    pub mode_names: &'static [&'static str],
     /// One element per model reply. Counted before sending to spot the new one.
     pub response_selectors: &'static [&'static str],
     /// The reply body inside a response element; the element itself if none match.
@@ -57,6 +59,7 @@ pub static GEMINI_ADAPTER: SiteAdapter = SiteAdapter {
         "button.send-button",
     ],
     send_names: &["Send message", "Send", "Submit"],
+    mode_names: &["Chat", "Task"],
     response_selectors: &[
         "model-response",
         "[data-message-author-role='model']",

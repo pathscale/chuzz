@@ -354,6 +354,10 @@ pub(super) async fn run_ask(
     }
     let baseline = state.counts;
 
+    if let Some(mode) = &ask.mode {
+        select_mode(client, adapter, mode, timeout).await?;
+    }
+
     let text = normalize_prompt(prompt);
     insert_prompt(client, &scripts, adapter, &text, timeout).await?;
     send_prompt(client, &scripts, adapter, &baseline, timeout).await?;
@@ -654,6 +658,91 @@ fn chunk_pieces(pieces: Vec<Option<String>>) -> Vec<Vec<Option<String>>> {
         chunks.push(current);
     }
     chunks
+}
+
+// Whether the visible control named __NAME__ reports itself selected:
+// true/false from aria-selected, aria-pressed or aria-checked, null when it
+// carries none of them.
+const MODE_STATE_JS: &str = r#"(function () {
+  var want = __NAME__.toLowerCase();
+  var list = document.querySelectorAll('button, [role="tab"], [role="radio"], [role="option"]');
+  for (var i = 0; i < list.length; i++) {
+    var el = list[i];
+    var name = String(el.getAttribute('aria-label') || el.textContent || '').trim().toLowerCase();
+    if (name !== want) continue;
+    var r = el.getBoundingClientRect();
+    if (!r.width && !r.height) continue;
+    var attrs = ['aria-selected', 'aria-pressed', 'aria-checked'];
+    for (var k = 0; k < attrs.length; k++) {
+      var v = el.getAttribute(attrs[k]);
+      if (v === 'true') return true;
+      if (v === 'false') return false;
+    }
+    return null;
+  }
+  return null;
+})()"#;
+
+/// Switch the composer to `mode` by clicking its toggle in the semantic tree.
+/// The name must be one of the adapter's modes, and the toggle must be on the
+/// page: a mode the account is not offered stops here, naming what is shown.
+async fn select_mode(
+    client: &mut Client,
+    adapter: &SiteAdapter,
+    mode: &str,
+    timeout: Duration,
+) -> Result<(), CliError> {
+    let Some(name) = adapter
+        .mode_names
+        .iter()
+        .find(|candidate| candidate.eq_ignore_ascii_case(mode))
+    else {
+        return Err(CliError::usage(format!(
+            "unknown mode '{mode}' for {}; known modes: {}",
+            adapter.name,
+            adapter.mode_names.join(", ")
+        )));
+    };
+    let snapshot = session::inspect(client, timeout).await?;
+    let is_toggle = |node: &&SemanticNode, wanted: &str| {
+        node.visible && node.enabled && node.name.trim().eq_ignore_ascii_case(wanted)
+    };
+    let Some(node) = snapshot.nodes.iter().find(|node| is_toggle(node, name)) else {
+        let shown: Vec<&str> = adapter
+            .mode_names
+            .iter()
+            .copied()
+            .filter(|other| snapshot.nodes.iter().any(|node| is_toggle(&node, other)))
+            .collect();
+        return Err(CliError::runtime(format!(
+            "the page shows no '{name}' mode toggle (shown: {})",
+            if shown.is_empty() { "none".to_owned() } else { shown.join(", ") }
+        )));
+    };
+    let script = MODE_STATE_JS.replace("__NAME__", &js_literal(&serde_json::json!(name)));
+    let before: Option<bool> =
+        eval_as(client, script.clone(), timeout, "reading the mode toggle").await?;
+    if before == Some(true) {
+        eprintln!("chuzz-agent: composer already in {name} mode");
+        return Ok(());
+    }
+    session::act(client, AgentAction::Click { node_id: node.id }, timeout).await?;
+    session::wait_for_idle(client, timeout).await?;
+    let after: Option<bool> =
+        eval_as(client, script, timeout, "reading the mode toggle").await?;
+    match after {
+        Some(false) => Err(CliError::runtime(format!(
+            "clicked the {name} mode toggle but it did not become selected"
+        ))),
+        Some(true) => {
+            eprintln!("chuzz-agent: switched the composer to {name} mode");
+            Ok(())
+        }
+        None => {
+            eprintln!("chuzz-agent: clicked the {name} mode toggle (it reports no selected state)");
+            Ok(())
+        }
+    }
 }
 
 fn is_send_button(node: &SemanticNode, adapter: &SiteAdapter) -> bool {
