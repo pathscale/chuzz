@@ -1199,7 +1199,29 @@ const COMPAT: &str = r#"(function (g) {
         if (definitions[name] || (typeof nativeGet === 'function' && nativeGet.call(registry, name))) {
           throw new g.DOMException('The name has already been used.', 'NotSupportedError');
         }
-        if (typeof nativeDefine === 'function') { nativeDefine.call(registry, name, constructor); }
+        if (typeof nativeDefine === 'function') {
+          // observedAttributes is a sequence<DOMString>: any iterable (Lit returns a spread of
+          // Map keys, others a Set or generator), each item converted with String. The native
+          // registry reads an array of strings, so hand it one for the duration of the call.
+          var observed = constructor.observedAttributes;
+          var own = Object.prototype.hasOwnProperty.call(constructor, 'observedAttributes');
+          var saved = own ? Object.getOwnPropertyDescriptor(constructor, 'observedAttributes') : null;
+          var shadowed = false;
+          if (observed !== undefined && observed !== null) {
+            try {
+              Object.defineProperty(constructor, 'observedAttributes', { value: Array.from(observed, String), configurable: true });
+              shadowed = true;
+            } catch (error) { /* A frozen constructor keeps its own value. */ }
+          }
+          try {
+            nativeDefine.call(registry, name, constructor);
+          } finally {
+            if (shadowed) {
+              if (saved) { Object.defineProperty(constructor, 'observedAttributes', saved); }
+              else { delete constructor.observedAttributes; }
+            }
+          }
+        }
         definitions[name] = constructor;
         var pending = waiters[name] || [];
         waiters[name] = [];
