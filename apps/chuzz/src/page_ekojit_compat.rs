@@ -1063,6 +1063,20 @@ const COMPAT: &str = r#"(function (g) {
       }
       return output;
     }
+    // Native codecs: a page can decode megabytes of base64 (embedded WebAssembly),
+    // which the character loop above cannot do in reasonable time.
+    if (typeof __chuzzAtob === 'function' && typeof __chuzzBtoa === 'function') {
+      atob = function atob(value) {
+        var decoded = __chuzzAtob(String(value));
+        if (decoded === null) { throw new g.DOMException('The string to be decoded is not correctly encoded.', 'InvalidCharacterError'); }
+        return decoded;
+      };
+      btoa = function btoa(value) {
+        var encoded = __chuzzBtoa(String(value));
+        if (encoded === null) { throw new g.DOMException('The string contains characters outside of the Latin1 range.', 'InvalidCharacterError'); }
+        return encoded;
+      };
+    }
     define('btoa', btoa);
     define('atob', atob);
   }

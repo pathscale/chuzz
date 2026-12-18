@@ -231,7 +231,97 @@ fn install_network_codecs(realm: &mut RealmHost<'_>) -> Result<(), NativeFailure
     realm.register_intrinsic("__chuzzCopyBytes", 1, copy_bytes)?;
     realm.register_intrinsic("__chuzzIsByteBuffer", 1, is_byte_buffer)?;
     realm.register_intrinsic("__chuzzBytesArray", 1, bytes_array)?;
+    realm.register_intrinsic("__chuzzAtob", 1, base64_decode)?;
+    realm.register_intrinsic("__chuzzBtoa", 1, base64_encode)?;
     Ok(())
+}
+
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_digit(unit: u16) -> Option<u32> {
+    match unit {
+        0x41..=0x5a => Some(u32::from(unit - 0x41)),
+        0x61..=0x7a => Some(u32::from(unit - 0x61) + 26),
+        0x30..=0x39 => Some(u32::from(unit - 0x30) + 52),
+        0x2b => Some(62),
+        0x2f => Some(63),
+        _ => None,
+    }
+}
+
+/// HTML forgiving-base64 decode for atob: one UTF-16 unit per output byte, or
+/// null when the input is not valid base64 (the caller throws).
+fn base64_decode(
+    _realm: &mut RealmHost<'_>,
+    args: &[EkojitValue],
+) -> Result<EkojitValue, NativeFailure> {
+    let Some(EkojitValue::Utf16(units)) = args.first() else {
+        return Err(refused("atob input must be a string"));
+    };
+    let mut data: Vec<u16> = units
+        .iter()
+        .copied()
+        .filter(|unit| !matches!(unit, 0x09 | 0x0a | 0x0c | 0x0d | 0x20))
+        .collect();
+    if data.len() % 4 == 0 {
+        for _ in 0..2 {
+            if data.last() == Some(&0x3d) {
+                data.pop();
+            }
+        }
+    }
+    if data.len() % 4 == 1 {
+        return Ok(EkojitValue::Null);
+    }
+    let mut output = Vec::with_capacity(data.len() / 4 * 3 + 2);
+    let (mut buffer, mut bits) = (0u32, 0u32);
+    for unit in data {
+        let Some(digit) = base64_digit(unit) else {
+            return Ok(EkojitValue::Null);
+        };
+        buffer = (buffer << 6) | digit;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            output.push(((buffer >> bits) & 0xff) as u16);
+        }
+        buffer &= (1 << bits) - 1;
+    }
+    Ok(EkojitValue::Utf16(output))
+}
+
+/// HTML btoa: base64 of a Latin-1 string, or null when a unit is above 0xff.
+fn base64_encode(
+    _realm: &mut RealmHost<'_>,
+    args: &[EkojitValue],
+) -> Result<EkojitValue, NativeFailure> {
+    let Some(EkojitValue::Utf16(units)) = args.first() else {
+        return Err(refused("btoa input must be a string"));
+    };
+    if units.iter().any(|unit| *unit > 0xff) {
+        return Ok(EkojitValue::Null);
+    }
+    let mut output = Vec::with_capacity(units.len().div_ceil(3) * 4);
+    for chunk in units.chunks(3) {
+        let a = u32::from(chunk[0]);
+        let b = chunk.get(1).map_or(0, |unit| u32::from(*unit));
+        let c = chunk.get(2).map_or(0, |unit| u32::from(*unit));
+        let triple = (a << 16) | (b << 8) | c;
+        output.push(u16::from(BASE64_ALPHABET[(triple >> 18) as usize & 63]));
+        output.push(u16::from(BASE64_ALPHABET[(triple >> 12) as usize & 63]));
+        output.push(if chunk.len() > 1 {
+            u16::from(BASE64_ALPHABET[(triple >> 6) as usize & 63])
+        } else {
+            0x3d
+        });
+        output.push(if chunk.len() > 2 {
+            u16::from(BASE64_ALPHABET[triple as usize & 63])
+        } else {
+            0x3d
+        });
+    }
+    Ok(EkojitValue::Utf16(output))
 }
 
 fn poll_worker_network(
