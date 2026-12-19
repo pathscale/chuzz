@@ -814,12 +814,26 @@ const SCOPE_SOURCE: &str = r#"(function (g, href, name, classic) {
       }
     };
   }
-  ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'queueMicrotask', 'structuredClone', 'console',
-   'Promise', 'URL', 'URLSearchParams', 'TextEncoder', 'TextDecoder', 'crypto', 'atob', 'btoa', 'fetch',
-   'AbortController', 'AbortSignal', 'Event', 'EventTarget', 'DOMException', 'Blob', 'File', 'FileReader',
-   'FormData', 'Response', 'Request', 'Headers'
+  // The scope is the worker's globalThis, so it carries every global a worker
+  // has: the ECMAScript built-ins (libraries find the global object by
+  // checking `globalThis.Math === Math`) and the worker web APIs.
+  ['Object', 'Function', 'Array', 'Number', 'String', 'Boolean', 'Symbol', 'BigInt', 'Math', 'JSON', 'Reflect',
+   'Proxy', 'Date', 'RegExp', 'Error', 'EvalError', 'RangeError', 'ReferenceError', 'SyntaxError', 'TypeError',
+   'URIError', 'AggregateError', 'Promise', 'Map', 'Set', 'WeakMap', 'WeakSet', 'WeakRef', 'FinalizationRegistry',
+   'ArrayBuffer', 'SharedArrayBuffer', 'DataView', 'Atomics', 'Int8Array', 'Uint8Array', 'Uint8ClampedArray',
+   'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array',
+   'BigUint64Array', 'Intl', 'WebAssembly', 'NaN', 'Infinity', 'undefined', 'eval', 'isFinite', 'isNaN',
+   'parseFloat', 'parseInt', 'encodeURI', 'encodeURIComponent', 'decodeURI', 'decodeURIComponent', 'escape',
+   'unescape',
+   'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'queueMicrotask', 'structuredClone', 'console',
+   'URL', 'URLSearchParams', 'TextEncoder', 'TextDecoder', 'crypto', 'Crypto', 'SubtleCrypto', 'CryptoKey',
+   'atob', 'btoa', 'fetch', 'AbortController', 'AbortSignal', 'Event', 'EventTarget', 'MessageEvent',
+   'ErrorEvent', 'CustomEvent', 'DOMException', 'Blob', 'File', 'FileReader', 'FormData', 'Response', 'Request',
+   'Headers', 'MessageChannel', 'MessagePort', 'BroadcastChannel', 'ReadableStream', 'WritableStream',
+   'TransformStream', 'CompressionStream', 'DecompressionStream', 'TextEncoderStream', 'TextDecoderStream',
+   'indexedDB', 'IDBKeyRange', 'caches', 'locks', 'WebSocket', 'ImageData', 'OffscreenCanvas'
   ].forEach(function (key) {
-    try { var value = g[key]; if (value !== undefined) scope[key] = value; } catch (_) {}
+    try { var value = g[key]; if (value !== undefined && !(key in scope)) scope[key] = value; } catch (_) {}
   });
   return scope;
 })"#;
@@ -1279,3 +1293,4 @@ fn forward_diagnostics(
         }
     }
 }
+
