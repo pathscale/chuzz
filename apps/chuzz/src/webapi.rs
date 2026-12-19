@@ -224,8 +224,13 @@ enum Operation {
         wire: String,
         #[serde(rename = "targetOrigin")]
         target_origin: String,
+        #[serde(default)]
+        ports: Vec<u64>,
     },
     FrameRead,
+    FrameChildren {
+        context: u64,
+    },
     WebauthnInfo,
     WebauthnCreate {
         options: crate::webauthn::CreationOptions,
@@ -485,8 +490,12 @@ fn dispatch(realm: &Realm, operation: Operation) -> Result<Reply, String> {
             target,
             wire,
             target_origin,
-        } => frames::post(realm, target, wire, &target_origin).map(|()| Reply::Null),
+            ports,
+        } => {
+            frames::post(realm, target, wire, &target_origin, &ports).map(|()| Reply::Null)
+        }
         Operation::FrameRead => Ok(Reply::Json(frames::read(realm))),
+        Operation::FrameChildren { context } => Ok(Reply::Json(frames::children(realm, context))),
         Operation::PlatformBind => {
             storage::bind_platform(realm.id, None)?;
             Ok(Reply::Id(realm.id))

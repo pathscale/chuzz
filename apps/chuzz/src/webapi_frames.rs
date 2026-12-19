@@ -16,6 +16,7 @@ use super::{LIMIT, NEXT_ID, PROCESS, Realm, lock, storage};
 
 const MAX_FRAME_QUEUE_MESSAGES: usize = 1024;
 const MAX_FRAMES: usize = 4096;
+const MAX_TRANSFERRED_PORTS: usize = 64;
 
 /// The browsing context a realm runs in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +47,7 @@ struct FrameMessage {
     wire: Arc<str>,
     origin: Arc<str>,
     source: u64,
+    ports: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -56,6 +58,10 @@ pub(super) struct FrameState {
 
 struct Context {
     parent: Option<u64>,
+    /// The `<iframe>` node in the parent document, for document order.
+    node: Option<u64>,
+    /// The frame's name, as `parent.frames[name]` finds it.
+    name: Option<Arc<str>>,
     /// The realm of the document the frame shows now, and its public origin.
     realm: Option<(u64, Arc<str>)>,
     inbox: VecDeque<FrameMessage>,
@@ -96,6 +102,8 @@ fn child_context(parent: u64, node: u64) -> u64 {
             context,
             Context {
                 parent: Some(parent),
+                node: Some(node),
+                name: None,
                 realm: None,
                 inbox: VecDeque::new(),
             },
@@ -117,6 +125,8 @@ pub(super) fn attach(realm: &Realm) {
     }
     let entry = frames.contexts.entry(slot.context).or_insert(Context {
         parent: slot.parent,
+        node: None,
+        name: None,
         realm: None,
         inbox: VecDeque::new(),
     });
@@ -159,6 +169,40 @@ pub(super) fn detach(realm: &Realm) {
         .retain(|(parent, _), child| !doomed.contains(parent) && !doomed.contains(child));
 }
 
+/// Record the name a frame's window starts with.
+pub fn set_name(context: u64, name: &str) {
+    let mut process = lock(&PROCESS);
+    if let Some(entry) = process.frames.contexts.get_mut(&context) {
+        entry.name = (!name.is_empty()).then(|| Arc::from(name));
+    }
+}
+
+/// The child frames of `context`, in document order, when it is in the
+/// caller's page.
+pub(super) fn children(realm: &Realm, context: u64) -> Json {
+    let Some(slot) = realm.frame else {
+        return Json::Array(Vec::new());
+    };
+    let process = lock(&PROCESS);
+    let frames = &process.frames;
+    if frames.top_of(context) != frames.top_of(slot.context) {
+        return Json::Array(Vec::new());
+    }
+    let mut children = frames
+        .contexts
+        .iter()
+        .filter(|(_, entry)| entry.parent == Some(context))
+        .map(|(id, entry)| (entry.node.unwrap_or(u64::MAX), *id, entry.name.clone()))
+        .collect::<Vec<_>>();
+    children.sort_unstable_by_key(|(node, id, _)| (*node, *id));
+    Json::Array(
+        children
+            .into_iter()
+            .map(|(_, id, name)| json!({ "context": id, "name": name.as_deref() }))
+            .collect(),
+    )
+}
+
 pub(super) fn info(realm: &Realm) -> Json {
     let Some(slot) = realm.frame else {
         return Json::Null;
@@ -185,6 +229,7 @@ pub(super) fn post(
     target: u64,
     wire: String,
     target_origin: &str,
+    transfer: &[u64],
 ) -> Result<(), String> {
     let Some(slot) = realm.frame else {
         return Ok(());
@@ -193,8 +238,9 @@ pub(super) fn post(
         return Err("structured clone exceeds the allocation limit".to_owned());
     }
     let ready = {
-        let mut process = lock(&PROCESS);
-        let frames = &mut process.frames;
+        let mut guard = lock(&PROCESS);
+        let process = &mut *guard;
+        let (frames, ports) = (&mut process.frames, &mut process.ports.ports);
         if frames.top_of(target) != frames.top_of(slot.context) {
             return Ok(());
         }
@@ -223,10 +269,26 @@ pub(super) fn post(
         if entry.inbox.len() >= MAX_FRAME_QUEUE_MESSAGES {
             return Err("frame message queue limit reached".to_owned());
         }
+        // Transferred ports move to the receiving document's realm, as a
+        // MessagePort does when it is posted to another window.
+        if transfer.len() > MAX_TRANSFERRED_PORTS
+            || transfer
+                .iter()
+                .any(|id| !ports.get(id).is_some_and(|port| port.owner == realm.id))
+        {
+            return Err("DataCloneError: a transferred port is not owned by this window".to_owned());
+        }
+        for id in transfer {
+            if let Some(port) = ports.get_mut(id) {
+                port.owner = owner;
+                port.started = false;
+            }
+        }
         entry.inbox.push_back(FrameMessage {
             wire: Arc::from(wire),
             origin: Arc::from(realm.public_origin.as_str()),
             source: slot.context,
+            ports: transfer.to_vec(),
         });
         owner
     };
@@ -258,6 +320,7 @@ pub(super) fn read(realm: &Realm) -> Json {
                 "wire": message.wire.as_ref(),
                 "origin": message.origin.as_ref(),
                 "source": message.source,
+                "ports": message.ports,
             })
         })
         .collect::<Vec<_>>();

@@ -225,6 +225,10 @@ impl blitz_dom::HtmlParserProvider for FrameProvider {
         let frame = config
             .iframe_owner
             .map(|node| crate::webapi::frames::FrameSlot::child(self.parent, node.as_u64()));
+        let name = config.iframe_name.clone().unwrap_or_default();
+        if let Some(frame) = frame {
+            crate::webapi::frames::set_name(frame.context, &name);
+        }
         let host_config = HostInstallContext {
             net,
             base,
@@ -238,6 +242,11 @@ impl blitz_dom::HtmlParserProvider for FrameProvider {
         match PageDocument::from_html_for_engine(Arc::from(html), config, host_config, self.engine)
         {
             Ok(mut page) => {
+                // The frame's window.name starts as its iframe's name attribute.
+                let name = serde_json::to_string(&name).unwrap_or_else(|_| "\"\"".to_owned());
+                if let Err(error) = page.eval(&format!("window.name = {name};")) {
+                    eprintln!("frame name error: {error}");
+                }
                 if let Err(error) = page.execute_scripts() {
                     eprintln!("frame script error: {error}");
                 }

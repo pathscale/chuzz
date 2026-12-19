@@ -115,7 +115,10 @@ const SOURCE: &str = r#"(function (g) {
     });
     return read(graph.top);
   }
-  function eventFor(target, data) { return { type: 'message', data: data, target: target, currentTarget: target, origin: g.location && g.location.origin || 'null', ports: [] }; }
+  // A MessagePort event's origin is empty; a BroadcastChannel event carries the
+  // page's origin, which a document without one reports as 'null'.
+  function pageOrigin() { try { return g.location && g.location.origin || 'null'; } catch (_) { return 'null'; } }
+  function eventFor(target, data) { return { type: 'message', data: data, target: target, currentTarget: target, origin: target instanceof MessagePort ? '' : pageOrigin(), ports: [] }; }
   function dispatch(target, event) {
     var list = (target._listeners.message || []).slice(), firstError = null;
     list.forEach(function (fn) {
@@ -194,35 +197,59 @@ const SOURCE: &str = r#"(function (g) {
   var frameInfo = null;
   try { frameInfo = call({ op: 'frame-info' }); } catch (_) { frameInfo = null; }
   var frameProxies = Object.create(null);
-  function postToFrame(context, message, options) {
+  function postToFrame(context, message, options, transfer) {
     var targetOrigin = options;
-    if (options !== null && typeof options === 'object') targetOrigin = options.targetOrigin;
+    if (options !== null && typeof options === 'object') { targetOrigin = options.targetOrigin; transfer = options.transfer; }
     targetOrigin = targetOrigin === undefined ? '/' : String(targetOrigin);
-    call({ op: 'frame-post', target: context, wire: encode(message), targetOrigin: targetOrigin });
+    var moved = [];
+    if (transfer != null) {
+      if (typeof transfer !== 'object' || typeof transfer.length !== 'number') fail('TypeError', 'Transfer list must be a sequence');
+      for (var i = 0; i < transfer.length; i++) {
+        var port = transfer[i];
+        if (!(port instanceof MessagePort) || port._closed) fail('DataCloneError', 'Only open MessagePorts can be transferred');
+        if (moved.indexOf(port) !== -1) fail('DataCloneError', 'A port appears twice in the transfer list');
+        moved.push(port);
+      }
+    }
+    var wire = encode(message);
+    call({ op: 'frame-post', target: context, wire: wire, targetOrigin: targetOrigin, ports: moved.map(function (port) { return port._id; }) });
+    // The ports now belong to the receiving window: this side is neutered.
+    moved.forEach(function (port) { port._closed = true; delete ports[port._id]; });
   }
   function windowFor(context) {
     if (context == null || !frameInfo) return null;
     if (context === frameInfo.self) return g;
     var proxy = frameProxies[context];
     if (proxy) return proxy;
-    proxy = {};
+    var base = {};
     var self = function () { return proxy; };
-    Object.defineProperties(proxy, {
-      postMessage: { value: function postMessage(message, options) { postToFrame(context, message, options); } },
+    Object.defineProperties(base, {
+      postMessage: { value: function postMessage(message, options, transfer) { postToFrame(context, message, options, transfer); } },
       window: { get: self }, self: { get: self }, frames: { get: self },
       parent: { get: function () { return context === frameInfo.top ? proxy : windowFor(frameParent(context)); } },
       top: { get: function () { return windowFor(frameInfo.top); } },
-      closed: { value: false }, length: { value: 0 },
+      closed: { value: false },
+      length: { get: function () { return frameChildren(context).length; } },
       opener: { value: null },
       focus: { value: function focus() {} }, blur: { value: function blur() {} }, close: { value: function close() {} }
     });
+    // Child frames by index or name, as window[i] and window.frames[name] find them.
+    proxy = typeof Proxy === 'function' ? new Proxy(base, { get: function (target, key) {
+      if (typeof key !== 'string' || key in target) return target[key];
+      var children = frameChildren(context);
+      if (/^(?:0|[1-9][0-9]*)$/.test(key)) { var child = children[Number(key)]; return child ? windowFor(child.context) : undefined; }
+      for (var i = 0; i < children.length; i++) if (children[i].name === key) return windowFor(children[i].context);
+      return undefined;
+    } }) : base;
     frameProxies[context] = proxy;
     return proxy;
   }
+  function frameChildren(context) { return call({ op: 'frame-children', context: context }) || []; }
   // Only this frame's own parent chain is known here; others report the top.
   function frameParent(context) { return context === frameInfo.self ? frameInfo.parent : frameInfo.top; }
+  if (typeof g.name !== 'string') g.name = '';
   if (frameInfo) {
-    g.postMessage = function postMessage(message, options) { postToFrame(frameInfo.self, message, options); };
+    g.postMessage = function postMessage(message, options, transfer) { postToFrame(frameInfo.self, message, options, transfer); };
     if (frameInfo.parent != null) {
       g.parent = windowFor(frameInfo.parent);
       g.top = windowFor(frameInfo.top);
@@ -232,6 +259,7 @@ const SOURCE: &str = r#"(function (g) {
     if (IFrame && IFrame.prototype && typeof g.__ekojitIframeNode === 'function') {
       Object.defineProperty(IFrame.prototype, 'contentWindow', { configurable: true, get: function () {
         if (this.isConnected === false) return null;
+        if (isBlankFrame(this)) return blankWindowFor(this);
         var node = g.__ekojitIframeNode(this);
         return node == null ? null : windowFor(call({ op: 'frame-child', node: node }));
       } });
@@ -239,6 +267,47 @@ const SOURCE: &str = r#"(function (g) {
       // heap per page, which realms do not share.
       Object.defineProperty(IFrame.prototype, 'contentDocument', { configurable: true, get: function () { return null; } });
     }
+  }
+  // An iframe with no src shows about:blank: same-origin, with no document of
+  // its own here. Its window inherits this realm's built-ins, which is what
+  // scripts read from it (a clean JSON or Array), and has no document, so a
+  // write meant for the frame cannot land in this page.
+  var blankWindows = typeof WeakMap === 'function' ? new WeakMap() : null;
+  // The globals a blank frame's window reads from this realm.
+  var blankGlobals = ['Object', 'Function', 'Array', 'String', 'Number', 'Boolean', 'Symbol', 'BigInt',
+    'Date', 'RegExp', 'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError',
+    'JSON', 'Math', 'Reflect', 'Proxy', 'Promise', 'Map', 'Set', 'WeakMap', 'WeakSet', 'WeakRef',
+    'ArrayBuffer', 'SharedArrayBuffer', 'DataView', 'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array',
+    'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array',
+    'Intl', 'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'encodeURI', 'encodeURIComponent', 'decodeURI',
+    'decodeURIComponent', 'escape', 'unescape', 'NaN', 'Infinity', 'undefined', 'eval',
+    'TextEncoder', 'TextDecoder', 'URL', 'URLSearchParams', 'atob', 'btoa', 'crypto', 'performance',
+    'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'queueMicrotask', 'navigator', 'console'];
+  function isBlankFrame(element) {
+    if (element.hasAttribute('srcdoc')) return false;
+    var src = element.getAttribute('src');
+    return src == null || /^\s*(?:about:blank)?\s*$/i.test(src);
+  }
+  function blankWindowFor(element) {
+    var existing = blankWindows ? blankWindows.get(element) : element.__chuzzBlankWindow;
+    if (existing) return existing;
+    var blank = {};
+    var self = function () { return blank; };
+    blankGlobals.forEach(function (name) {
+      Object.defineProperty(blank, name, { configurable: true, get: function () { return g[name]; } });
+    });
+    Object.defineProperties(blank, {
+      window: { get: self }, self: { get: self }, frames: { get: self }, globalThis: { get: self },
+      parent: { get: function () { return g; } },
+      top: { get: function () { return g.top; } },
+      frameElement: { get: function () { return element; } },
+      document: { value: null },
+      closed: { value: false }, length: { value: 0 },
+      postMessage: { value: function postMessage() {} }
+    });
+    if (blankWindows) blankWindows.set(element, blank);
+    else Object.defineProperty(element, '__chuzzBlankWindow', { value: blank });
+    return blank;
   }
   function deliverFrameMessages() {
     if (!frameInfo) return;
@@ -250,7 +319,8 @@ const SOURCE: &str = r#"(function (g) {
       Object.defineProperty(event, 'origin', { value: item.origin, configurable: true });
       Object.defineProperty(event, 'source', { value: windowFor(item.source), configurable: true });
       Object.defineProperty(event, 'lastEventId', { value: '', configurable: true });
-      Object.defineProperty(event, 'ports', { value: [], configurable: true });
+      var received = (item.ports || []).map(function (id) { return ports[id] || new MessagePort(id); });
+      Object.defineProperty(event, 'ports', { value: received, configurable: true });
       g.dispatchEvent(event);
     });
   }
