@@ -333,6 +333,44 @@ const PAGE_SOURCE: &str = r#"(function (g) {
     if (typeof DOMException === 'function') return new DOMException(message, name);
     var error = new Error(message); error.name = name; return error;
   }
+
+  // MessagePorts in a transfer list travel as ids beside the message: the
+  // sender releases them, the receiver adopts them and gets fresh port objects.
+  var PortMessage = '__chuzzWorkerPorts';
+  function platform(op) {
+    var result = JSON.parse(__chuzzPlatformCall(JSON.stringify(op)));
+    if (result && result.error) { var error = new Error(result.error); error.name = 'DataCloneError'; throw error; }
+    return result && result.value;
+  }
+  function splitTransfer(list) {
+    var moved = [], rest = [];
+    (list || []).forEach(function (item) {
+      if (typeof g.MessagePort === 'function' && item instanceof g.MessagePort) {
+        if (item._closed) throw domError('DataCloneError', 'Only open MessagePorts can be transferred');
+        if (moved.indexOf(item) !== -1) throw domError('DataCloneError', 'A port appears twice in the transfer list');
+        moved.push(item);
+      } else rest.push(item);
+    });
+    return { moved: moved, rest: rest };
+  }
+  function sendWithPorts(send, message, list) {
+    var split = splitTransfer(list);
+    if (!split.moved.length) return send(message, list);
+    var ids = split.moved.map(function (port) { return port._id; });
+    platform({ op: 'port-release', ports: ids });
+    var envelope = {}; envelope[PortMessage] = ids; envelope.data = message;
+    var outcome = send(envelope, split.rest);
+    if (outcome !== true) { platform({ op: 'port-adopt', ports: ids }); return outcome; }
+    split.moved.forEach(function (port) { port._closed = true; });
+    return true;
+  }
+  function receivePorts(data) {
+    if (!data || typeof data !== 'object' || !Array.isArray(data[PortMessage])) return { data: data, ports: [] };
+    var ids = data[PortMessage].filter(function (id) { return typeof id === 'number'; });
+    platform({ op: 'port-adopt', ports: ids });
+    var Port = g.MessagePort;
+    return { data: data.data, ports: typeof Port === 'function' ? ids.map(function (id) { return new Port(id); }) : [] };
+  }
   function listen(target, type, callback) {
     if (typeof callback !== 'function' && !(callback && typeof callback.handleEvent === 'function')) return;
     var list = target._listeners[type] || (target._listeners[type] = []);
@@ -368,7 +406,8 @@ const PAGE_SOURCE: &str = r#"(function (g) {
       if (typeof list === 'object' && !(Symbol.iterator in list)) list = list.transfer;
       if (list !== undefined && list !== null) list = Array.from(list);
     }
-    var outcome = post(this._id, message, list === undefined ? null : list);
+    var id = this._id;
+    var outcome = sendWithPorts(function (data, rest) { return post(id, data, rest === undefined ? null : rest); }, message, list);
     if (outcome !== true) throw domError('DataCloneError', "Failed to execute 'postMessage' on 'Worker': " + outcome);
   };
   Worker.prototype.terminate = function () {
@@ -386,7 +425,8 @@ const PAGE_SOURCE: &str = r#"(function (g) {
     if (kind === 'closed') { delete live[id]; return; }
     if (!worker) return;
     if (kind === 'message') {
-      fire(worker, { type: 'message', data: data, origin: '', lastEventId: '', source: null, ports: [], target: worker, currentTarget: worker });
+      var received = receivePorts(data);
+      fire(worker, { type: 'message', data: received.data, origin: '', lastEventId: '', source: null, ports: received.ports, target: worker, currentTarget: worker });
     } else if (kind === 'messageerror') {
       fire(worker, { type: 'messageerror', data: null, origin: '', lastEventId: '', source: null, ports: [], target: worker, currentTarget: worker });
     } else if (kind === 'error') {
@@ -655,6 +695,60 @@ const SCOPE_SOURCE: &str = r#"(function (g, href, name, classic) {
   'use strict';
   var post = __chuzzWorkerScopePost, close = __chuzzWorkerScopeClose, load = __chuzzWorkerImport, now = __chuzzWorkerNow;
   var listeners = Object.create(null);
+  function domError(name, message) {
+    if (typeof DOMException === 'function') return new DOMException(message, name);
+    var error = new Error(message); error.name = name; return error;
+  }
+  // MessagePorts in a transfer list travel as ids beside the message: the
+  // sender releases them, the receiver adopts them and gets fresh port objects.
+  var PortMessage = '__chuzzWorkerPorts';
+  function platform(op) {
+    var result = JSON.parse(__chuzzPlatformCall(JSON.stringify(op)));
+    if (result && result.error) { var error = new Error(result.error); error.name = 'DataCloneError'; throw error; }
+    return result && result.value;
+  }
+  function splitTransfer(list) {
+    var moved = [], rest = [];
+    (list || []).forEach(function (item) {
+      if (typeof g.MessagePort === 'function' && item instanceof g.MessagePort) {
+        if (item._closed) throw domError('DataCloneError', 'Only open MessagePorts can be transferred');
+        if (moved.indexOf(item) !== -1) throw domError('DataCloneError', 'A port appears twice in the transfer list');
+        moved.push(item);
+      } else rest.push(item);
+    });
+    return { moved: moved, rest: rest };
+  }
+  function sendWithPorts(send, message, list) {
+    var split = splitTransfer(list);
+    if (!split.moved.length) return send(message, list);
+    var ids = split.moved.map(function (port) { return port._id; });
+    platform({ op: 'port-release', ports: ids });
+    var envelope = {}; envelope[PortMessage] = ids; envelope.data = message;
+    var outcome = send(envelope, split.rest);
+    if (outcome !== true) { platform({ op: 'port-adopt', ports: ids }); return outcome; }
+    split.moved.forEach(function (port) { port._closed = true; });
+    return true;
+  }
+  function receivePorts(data) {
+    if (!data || typeof data !== 'object' || !Array.isArray(data[PortMessage])) return { data: data, ports: [] };
+    var ids = data[PortMessage].filter(function (id) { return typeof id === 'number'; });
+    platform({ op: 'port-adopt', ports: ids });
+    var Port = g.MessagePort;
+    return { data: data.data, ports: typeof Port === 'function' ? ids.map(function (id) { return new Port(id); }) : [] };
+  }
+  function listen(target, type, callback) {
+    if (typeof callback !== 'function' && !(callback && typeof callback.handleEvent === 'function')) return;
+    var list = target._listeners[type] || (target._listeners[type] = []);
+    if (list.indexOf(callback) < 0) list.push(callback);
+  }
+  function fire(target, event) {
+    var handler = target['on' + event.type], list = (target._listeners[event.type] || []).slice();
+    if (typeof handler === 'function') list.unshift(handler);
+    list.forEach(function (callback) {
+      try { if (typeof callback === 'function') callback.call(target, event); else callback.handleEvent(event); }
+      catch (error) { Promise.resolve().then(function () { throw error; }); }
+    });
+  }
   var scope = {
     get onmessage() { return onmessage; },
     set onmessage(handler) { onmessage = handler; },
@@ -685,7 +779,7 @@ const SCOPE_SOURCE: &str = r#"(function (g, href, name, classic) {
       if (typeof list === 'object' && !(Symbol.iterator in list)) list = list.transfer;
       if (list !== undefined && list !== null) list = Array.from(list);
     }
-    var outcome = post(message, list === undefined ? null : list);
+    var outcome = sendWithPorts(function (data, rest) { return post(data, rest === undefined ? null : rest); }, message, list);
     if (outcome !== true) {
       var error = typeof DOMException === 'function' ? new DOMException(outcome, 'DataCloneError') : new Error(outcome);
       if (!(error instanceof Error) || error.name !== 'DataCloneError') error.name = 'DataCloneError';
@@ -731,8 +825,64 @@ const SCOPE_SOURCE: &str = r#"(function (g, href, name, classic) {
 })"#;
 
 const MESSAGE_PUMP: &str = r#"(function (scope, report) {
+  var g = globalThis;
+  function domError(name, message) {
+    if (typeof DOMException === 'function') return new DOMException(message, name);
+    var error = new Error(message); error.name = name; return error;
+  }
+  // MessagePorts in a transfer list travel as ids beside the message: the
+  // sender releases them, the receiver adopts them and gets fresh port objects.
+  var PortMessage = '__chuzzWorkerPorts';
+  function platform(op) {
+    var result = JSON.parse(__chuzzPlatformCall(JSON.stringify(op)));
+    if (result && result.error) { var error = new Error(result.error); error.name = 'DataCloneError'; throw error; }
+    return result && result.value;
+  }
+  function splitTransfer(list) {
+    var moved = [], rest = [];
+    (list || []).forEach(function (item) {
+      if (typeof g.MessagePort === 'function' && item instanceof g.MessagePort) {
+        if (item._closed) throw domError('DataCloneError', 'Only open MessagePorts can be transferred');
+        if (moved.indexOf(item) !== -1) throw domError('DataCloneError', 'A port appears twice in the transfer list');
+        moved.push(item);
+      } else rest.push(item);
+    });
+    return { moved: moved, rest: rest };
+  }
+  function sendWithPorts(send, message, list) {
+    var split = splitTransfer(list);
+    if (!split.moved.length) return send(message, list);
+    var ids = split.moved.map(function (port) { return port._id; });
+    platform({ op: 'port-release', ports: ids });
+    var envelope = {}; envelope[PortMessage] = ids; envelope.data = message;
+    var outcome = send(envelope, split.rest);
+    if (outcome !== true) { platform({ op: 'port-adopt', ports: ids }); return outcome; }
+    split.moved.forEach(function (port) { port._closed = true; });
+    return true;
+  }
+  function receivePorts(data) {
+    if (!data || typeof data !== 'object' || !Array.isArray(data[PortMessage])) return { data: data, ports: [] };
+    var ids = data[PortMessage].filter(function (id) { return typeof id === 'number'; });
+    platform({ op: 'port-adopt', ports: ids });
+    var Port = g.MessagePort;
+    return { data: data.data, ports: typeof Port === 'function' ? ids.map(function (id) { return new Port(id); }) : [] };
+  }
+  function listen(target, type, callback) {
+    if (typeof callback !== 'function' && !(callback && typeof callback.handleEvent === 'function')) return;
+    var list = target._listeners[type] || (target._listeners[type] = []);
+    if (list.indexOf(callback) < 0) list.push(callback);
+  }
+  function fire(target, event) {
+    var handler = target['on' + event.type], list = (target._listeners[event.type] || []).slice();
+    if (typeof handler === 'function') list.unshift(handler);
+    list.forEach(function (callback) {
+      try { if (typeof callback === 'function') callback.call(target, event); else callback.handleEvent(event); }
+      catch (error) { Promise.resolve().then(function () { throw error; }); }
+    });
+  }
   return function (kind, data) {
-    var event = { type: kind, data: kind === 'message' ? data : null, origin: '', lastEventId: '', source: null, ports: [],
+    var received = kind === 'message' ? receivePorts(data) : { data: null, ports: [] };
+    var event = { type: kind, data: received.data, origin: '', lastEventId: '', source: null, ports: received.ports,
       target: scope, currentTarget: scope };
     try { scope.dispatchEvent(event); }
     catch (error) {

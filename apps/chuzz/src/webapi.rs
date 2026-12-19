@@ -195,6 +195,14 @@ enum Operation {
         id: u64,
     },
     PortRead,
+    /// Give up owned ports for a transfer to a worker or its page.
+    PortRelease {
+        ports: Vec<u64>,
+    },
+    /// Claim ports another realm released for this one.
+    PortAdopt {
+        ports: Vec<u64>,
+    },
     LockRequest {
         name: String,
         shared: bool,
@@ -499,6 +507,35 @@ fn dispatch(realm: &Realm, operation: Operation) -> Result<Reply, String> {
         Operation::PlatformBind => {
             storage::bind_platform(realm.id, None)?;
             Ok(Reply::Id(realm.id))
+        }
+        Operation::PortRelease { ports } => {
+            let mut process = lock(&PROCESS);
+            let owned = &mut process.ports.ports;
+            if ports.len() > 64
+                || ports
+                    .iter()
+                    .any(|id| !owned.get(id).is_some_and(|port| port.owner == realm.id))
+            {
+                return Err("DataCloneError: a transferred port is not owned by this realm".to_owned());
+            }
+            // Owner 0 is no realm: the port is in transit until adopted.
+            for id in &ports {
+                if let Some(port) = owned.get_mut(id) {
+                    port.owner = 0;
+                    port.started = false;
+                }
+            }
+            Ok(Reply::Null)
+        }
+        Operation::PortAdopt { ports } => {
+            let mut process = lock(&PROCESS);
+            let owned = &mut process.ports.ports;
+            for id in ports.iter().take(64) {
+                if let Some(port) = owned.get_mut(id).filter(|port| port.owner == 0) {
+                    port.owner = realm.id;
+                }
+            }
+            Ok(Reply::Null)
         }
         Operation::PortPair => {
             let mut process = lock(&PROCESS);

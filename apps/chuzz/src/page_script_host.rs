@@ -215,10 +215,12 @@ impl ChuzzPageRuntimeHost {
     pub(crate) fn new_worker_network_host(config: HostInstallContext) -> Result<Self, HostError> {
         let mut host = Self::with_config(config);
         let config = host.config.take().expect("config installed");
-        let result = script_host::network::install_worker(&mut host, &config);
+        // Workers get the web API realm too: MessageChannel, BroadcastChannel,
+        // locks and the structured clone codec, as a worker global scope has.
+        let result = script_host::network::install_worker(&mut host, &config)
+            .and_then(|()| script_host::webapi::install(&mut host, &config));
         host.config = Some(config);
         result?;
-        host.register_intrinsic("__chuzzRandomBytes", 1, script_host::webapi::random)?;
         Ok(host)
     }
 

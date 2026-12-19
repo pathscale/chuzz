@@ -220,9 +220,11 @@ pub(super) async fn install_worker_network(
             for binding in bindings {
                 realm.register_intrinsic(binding.name, binding.arity, intrinsic_trampoline)?;
             }
+            realm.register_intrinsic("__chuzzChannelsRegisterPump", 1, channels_register_pump)?;
             Ok(())
         })
         .map_err(native_error)?;
+    channels::install(document)?;
     crate::page_ekojit_network::install_worker(document, worker_url).await
 }
 
@@ -330,8 +332,11 @@ fn poll_worker_network(
     waker: Option<&std::task::Waker>,
 ) -> Result<bool, NativeFailure> {
     let state = bridge_state(realm)?;
-    let changed = crate::script_host::network::poll(&mut *state.host.borrow_mut(), waker)
-        .map_err(host_error)?;
+    let changed = {
+        let mut host = state.host.borrow_mut();
+        let network = crate::script_host::network::poll(&mut *host, waker).map_err(host_error)?;
+        crate::script_host::webapi::poll(&mut *host, waker).map_err(host_error)? | network
+    };
     dispatch_callbacks(realm, &state, waker, changed)
 }
 
