@@ -22,7 +22,7 @@ pub struct AskCommand {
     pub stream: bool,
     /// How long `ask` waits for the reply to finish, from just before sending.
     pub response_timeout: Duration,
-    /// A composer mode to switch to before sending (Gemini: Chat or Task).
+    /// A composer mode to switch to before sending (the site plugin's mode names).
     pub mode: Option<String>,
     /// Files to attach through the site's upload input before sending.
     pub attachments: Vec<PathBuf>,
@@ -67,7 +67,7 @@ pub fn usage_text() -> String {
         "                         --file: read the prompt from a file",
         "                         --attach: upload a file with the prompt (repeatable)",
         "                         --timeout-secs: wait for the reply (default: 180)",
-        "                         --mode: switch the composer first (gemini: chat, task)",
+        "                         --mode: switch the composer first (a mode the site has, such as chat)",
         "  new [--json]",
         "  logout [--json] [--keep-data]   (default: stop host, remove cookies and site storage)",
         "",

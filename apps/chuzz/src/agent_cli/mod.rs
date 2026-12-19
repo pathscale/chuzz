@@ -1,11 +1,12 @@
-pub mod adapter;
+pub mod sites;
 pub mod args;
 #[cfg(unix)]
 mod ask;
 #[cfg(unix)]
 pub mod session;
 
-use adapter::{SiteAdapter, find_adapter, known_adapter_names};
+use chuzz_site::SiteAdapter;
+use sites::SITES;
 use args::{CliInvocation, Command, OutputMode, ParseOutcome, parse_args, read_prompt};
 use serde::{Deserialize, Serialize};
 
@@ -188,8 +189,8 @@ fn execute(_invocation: CliInvocation) -> Result<i32, CliError> {
 
 #[cfg(unix)]
 fn execute(invocation: CliInvocation) -> Result<i32, CliError> {
-    let Some(adapter) = find_adapter(&invocation.site) else {
-        let known = known_adapter_names().join(", ");
+    let Some(adapter) = SITES.find(&invocation.site) else {
+        let known = SITES.names().join(", ");
         return Err(CliError::usage(format!(
             "unknown site '{}'; available site adapters: {known}",
             invocation.site
@@ -473,7 +474,7 @@ async fn probe_page(
                 }}\
                 return null;\
             }}\
-            /* Account controls count hidden too: Gemini's side-nav layout hides the top-bar\
+            /* Account controls count hidden too: a layout may hide the top-bar\
                account link with CSS, and a signed-out page has no account link at all. */\
             function accountEvidence(selectors, prefixes) {{\
                 var sel = firstMatch(selectors);\

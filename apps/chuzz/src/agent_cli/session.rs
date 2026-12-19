@@ -1,5 +1,5 @@
 use super::CliError;
-use super::adapter::SiteAdapter;
+use chuzz_site::SiteAdapter;
 use blitz_control_protocol::client::{Client, discover};
 use blitz_control_protocol::{
     AgentAction, AgentControlRequest, AgentSnapshot, DebugResponse, DiagnosticsRequest,

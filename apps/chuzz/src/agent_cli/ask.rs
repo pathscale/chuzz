@@ -6,7 +6,7 @@
 //! and insert prompt text when engine key input does not reach a
 //! contenteditable editor.
 
-use super::adapter::SiteAdapter;
+use chuzz_site::SiteAdapter;
 use super::args::{AskCommand, CliInvocation, OutputMode};
 use super::{AuthState, CliError, EXIT_NOT_SIGNED_IN, EXIT_OK, classify_auth, probe_settled, session};
 use blitz_control_protocol::client::Client;
@@ -186,8 +186,8 @@ __HELPERS__
     var r = el.getBoundingClientRect();
     return (r.width > 0 && r.height > 0) || squeeze(el.textContent).length > 0;
   }
-  // A body element can be an empty placeholder (Gemini Task mode keeps its
-  // reply outside the markdown container): use the first one with text.
+  // A body element can be an empty placeholder (a site may keep the reply
+  // outside its markdown container): use the first one with text.
   function firstWithText(list, root) {
     for (var i = 0; i < list.length; i++) {
       var n = all(list[i], root);
@@ -324,14 +324,13 @@ const ATTACH_JS: &str = r#"(function () {
   return { found: false, count: 0 };
 })()"#;
 
-// Whether every attachment shows on the page by name (Gemini's chips show the
-// name without its extension, so the stem is what is matched).
+// Whether every attachment shows on the page by the label the site gives it
+// (the plugin's `attachment_label` hook).
 const ATTACHED_JS: &str = r#"(function () {
   var text = String(document.body.innerText || document.body.textContent || '');
   var names = __NAMES__;
   for (var i = 0; i < names.length; i++) {
-    var stem = names[i].replace(/\.[^.]+$/, '') || names[i];
-    if (text.indexOf(stem) < 0) return false;
+    if (text.indexOf(names[i]) < 0) return false;
   }
   return true;
 })()"#;
@@ -407,7 +406,8 @@ async fn attach_files(
         )));
     }
     eprintln!("chuzz-agent: attached {} file(s): {}", result.count, names.join(", "));
-    let shown = ATTACHED_JS.replace("__NAMES__", &js_literal(&serde_json::json!(names)));
+    let labels: Vec<String> = names.iter().map(|name| adapter.hooks.attachment_label(name)).collect();
+    let shown = ATTACHED_JS.replace("__NAMES__", &js_literal(&serde_json::json!(labels)));
     let ready_by = Instant::now() + UPLOAD_READY_WAIT;
     loop {
         let visible: bool =
@@ -519,6 +519,7 @@ pub(super) async fn run_ask(
 
     let mut out = Output::new(ask.output, ask.stream);
     let result = await_reply(
+        adapter,
         client,
         &scripts,
         &baseline,
@@ -858,8 +859,7 @@ pub(super) async fn in_conversation(
 ) -> Result<bool, CliError> {
     let href: String =
         eval_as(client, "String(location.href || '')".to_owned(), timeout, "reading the page address").await?;
-    let page = href.split(['?', '#']).next().unwrap_or("").trim_end_matches('/');
-    Ok(page != adapter.url.trim_end_matches('/'))
+    Ok(!adapter.hooks.is_new_chat_page(adapter, &href))
 }
 
 // Click a dialog button confirming the new chat, if one is showing.
@@ -1100,6 +1100,7 @@ async fn send_took(
 /// Poll until the new reply exists, nothing is busy, and its text is
 /// non-empty and equal across two polls `POLL_INTERVAL` apart.
 async fn await_reply(
+    adapter: &SiteAdapter,
     client: &mut Client,
     scripts: &Scripts,
     baseline: &[u64],
@@ -1120,7 +1121,7 @@ async fn await_reply(
         let state: PageState =
             eval_as(client, scripts.state(Some(baseline)), timeout, "reading reply state").await?;
         if state.fresh {
-            let text = state.text.trim().to_owned();
+            let text = adapter.hooks.clean_reply(state.text.trim().to_owned());
             out.progress(&text)?;
             if state.busy {
                 empty_idle = 0;

@@ -1,0 +1,11 @@
+[package]
+name = "chuzz-site"
+description = "Site plugin interface for chuzz-agent: page selectors and hooks for driving a chat site"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+repository.workspace = true
+publish = true
+
+[dependencies]
