@@ -149,11 +149,42 @@ const SOURCE: &str = r#"(function (g) {
     get: function () { return this._onmessage || null; },
     set: function (callback) { this._onmessage = callback; if (typeof callback === 'function') this.start(); }
   });
+  // Ports in the transfer list travel as ids in an envelope: released here,
+  // adopted by whichever realm reads the message from the peer port.
+  var PortEnvelope = '__chuzzPortTransfer';
   MessagePort.prototype.postMessage = function (message, transfer) {
     if (this._closed) fail('InvalidStateError', 'MessagePort is closed');
-    if (transfer != null && (!Array.isArray(transfer) || transfer.length)) fail('DataCloneError', 'Transfer ownership is not supported');
-    call({ op: 'port-post', id: this._id, wire: encode(message) });
+    if (transfer !== null && typeof transfer === 'object' && !Array.isArray(transfer) && !(Symbol.iterator in transfer)) transfer = transfer.transfer;
+    var moved = [];
+    if (transfer != null) {
+      if (typeof transfer !== 'object' || typeof transfer.length !== 'number') fail('TypeError', 'Transfer list must be a sequence');
+      for (var i = 0; i < transfer.length; i++) {
+        var port = transfer[i];
+        if (!(port instanceof MessagePort) || port._closed) fail('DataCloneError', 'Only open MessagePorts can be transferred');
+        if (port === this) fail('DataCloneError', 'A port cannot transfer itself');
+        if (moved.indexOf(port) !== -1) fail('DataCloneError', 'A port appears twice in the transfer list');
+        moved.push(port);
+      }
+    }
+    if (!moved.length) { call({ op: 'port-post', id: this._id, wire: encode(message) }); return; }
+    var ids = moved.map(function (port) { return port._id; });
+    var envelope = {}; envelope[PortEnvelope] = ids; envelope.data = message;
+    var wire = encode(envelope);
+    call({ op: 'port-release', ports: ids });
+    try { call({ op: 'port-post', id: this._id, wire: wire }); }
+    catch (error) { call({ op: 'port-adopt', ports: ids }); throw error; }
+    moved.forEach(function (port) { port._closed = true; delete ports[port._id]; });
   };
+  function portEvent(port, data) {
+    var event = eventFor(port, data);
+    if (data && typeof data === 'object' && Array.isArray(data[PortEnvelope])) {
+      var ids = data[PortEnvelope].filter(function (id) { return typeof id === 'number'; });
+      call({ op: 'port-adopt', ports: ids });
+      event.data = data.data;
+      event.ports = ids.map(function (id) { return ports[id] || new MessagePort(id); });
+    }
+    return event;
+  }
   MessagePort.prototype.start = function () { if (this._closed) fail('InvalidStateError', 'MessagePort is closed'); this._started = true; call({ op: 'port-start', id: this._id }); };
   MessagePort.prototype.close = function () { if (this._closed) return; this._closed = true; delete ports[this._id]; call({ op: 'port-close', id: this._id }); };
   MessagePort.prototype.addEventListener = function (type, callback) { if (type === 'message') add(this, type, callback); };
@@ -329,7 +360,7 @@ const SOURCE: &str = r#"(function (g) {
     items.forEach(function (item) { var channel = broadcasts[item.id]; if (channel && !channel._closed) dispatch(channel, eventFor(channel, decode(item.wire))); });
     deliverFrameMessages();
     items = call({ op: 'port-read' });
-    items.forEach(function (item) { var port = ports[item.id]; if (port && !port._closed) dispatch(port, eventFor(port, decode(item.wire))); });
+    items.forEach(function (item) { var port = ports[item.id]; if (port && !port._closed) dispatch(port, portEvent(port, decode(item.wire))); });
     Object.keys(locks).forEach(function (key) {
       var entry = locks[key]; if (!entry || entry.done) return;
       var state = Number(call({ op: 'lock-state', id: entry.id }));
