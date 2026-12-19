@@ -101,6 +101,34 @@ const SOURCE: &str = r#"(function (g, workerBase) {
   File.prototype = Object.create(Blob.prototype);
   Object.defineProperty(File.prototype, 'constructor', { value: File, writable: true, configurable: true });
   g.File = File;
+  // FileList, and the browser-owned way to fill a file input (the user picking
+  // files, or an automation client such as chuzz-agent): files, then input and
+  // change events that bubble, as after a file chooser closes.
+  function FileList() { throw new TypeError('Illegal constructor'); }
+  FileList.prototype.item = function (index) { return this[index >>> 0] || null; };
+  if (typeof Symbol === 'function' && Symbol.iterator) {
+    FileList.prototype[Symbol.iterator] = function () { return Array.prototype.slice.call(this)[Symbol.iterator](); };
+  }
+  function fileList(files) {
+    var list = Object.create(FileList.prototype);
+    for (var i = 0; i < files.length; i++) Object.defineProperty(list, i, { value: files[i], enumerable: true });
+    Object.defineProperty(list, 'length', { value: files.length });
+    return list;
+  }
+  g.FileList = FileList;
+  Object.defineProperty(g, '__chuzzSetInputFiles', { configurable: false, enumerable: false, writable: false, value: function (input, entries) {
+    if (!input || String(input.localName).toLowerCase() !== 'input' || String(input.type).toLowerCase() !== 'file') throw new TypeError('not a file input');
+    var files = [];
+    for (var i = 0; i < entries.length; i++) {
+      var entry = entries[i], raw = atob(String(entry.base64)), bytes = new Uint8Array(raw.length);
+      for (var j = 0; j < raw.length; j++) bytes[j] = raw.charCodeAt(j);
+      files.push(new File([bytes], String(entry.name), { type: String(entry.type || ''), lastModified: entry.lastModified }));
+    }
+    input.files = fileList(files);
+    input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    return files.length;
+  } });
   function base64(bytes) {
     var alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/', encoded = '';
     for (var i = 0; i < bytes.length; i += 3) {
