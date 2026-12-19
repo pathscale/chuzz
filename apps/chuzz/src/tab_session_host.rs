@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use super::{SessionOperation, SessionReply, SessionStore};
 use crate::script_host::{ChuzzScriptHost, HostError, HostInstallContext, HostObject, HostValue};
-use crate::tab_stash::{SessionBucket, SessionPair, SleepingBudget, Text};
+use crate::tab_stash::{STORAGE_ORIGIN_BYTES, SessionBucket, SessionPair, SleepingBudget, Text};
 
 const STATE_KEY: &str = "chuzz.session";
 
@@ -78,7 +78,7 @@ fn key(host: &mut dyn ChuzzScriptHost, args: &[HostValue]) -> Result<HostValue, 
 }
 
 fn get_item(host: &mut dyn ChuzzScriptHost, args: &[HostValue]) -> Result<HostValue, HostError> {
-    let key = text_arg(args, 0, 2048)?;
+    let key = text_arg(args, 0, STORAGE_ORIGIN_BYTES)?;
     let owner = session_owner(host)?;
     let reply = owner.borrow_mut().operate(SessionOperation::Get { key });
     match quota_result(reply)? {
@@ -89,8 +89,8 @@ fn get_item(host: &mut dyn ChuzzScriptHost, args: &[HostValue]) -> Result<HostVa
 }
 
 fn set_item(host: &mut dyn ChuzzScriptHost, args: &[HostValue]) -> Result<HostValue, HostError> {
-    let key = text_arg(args, 0, 2048)?;
-    let value = text_arg(args, 1, 8192)?;
+    let key = text_arg(args, 0, STORAGE_ORIGIN_BYTES)?;
+    let value = text_arg(args, 1, STORAGE_ORIGIN_BYTES)?;
     let owner = session_owner(host)?;
     let reply = owner
         .borrow_mut()
@@ -102,7 +102,7 @@ fn set_item(host: &mut dyn ChuzzScriptHost, args: &[HostValue]) -> Result<HostVa
 }
 
 fn remove_item(host: &mut dyn ChuzzScriptHost, args: &[HostValue]) -> Result<HostValue, HostError> {
-    let key = text_arg(args, 0, 2048)?;
+    let key = text_arg(args, 0, STORAGE_ORIGIN_BYTES)?;
     let owner = session_owner(host)?;
     let reply = owner.borrow_mut().operate(SessionOperation::Remove { key });
     match quota_result(reply)? {
@@ -124,7 +124,7 @@ fn mark_sensitive(
     host: &mut dyn ChuzzScriptHost,
     args: &[HostValue],
 ) -> Result<HostValue, HostError> {
-    let key = text_arg(args, 0, 2048)?;
+    let key = text_arg(args, 0, STORAGE_ORIGIN_BYTES)?;
     let owner = session_owner(host)?;
     let reply = owner
         .borrow_mut()
@@ -205,8 +205,8 @@ pub fn snapshot(
         })
         .map(|pair| {
             Some(SessionPair {
-                key: Text::capture(pair.key.units().iter().copied(), 2048)?,
-                value: Text::capture(pair.value.units().iter().copied(), 8192)?,
+                key: Text::capture(pair.key.units().iter().copied(), STORAGE_ORIGIN_BYTES)?,
+                value: Text::capture(pair.value.units().iter().copied(), STORAGE_ORIGIN_BYTES)?,
             })
         })
         .collect::<Option<Vec<_>>>()
@@ -222,18 +222,15 @@ pub fn snapshot(
 /// Validate the complete seed before replacing the existing realm store.
 pub fn seed(host: &dyn ChuzzScriptHost, entries: &[(String, String)]) -> Result<(), HostError> {
     let quota_error = || error("QuotaExceededError", "sessionStorage quota exceeded");
-    if entries.len() > 256 {
-        return Err(quota_error());
-    }
     let mut seeded = Vec::with_capacity(entries.len());
     let mut allocated = 0usize;
     for (key, value) in entries {
-        let key = Text::capture(key.encode_utf16(), 2048).ok_or_else(quota_error)?;
-        let value = Text::capture(value.encode_utf16(), 8192).ok_or_else(quota_error)?;
+        let key = Text::capture(key.encode_utf16(), STORAGE_ORIGIN_BYTES).ok_or_else(quota_error)?;
+        let value = Text::capture(value.encode_utf16(), STORAGE_ORIGIN_BYTES).ok_or_else(quota_error)?;
         allocated = allocated
             .saturating_add(key.allocated_bytes())
             .saturating_add(value.allocated_bytes());
-        if allocated > 24 * 1024 {
+        if allocated > STORAGE_ORIGIN_BYTES {
             return Err(quota_error());
         }
         seeded.push((key, value));

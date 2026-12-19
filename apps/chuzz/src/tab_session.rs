@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::tab_stash::{SessionBucket, SessionPair, SleepingBudget, Text};
+use crate::tab_stash::{STORAGE_ORIGIN_BYTES, SessionBucket, SessionPair, SleepingBudget, Text};
 
 #[path = "tab_session_host.rs"]
 pub mod native_host;
@@ -59,9 +59,9 @@ impl SessionStore {
                     .pairs()
                     .iter()
                     .map(|pair| SessionPair {
-                        key: Text::capture(pair.key.units().iter().copied(), 2048)
+                        key: Text::capture(pair.key.units().iter().copied(), STORAGE_ORIGIN_BYTES)
                             .expect("bounded native key"),
-                        value: Text::capture(pair.value.units().iter().copied(), 8192)
+                        value: Text::capture(pair.value.units().iter().copied(), STORAGE_ORIGIN_BYTES)
                             .expect("bounded native value"),
                     })
                     .collect(),
@@ -80,8 +80,8 @@ impl SessionStore {
             SessionOperation::Set { key, value } => (Some(key), Some(value)),
             _ => (None, None),
         };
-        if key.is_some_and(|key| key.allocated_bytes() > 2048)
-            || value.is_some_and(|value| value.allocated_bytes() > 8192)
+        if key.is_some_and(|key| key.allocated_bytes() > STORAGE_ORIGIN_BYTES)
+            || value.is_some_and(|value| value.allocated_bytes() > STORAGE_ORIGIN_BYTES)
         {
             return Err(SessionError::QuotaExceeded);
         }
@@ -89,14 +89,14 @@ impl SessionStore {
             SessionOperation::Length => Ok(SessionReply::Length(self.pairs().len())),
             SessionOperation::Key { index } => {
                 Ok(SessionReply::Key(self.pairs().get(index).and_then(
-                    |pair| Text::capture(pair.key.units().iter().copied(), 2048),
+                    |pair| Text::capture(pair.key.units().iter().copied(), STORAGE_ORIGIN_BYTES),
                 )))
             }
             SessionOperation::Get { key } => Ok(SessionReply::Value(
                 self.pairs()
                     .iter()
                     .find(|pair| pair.key.units() == key.units())
-                    .and_then(|pair| Text::capture(pair.value.units().iter().copied(), 8192)),
+                    .and_then(|pair| Text::capture(pair.value.units().iter().copied(), STORAGE_ORIGIN_BYTES)),
             )),
             SessionOperation::Set { key, value } => {
                 self.make_mut();
@@ -110,8 +110,7 @@ impl SessionStore {
                     .entries
                     .iter()
                     .position(|pair| pair.key.units() == key.units());
-                if bytes + key.allocated_bytes() + value.allocated_bytes() > 24 * 1024
-                    || replacing.is_none() && self.entries.len() >= 256
+                if bytes + key.allocated_bytes() + value.allocated_bytes() > STORAGE_ORIGIN_BYTES
                 {
                     return Err(SessionError::QuotaExceeded);
                 }
@@ -177,6 +176,28 @@ impl SessionStore {
 pub(crate) struct LocalStorageStore {
     origin: url::Origin,
     entries: Vec<SessionPair>,
+    /// The storage file as `entries` last matched it. Unchanged on disk means
+    /// no other tab wrote since, so reads skip parsing the file again.
+    seen: Option<FileStamp>,
+}
+
+/// Identity and version of the storage file: a write replaces it by rename,
+/// so a new inode, size or modification time means new contents.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    inode: u64,
+    len: u64,
+    modified: std::time::SystemTime,
+}
+
+fn local_storage_stamp() -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(local_storage_path()).ok()?;
+    Some(FileStamp {
+        inode: metadata.ino(),
+        len: metadata.len(),
+        modified: metadata.modified().ok()?,
+    })
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -197,6 +218,7 @@ impl LocalStorageStore {
         let mut store = Self {
             origin,
             entries: Vec::new(),
+            seen: None,
         };
         let _ = store.refresh();
         store
@@ -237,8 +259,7 @@ impl LocalStorageStore {
         if bytes
             .saturating_add(key.allocated_bytes())
             .saturating_add(value.allocated_bytes())
-            > 24 * 1024
-            || replacing.is_none() && self.entries.len() >= 256
+            > STORAGE_ORIGIN_BYTES
         {
             return Err(LocalStorageError::QuotaExceeded);
         }
@@ -264,20 +285,17 @@ impl LocalStorageStore {
     }
 
     pub(crate) fn seed(&mut self, entries: &[(String, String)]) -> Result<(), LocalStorageError> {
-        if entries.len() > 256 {
-            return Err(LocalStorageError::QuotaExceeded);
-        }
         let mut seeded = Vec::with_capacity(entries.len());
         let mut bytes = 0usize;
         for (key, value) in entries {
             let key =
-                Text::capture(key.encode_utf16(), 2048).ok_or(LocalStorageError::QuotaExceeded)?;
-            let value = Text::capture(value.encode_utf16(), 8192)
+                Text::capture(key.encode_utf16(), STORAGE_ORIGIN_BYTES).ok_or(LocalStorageError::QuotaExceeded)?;
+            let value = Text::capture(value.encode_utf16(), STORAGE_ORIGIN_BYTES)
                 .ok_or(LocalStorageError::QuotaExceeded)?;
             bytes = bytes
                 .saturating_add(key.allocated_bytes())
                 .saturating_add(value.allocated_bytes());
-            if bytes > 24 * 1024 {
+            if bytes > STORAGE_ORIGIN_BYTES {
                 return Err(LocalStorageError::QuotaExceeded);
             }
             seeded.push(SessionPair { key, value });
@@ -291,6 +309,13 @@ impl LocalStorageStore {
             return Ok(());
         }
         let _guard = local_storage_lock()?;
+        // Taken before reading: a write landing in between leaves a stamp that
+        // no longer matches, so the next read parses again.
+        let stamp = local_storage_stamp();
+        if stamp.is_some() && stamp == self.seen {
+            return Ok(());
+        }
+        self.seen = stamp;
         self.entries = read_local_storage()?
             .origins
             .into_iter()
@@ -301,8 +326,8 @@ impl LocalStorageStore {
                     .into_iter()
                     .map(|(key, value)| {
                         Some(SessionPair {
-                            key: Text::capture(key.into_iter(), 2048)?,
-                            value: Text::capture(value.into_iter(), 8192)?,
+                            key: Text::capture(key.into_iter(), STORAGE_ORIGIN_BYTES)?,
+                            value: Text::capture(value.into_iter(), STORAGE_ORIGIN_BYTES)?,
                         })
                     })
                     .collect::<Option<Vec<_>>>()
@@ -312,7 +337,7 @@ impl LocalStorageStore {
         Ok(())
     }
 
-    fn persist(&self) -> Result<(), LocalStorageError> {
+    fn persist(&mut self) -> Result<(), LocalStorageError> {
         if !matches!(self.origin, url::Origin::Tuple(..)) {
             return Ok(());
         }
@@ -330,12 +355,15 @@ impl LocalStorageStore {
                     .collect(),
             });
         }
-        write_local_storage(&persisted)
+        write_local_storage(&persisted)?;
+        // What is on disk now is exactly `entries`.
+        self.seen = local_storage_stamp();
+        Ok(())
     }
 }
 
 fn validate_local_pair(key: &Text, value: &Text) -> Result<(), LocalStorageError> {
-    if key.allocated_bytes() > 2048 || value.allocated_bytes() > 8192 {
+    if key.allocated_bytes() > STORAGE_ORIGIN_BYTES || value.allocated_bytes() > STORAGE_ORIGIN_BYTES {
         Err(LocalStorageError::QuotaExceeded)
     } else {
         Ok(())
@@ -343,15 +371,11 @@ fn validate_local_pair(key: &Text, value: &Text) -> Result<(), LocalStorageError
 }
 
 fn valid_local_pairs(entries: &[SessionPair]) -> bool {
-    entries.len() <= 256
-        && entries
-            .iter()
-            .all(|pair| pair.key.allocated_bytes() <= 2048 && pair.value.allocated_bytes() <= 8192)
-        && entries
-            .iter()
-            .map(|pair| pair.key.allocated_bytes() + pair.value.allocated_bytes())
-            .sum::<usize>()
-            <= 24 * 1024
+    entries
+        .iter()
+        .map(|pair| pair.key.allocated_bytes() + pair.value.allocated_bytes())
+        .sum::<usize>()
+        <= STORAGE_ORIGIN_BYTES
 }
 
 #[derive(Clone, Copy)]

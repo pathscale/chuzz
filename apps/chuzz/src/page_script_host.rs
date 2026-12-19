@@ -22,7 +22,7 @@ use crate::script_host::{
     HostInstallContext, HostIntrinsic, HostObject, HostRealm, HostValue,
 };
 use crate::tab_session::{LocalStorageError, LocalStorageStore};
-use crate::tab_stash::Text;
+use crate::tab_stash::{STORAGE_ORIGIN_BYTES, Text};
 
 /// An owned, engine-neutral script value. Conversions preserve UTF-16 code
 /// units, object identity, detached buffers, and nested structure.
@@ -482,8 +482,8 @@ impl ChuzzPageRuntimeHost {
 
     pub fn local_storage_set(&mut self, key: &[u16], value: &[u16]) -> Result<(), HostError> {
         self.ensure_live()?;
-        let key = Text::capture(key.iter().copied(), 2048).ok_or_else(local_quota_error)?;
-        let value = Text::capture(value.iter().copied(), 8192).ok_or_else(local_quota_error)?;
+        let key = Text::capture(key.iter().copied(), STORAGE_ORIGIN_BYTES).ok_or_else(local_quota_error)?;
+        let value = Text::capture(value.iter().copied(), STORAGE_ORIGIN_BYTES).ok_or_else(local_quota_error)?;
         self.local_storage
             .borrow_mut()
             .set(key, value)
@@ -770,7 +770,7 @@ fn local_operation(
                 }))
         }
         2 => {
-            let key = local_text_arg(args, 0, 2048)?;
+            let key = local_text_arg(args, 0, STORAGE_ORIGIN_BYTES)?;
             Ok(store
                 .get(key.units())
                 .map_err(local_storage_error)?
@@ -779,13 +779,13 @@ fn local_operation(
                 }))
         }
         3 => {
-            let key = local_text_arg(args, 0, 2048)?;
-            let value = local_text_arg(args, 1, 8192)?;
+            let key = local_text_arg(args, 0, STORAGE_ORIGIN_BYTES)?;
+            let value = local_text_arg(args, 1, STORAGE_ORIGIN_BYTES)?;
             store.set(key, value).map_err(local_storage_error)?;
             Ok(HostValue::Undefined)
         }
         4 => {
-            let key = local_text_arg(args, 0, 2048)?;
+            let key = local_text_arg(args, 0, STORAGE_ORIGIN_BYTES)?;
             store.remove(key.units()).map_err(local_storage_error)?;
             Ok(HostValue::Undefined)
         }

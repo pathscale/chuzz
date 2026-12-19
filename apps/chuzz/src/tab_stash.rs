@@ -5,6 +5,10 @@ use zeroize::Zeroize;
 
 pub const SLEEPING_BYTES: usize = 256 * 1024 * 1024;
 pub const STATE_BYTES: usize = 64 * 1024;
+/// Web storage quota per origin, for localStorage and sessionStorage alike:
+/// 5 Mi UTF-16 code units of keys and values together, as browsers allow,
+/// counted in bytes. No single key or value has a smaller limit of its own.
+pub const STORAGE_ORIGIN_BYTES: usize = 10 * 1024 * 1024;
 pub const PREVIEW_TARGET: usize = 128 * 1024;
 pub const PREVIEW_HARD: usize = 256 * 1024;
 
@@ -213,22 +217,18 @@ impl SessionBucket {
         origin: url::Origin,
         pairs: Vec<SessionPair>,
     ) -> Result<Arc<Self>, &'static str> {
-        if !matches!(origin, url::Origin::Tuple(..))
-            || pairs.len() > 256
-            || pairs.iter().any(|pair| {
-                pair.key.allocated_bytes() > 2048 || pair.value.allocated_bytes() > 8 * 1024
-            })
-        {
+        if !matches!(origin, url::Origin::Tuple(..)) {
             return Err("stash-session-budget");
         }
-        let bytes = pairs.capacity() * size_of::<SessionPair>()
-            + pairs
-                .iter()
-                .map(|pair| pair.key.allocated_bytes() + pair.value.allocated_bytes())
-                .sum::<usize>();
-        if bytes > 32 * 1024 {
+        let stored = pairs
+            .iter()
+            .map(|pair| pair.key.allocated_bytes() + pair.value.allocated_bytes())
+            .sum::<usize>();
+        if stored > STORAGE_ORIGIN_BYTES {
             return Err("stash-session-budget");
         }
+        // The sleeping budget below bounds what all stashed tabs hold together.
+        let bytes = pairs.capacity() * size_of::<SessionPair>() + stored;
         let charge = budget.reserve(bytes + size_of::<Self>() + 2 * size_of::<usize>())?;
         Ok(Arc::new(Self {
             origin,
