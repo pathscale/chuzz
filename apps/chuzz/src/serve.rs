@@ -1788,6 +1788,13 @@ fn serve_page(
         Target::Page(url) => url.clone(),
     };
 
+    if !policy.bot_child {
+        // Compiled scripts verified in earlier runs skip parsing and lowering.
+        let scripts = crate::cookie_store::profile_directory().join("script-cache");
+        if let Err(error) = blitz_script_ekojit::persist_compiled_scripts_in(&scripts) {
+            trace(&format!("compiled scripts are not kept: {error}"));
+        }
+    }
     let cookies = if policy.bot_child {
         Arc::new(crate::cookie_store::BrowserCookieStore::default())
     } else {
