@@ -24,6 +24,8 @@ pub struct AskCommand {
     pub response_timeout: Duration,
     /// A composer mode to switch to before sending (Gemini: Chat or Task).
     pub mode: Option<String>,
+    /// Files to attach through the site's upload input before sending.
+    pub attachments: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -61,7 +63,9 @@ pub fn usage_text() -> String {
         "Commands:",
         "  login [--json]",
         "  status [--json]",
-        "  ask [--file <PATH>] [--json] [--stream] [--timeout-secs <S>] [--mode <NAME>] [PROMPT]",
+        "  ask [--file <PATH>] [--attach <PATH>]... [--json] [--stream] [--timeout-secs <S>] [--mode <NAME>] [PROMPT]",
+        "                         --file: read the prompt from a file",
+        "                         --attach: upload a file with the prompt (repeatable)",
         "                         --timeout-secs: wait for the reply (default: 180)",
         "                         --mode: switch the composer first (gemini: chat, task)",
         "  new [--json]",
@@ -317,6 +321,7 @@ fn parse_ask_flags(
     let mut response_timeout_secs = DEFAULT_ASK_TIMEOUT_SECS;
     let mut file_path: Option<PathBuf> = None;
     let mut mode: Option<String> = None;
+    let mut attachments: Vec<PathBuf> = Vec::new();
     let mut positional_parts: Vec<String> = Vec::new();
     let mut literal_only = false;
     let mut i = 0usize;
@@ -352,6 +357,15 @@ fn parse_ask_flags(
                     .ok()
                     .filter(|secs| *secs > 0)
                     .ok_or_else(|| format!("invalid --timeout-secs value '{value}'"))?;
+                i += 1;
+            }
+            "--attach" => {
+                i += 1;
+                let value = tail
+                    .get(i)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| "--attach requires a file path".to_owned())?;
+                attachments.push(PathBuf::from(value));
                 i += 1;
             }
             "--mode" => {
@@ -435,6 +449,7 @@ fn parse_ask_flags(
         stream,
         response_timeout: Duration::from_secs(response_timeout_secs),
         mode,
+        attachments,
     }))
 }
 

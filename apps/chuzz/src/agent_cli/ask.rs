@@ -22,6 +22,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const SEND_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// How long the send button may stay disabled after the text is in.
 const SEND_READY_WAIT: Duration = Duration::from_secs(5);
+/// With attachments the send button waits for their uploads too.
+const UPLOAD_READY_WAIT: Duration = Duration::from_secs(60);
 /// How long a send may take to show any effect before the Enter fallback.
 const SEND_ACK_WAIT: Duration = Duration::from_secs(15);
 /// How long a freshly loaded app may take to render its mode toggles.
@@ -305,6 +307,117 @@ impl Scripts {
 }
 
 /// JSON is a JS expression once U+2028 and U+2029 are escaped.
+// Fill the adapter's upload input with the files, as a file chooser would.
+const ATTACH_JS: &str = r#"(function () {
+  var selectors = __SELECTORS__;
+  for (var i = 0; i < selectors.length; i++) {
+    var input = document.querySelector(selectors[i]);
+    if (input) return { found: true, count: __chuzzSetInputFiles(input, __FILES__) };
+  }
+  return { found: false, count: 0 };
+})()"#;
+
+// Whether every attachment shows on the page by name (Gemini's chips show the
+// name without its extension, so the stem is what is matched).
+const ATTACHED_JS: &str = r#"(function () {
+  var text = String(document.body.innerText || document.body.textContent || '');
+  var names = __NAMES__;
+  for (var i = 0; i < names.length; i++) {
+    var stem = names[i].replace(/\.[^.]+$/, '') || names[i];
+    if (text.indexOf(stem) < 0) return false;
+  }
+  return true;
+})()"#;
+
+#[derive(Deserialize)]
+struct AttachResult {
+    found: bool,
+    count: usize,
+}
+
+/// A media type from the file extension; the site sniffs the rest.
+fn media_type(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("txt" | "text" | "log") => "text/plain",
+        Some("md" | "markdown") => "text/markdown",
+        Some("csv") => "text/csv",
+        Some("json") => "application/json",
+        Some("html" | "htm") => "text/html",
+        Some("rs") => "text/x-rust",
+        Some("py") => "text/x-python",
+        Some("js" | "mjs") => "text/javascript",
+        Some("ts") => "text/x-typescript",
+        Some("c" | "h") => "text/x-c",
+        Some("pdf") => "application/pdf",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Attach local files through the site's upload input and wait until the
+/// composer shows each by name.
+async fn attach_files(
+    client: &mut Client,
+    adapter: &SiteAdapter,
+    paths: &[std::path::PathBuf],
+    timeout: Duration,
+) -> Result<(), CliError> {
+    use base64::Engine as _;
+    let mut entries = Vec::with_capacity(paths.len());
+    let mut names = Vec::with_capacity(paths.len());
+    for path in paths {
+        let bytes = std::fs::read(path).map_err(|error| {
+            CliError::usage(format!("cannot read attachment {}: {error}", path.display()))
+        })?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| CliError::usage(format!("attachment {} has no file name", path.display())))?
+            .to_owned();
+        entries.push(serde_json::json!({
+            "name": name,
+            "type": media_type(path),
+            "base64": base64::engine::general_purpose::STANDARD.encode(&bytes),
+        }));
+        names.push(name);
+    }
+    let script = ATTACH_JS
+        .replace("__SELECTORS__", &js_literal(&serde_json::json!(adapter.upload_input_selectors)))
+        .replace("__FILES__", &js_literal(&serde_json::Value::Array(entries)));
+    let result: AttachResult = eval_as(client, script, timeout, "attaching files").await?;
+    if !result.found {
+        return Err(CliError::runtime(format!(
+            "the page shows no file upload input ({})",
+            adapter.upload_input_selectors.join(", ")
+        )));
+    }
+    eprintln!("chuzz-agent: attached {} file(s): {}", result.count, names.join(", "));
+    let shown = ATTACHED_JS.replace("__NAMES__", &js_literal(&serde_json::json!(names)));
+    let ready_by = Instant::now() + UPLOAD_READY_WAIT;
+    loop {
+        let visible: bool =
+            eval_as(client, shown.clone(), timeout, "reading the attachment chips").await?;
+        if visible {
+            return Ok(());
+        }
+        if Instant::now() >= ready_by {
+            return Err(CliError::runtime(format!(
+                "the composer did not show the attachment(s) within {} s",
+                UPLOAD_READY_WAIT.as_secs()
+            )));
+        }
+        nagoya::sleep(SEND_POLL_INTERVAL).await;
+    }
+}
+
 fn js_literal(value: &serde_json::Value) -> String {
     value
         .to_string()
@@ -378,15 +491,23 @@ pub(super) async fn run_ask(
         nagoya::sleep(POLL_INTERVAL).await;
         state = eval_as(client, scripts.state(None), timeout, "reading reply state").await?;
     }
-    let baseline = state.counts;
+    let mut baseline = state.counts;
 
     if let Some(mode) = &ask.mode {
         select_mode(client, adapter, mode, timeout).await?;
+        // Selecting a mode may have opened a new chat: count replies again.
+        let fresh: PageState =
+            eval_as(client, scripts.state(None), timeout, "reading reply state").await?;
+        baseline = fresh.counts;
+    }
+    if !ask.attachments.is_empty() {
+        attach_files(client, adapter, &ask.attachments, timeout).await?;
     }
 
     let text = normalize_prompt(prompt);
     insert_prompt(client, &scripts, adapter, &text, timeout).await?;
-    send_prompt(client, &scripts, adapter, &baseline, timeout).await?;
+    let ready_wait = if ask.attachments.is_empty() { SEND_READY_WAIT } else { UPLOAD_READY_WAIT };
+    send_prompt(client, &scripts, adapter, &baseline, ready_wait, timeout).await?;
     eprintln!("chuzz-agent: prompt sent; waiting for the reply");
 
     let mut out = Output::new(ask.output, ask.stream);
@@ -729,14 +850,30 @@ async fn select_mode(
             adapter.mode_names.join(", ")
         )));
     };
-    // The app renders its toggles after the editor; give it a moment.
-    let ready_by = Instant::now() + MODE_READY_WAIT;
-    let mut snapshot = session::inspect(client, timeout).await?;
+    // The app renders its toggles after the editor; give it a moment. A
+    // finished conversation shows none, so open a new one once and wait again.
     let is_toggle = |node: &&SemanticNode, wanted: &str| {
         node.visible && node.enabled && node.name.trim().eq_ignore_ascii_case(wanted)
     };
-    while !snapshot.nodes.iter().any(|node| is_toggle(&node, name)) && Instant::now() < ready_by {
-        nagoya::sleep(SEND_POLL_INTERVAL).await;
+    let mut ready_by = Instant::now() + MODE_READY_WAIT;
+    let mut reopened = false;
+    let mut snapshot = session::inspect(client, timeout).await?;
+    loop {
+        if snapshot.nodes.iter().any(|node| is_toggle(&node, name)) {
+            break;
+        }
+        if Instant::now() >= ready_by {
+            if reopened {
+                break;
+            }
+            reopened = true;
+            eprintln!("chuzz-agent: no mode toggles here; opening a new chat");
+            session::navigate(client, adapter.url, timeout).await?;
+            session::wait_for_idle(client, timeout).await?;
+            ready_by = Instant::now() + MODE_READY_WAIT;
+        } else {
+            nagoya::sleep(SEND_POLL_INTERVAL).await;
+        }
         snapshot = session::inspect(client, timeout).await?;
     }
     let Some(node) = snapshot.nodes.iter().find(|node| is_toggle(node, name)) else {
@@ -794,10 +931,11 @@ async fn send_prompt(
     scripts: &Scripts,
     adapter: &SiteAdapter,
     baseline: &[u64],
+    ready_wait: Duration,
     timeout: Duration,
 ) -> Result<(), CliError> {
     // The button enables once the app has seen the text.
-    let ready_by = Instant::now() + SEND_READY_WAIT;
+    let ready_by = Instant::now() + ready_wait;
     let what = "finding the send button";
     let mut tag: SendTag = eval_as(client, scripts.build(TAG_SEND_JS), timeout, what).await?;
     while !tag.enabled && Instant::now() < ready_by {

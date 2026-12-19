@@ -18,6 +18,8 @@ pub struct SiteAdapter {
     pub account_label_prefixes: &'static [&'static str],
     /// The prompt box (a contenteditable rich text editor on Gemini).
     pub editor_selectors: &'static [&'static str],
+    /// The composer's file upload input; the first match takes attachments.
+    pub upload_input_selectors: &'static [&'static str],
     /// The send control; the first enabled match is clicked.
     pub send_selectors: &'static [&'static str],
     /// Accessible names of the send control, for the semantic-tree fallback.
@@ -47,6 +49,11 @@ pub static GEMINI_ADAPTER: SiteAdapter = SiteAdapter {
     sign_in_names: &["Sign in"],
     account_selectors: &["a[href*='accounts.google.com/SignOutOptions']"],
     account_label_prefixes: &["Google Account"],
+    upload_input_selectors: &[
+        "simplified-input-menu input[type='file']",
+        "uploader input[type='file']",
+        "input[type='file']",
+    ],
     editor_selectors: &[
         "div[role='textbox'][aria-label*='prompt' i]",
         "div[role='textbox'][aria-label*='Gemini' i]",
