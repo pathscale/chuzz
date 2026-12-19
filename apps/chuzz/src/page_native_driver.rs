@@ -46,7 +46,52 @@ pub(super) struct PageNativeDriver {
     init_scripts_ran: bool,
 }
 
-struct PageScriptFetcher(crate::net_bridge::NetworkHost);
+/// Script fetches for one document. Classic scripts found by the preload
+/// scan are requested together when the document is built; a parser-blocking
+/// fetch then takes its in-flight result instead of starting a request.
+struct PageScriptFetcher {
+    network: crate::net_bridge::NetworkHost,
+    preloads: std::sync::Mutex<std::collections::HashMap<Url, PreloadedScript>>,
+}
+
+type PreloadedScript = nagoya::JoinHandle<Result<String, blitz_script::FetchError>>;
+
+impl PageScriptFetcher {
+    fn new(network: crate::net_bridge::NetworkHost) -> Self {
+        Self {
+            network,
+            preloads: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Start fetching the classic scripts `html` will run.
+    fn preload(&self, html: &str, base: &Url) {
+        let urls = crate::script_preload::script_urls(html, base);
+        let Ok(mut preloads) = self.preloads.lock() else {
+            return;
+        };
+        for url in urls {
+            let network = self.network.clone();
+            let target = url.clone();
+            let handle = nagoya::spawn(async move { fetch_document_script(&network, &target).await });
+            preloads.insert(url, handle);
+        }
+    }
+
+    fn take_preload(&self, url: &Url) -> Option<PreloadedScript> {
+        self.preloads.lock().ok()?.remove(url)
+    }
+}
+
+impl Drop for PageScriptFetcher {
+    fn drop(&mut self) {
+        if let Ok(preloads) = self.preloads.get_mut() {
+            for (_, handle) in preloads.drain() {
+                handle.cancel();
+            }
+        }
+    }
+}
 
 async fn fetch_document_script(
     network: &crate::net_bridge::NetworkHost,
@@ -83,9 +128,14 @@ async fn fetch_document_script(
 impl blitz_script::ScriptFetcher for PageScriptFetcher {
     fn fetch(&self, url: &url::Url) -> Result<String, blitz_script::FetchError> {
         poll_phase("script.fetch", || {
+            if let Some(preloaded) = self.take_preload(url)
+                && let Some(result) = crate::profile::block_on("rust.wait.script_fetch", preloaded)
+            {
+                return result;
+            }
             crate::profile::block_on(
                 "rust.wait.script_fetch",
-                fetch_document_script(&self.0, url),
+                fetch_document_script(&self.network, url),
             )
         })
     }
@@ -124,9 +174,15 @@ impl PageScriptFetcher {
         if !matches!(url.scheme(), "http" | "https") {
             return None;
         }
-        let network = self.0.clone();
+        let network = self.network.clone();
+        let preloaded = self.take_preload(url);
         let url = url.clone();
         Some(Box::pin(async move {
+            if let Some(preloaded) = preloaded
+                && let Some(result) = preloaded.await
+            {
+                return result;
+            }
             fetch_document_script(&network, &url).await
         }))
     }
@@ -143,7 +199,10 @@ pub(super) fn default_page_runtime_factory(
         config.net_provider =
             Some(Arc::clone(host.net_provider().map_err(|error| error.to_string())?) as _);
     }
-    let fetcher = PageScriptFetcher(host.script_network().map_err(|error| error.to_string())?);
+    let fetcher = PageScriptFetcher::new(host.script_network().map_err(|error| error.to_string())?);
+    if let Some(base) = config.base_url.as_deref().and_then(|base| Url::parse(base).ok()) {
+        fetcher.preload(&html, &base);
+    }
     let pending_frames = Rc::new(RefCell::new(Vec::new()));
     let mut host = host;
     let frame_queue = Rc::clone(&pending_frames);
