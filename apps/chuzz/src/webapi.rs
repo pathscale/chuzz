@@ -11,6 +11,8 @@ use serde_json::Value as Json;
 
 #[path = "webapi_host.rs"]
 pub mod native_host;
+#[path = "webapi_frames.rs"]
+pub mod frames;
 #[path = "storage.rs"]
 mod storage;
 
@@ -35,6 +37,7 @@ struct Process {
     channels: HashMap<u64, Channel>,
     ports: storage::PortState,
     leases: Vec<Lease>,
+    frames: frames::FrameState,
 }
 
 impl Process {
@@ -134,11 +137,13 @@ struct Realm {
     public_origin: String,
     secure: bool,
     notifications: Arc<crate::webauthn::Notifications>,
+    frame: Option<frames::FrameSlot>,
 }
 
 impl Drop for Realm {
     fn drop(&mut self) {
         self.notifications.close();
+        frames::detach(self);
         crate::webauthn::release_realm(self.id);
         let mut process = lock(&PROCESS);
         process
@@ -210,6 +215,17 @@ enum Operation {
         id: u64,
     },
     LockQuery,
+    FrameInfo,
+    FrameChild {
+        node: u64,
+    },
+    FramePost {
+        target: u64,
+        wire: String,
+        #[serde(rename = "targetOrigin")]
+        target_origin: String,
+    },
+    FrameRead,
     WebauthnInfo,
     WebauthnCreate {
         options: crate::webauthn::CreationOptions,
@@ -260,9 +276,14 @@ enum Reply {
     },
     Boolean(bool),
     Webauthn(Json),
+    Json(Json),
 }
 
-fn new_realm(url: Option<&Url>, wake: crate::net_bridge::PageWake) -> Arc<Realm> {
+fn new_realm(
+    url: Option<&Url>,
+    wake: crate::net_bridge::PageWake,
+    frame: Option<frames::FrameSlot>,
+) -> Arc<Realm> {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let public_origin = url
         .map(|url| url.origin().ascii_serialization())
@@ -289,6 +310,7 @@ fn new_realm(url: Option<&Url>, wake: crate::net_bridge::PageWake) -> Arc<Realm>
         public_origin,
         secure,
         notifications: crate::webauthn::Notifications::new(wake),
+        frame,
     })
 }
 
@@ -457,6 +479,14 @@ fn dispatch(realm: &Realm, operation: Operation) -> Result<Reply, String> {
             }
             Ok(Reply::BroadcastDeliveries(deliveries))
         }
+        Operation::FrameInfo => Ok(Reply::Json(frames::info(realm))),
+        Operation::FrameChild { node } => Ok(Reply::Json(frames::child(realm, node))),
+        Operation::FramePost {
+            target,
+            wire,
+            target_origin,
+        } => frames::post(realm, target, wire, &target_origin).map(|()| Reply::Null),
+        Operation::FrameRead => Ok(Reply::Json(frames::read(realm))),
         Operation::PlatformBind => {
             storage::bind_platform(realm.id, None)?;
             Ok(Reply::Id(realm.id))
@@ -953,6 +983,7 @@ mod wave35_tests {
         new_realm(
             Some(&Url::parse(origin).unwrap()),
             crate::net_bridge::PageWake::default(),
+            None,
         )
     }
     fn id(reply: Reply) -> u64 {

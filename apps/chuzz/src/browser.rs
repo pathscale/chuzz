@@ -1080,6 +1080,7 @@ impl Browser {
                                 wake: crate::net_bridge::PageWake::new(shell_provider.clone()),
                                 lifetime: Arc::clone(&lifetime),
                                 signal: page_signal.clone(),
+                                frame: None,
                                 session_backing: base.as_ref().and_then(|base| {
                                     self.0
                                         .state

@@ -97,6 +97,7 @@ fn make_host() -> (
         wake: chuzz::net_bridge::PageWake::default(),
         lifetime: Arc::clone(&lifetime),
         signal: signal.clone(),
+        frame: None,
         session_backing: None,
     };
     (
@@ -1541,6 +1542,7 @@ fn guest_page(origin: &str) -> chuzz::page_document::PageDocument {
             wake: chuzz::net_bridge::PageWake::default(),
             lifetime: blitz_dom::release::Teardown::new(),
             signal: blitz_traits::net::AbortSignal::default(),
+            frame: None,
             session_backing: None,
         },
     )

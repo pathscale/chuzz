@@ -889,6 +889,7 @@ async fn run_worker(start: WorkerStart) {
         wake: crate::net_bridge::PageWake::default(),
         lifetime,
         signal: abort,
+        frame: None,
         session_backing: None,
     };
     if let Err(error) =

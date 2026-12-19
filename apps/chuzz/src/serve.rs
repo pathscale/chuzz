@@ -1701,6 +1701,7 @@ fn headless_host_context(
         wake: crate::net_bridge::PageWake::default(),
         lifetime: blitz_dom::release::Teardown::new(),
         signal: blitz_traits::net::AbortSignal::default(),
+        frame: None,
         session_backing: None,
     }
 }

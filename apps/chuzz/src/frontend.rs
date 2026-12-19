@@ -81,6 +81,7 @@ pub fn app_document(
         wake: crate::net_bridge::PageWake::default(),
         lifetime,
         signal,
+        frame: None,
         session_backing: None,
     };
     let mut document = crate::page_document::PageDocument::from_html(
@@ -132,6 +133,7 @@ fn document_with_prelude(
         wake: crate::net_bridge::PageWake::default(),
         lifetime,
         signal,
+        frame: None,
         session_backing: None,
     };
     let mut document = crate::page_document::PageDocument::from_html(

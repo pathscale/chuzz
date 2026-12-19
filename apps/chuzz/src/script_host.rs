@@ -329,6 +329,9 @@ pub struct HostInstallContext {
     pub lifetime: std::sync::Arc<blitz_dom::release::Teardown>,
     pub signal: blitz_traits::net::AbortSignal,
     pub session_backing: Option<std::sync::Arc<crate::tab_stash::SessionBucket>>,
+    /// The browsing context this realm runs in; a page without one gets a new
+    /// top-level context.
+    pub frame: Option<crate::webapi::frames::FrameSlot>,
 }
 
 /// Install the native subsystem surface in dependency order for one realm.

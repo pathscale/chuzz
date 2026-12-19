@@ -163,6 +163,13 @@ impl NetProvider {
         self.initiator.clone()
     }
 
+    /// The provider for an `<iframe>` document at `url` inside this document.
+    pub fn for_child(&self, url: Url) -> Self {
+        let mut provider = self.clone();
+        provider.initiator = self.initiator.child(url);
+        provider
+    }
+
     pub fn for_document(&self, url: Url, navigation: &Initiator) -> Self {
         let mut provider = self.clone();
         provider.initiator = self.policy.document(url, navigation);
@@ -575,6 +582,7 @@ async fn load_headless(
             wake: crate::net_bridge::PageWake::default(),
             lifetime: blitz_dom::release::Teardown::new(),
             signal: page_signal,
+            frame: None,
             session_backing: None,
         };
         let mut document = crate::page_document::PageDocument::from_html(
@@ -730,6 +738,7 @@ mod tests {
             wake: crate::net_bridge::PageWake::default(),
             lifetime: blitz_dom::release::Teardown::new(),
             signal: blitz_traits::net::AbortSignal::default(),
+            frame: None,
             session_backing: None,
         };
         PageDocument::from_html(Arc::from(html), config, host_config)

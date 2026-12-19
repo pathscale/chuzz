@@ -1550,6 +1550,7 @@ mod tests {
             wake: PageWake::default(),
             lifetime: blitz_dom::release::Teardown::new(),
             signal: AbortSignal::default(),
+            frame: None,
             session_backing: None,
         };
         PageDocument::from_html_for_engine(

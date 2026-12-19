@@ -47,6 +47,7 @@ fn make_host(base: Url) -> ChuzzPageRuntimeHost {
         wake: chuzz::net_bridge::PageWake::default(),
         lifetime,
         signal,
+        frame: None,
         session_backing: None,
     };
     page_script_host::new_page_script_host(config).expect("install native page hosts")

@@ -81,7 +81,7 @@ fn reply_json(reply: super::Reply) -> Json {
             })
         }
         super::Reply::Boolean(value) => json!(value),
-        super::Reply::Webauthn(value) => value,
+        super::Reply::Webauthn(value) | super::Reply::Json(value) => value,
     }
 }
 
@@ -266,7 +266,8 @@ pub fn install(
     host: &mut dyn ChuzzScriptHost,
     config: &HostInstallContext,
 ) -> Result<(), HostError> {
-    let native = super::new_realm(config.base.as_ref(), config.wake.clone());
+    let native = super::new_realm(config.base.as_ref(), config.wake.clone(), config.frame);
+    super::frames::attach(&native);
     super::bind_platform(native.id, None).map_err(type_error)?;
     host.set_state(
         STATE_KEY,

@@ -188,9 +188,76 @@ const SOURCE: &str = r#"(function (g) {
     });
   };
   g.navigator.locks.query = function () { return Promise.resolve(call({ op: 'lock-query' })); };
+  // Frames: this window's browsing context and WindowProxy stand-ins for the
+  // others in its page. A frame's proxy is one object per context, so
+  // event.source === iframe.contentWindow holds.
+  var frameInfo = null;
+  try { frameInfo = call({ op: 'frame-info' }); } catch (_) { frameInfo = null; }
+  var frameProxies = Object.create(null);
+  function postToFrame(context, message, options) {
+    var targetOrigin = options;
+    if (options !== null && typeof options === 'object') targetOrigin = options.targetOrigin;
+    targetOrigin = targetOrigin === undefined ? '/' : String(targetOrigin);
+    call({ op: 'frame-post', target: context, wire: encode(message), targetOrigin: targetOrigin });
+  }
+  function windowFor(context) {
+    if (context == null || !frameInfo) return null;
+    if (context === frameInfo.self) return g;
+    var proxy = frameProxies[context];
+    if (proxy) return proxy;
+    proxy = {};
+    var self = function () { return proxy; };
+    Object.defineProperties(proxy, {
+      postMessage: { value: function postMessage(message, options) { postToFrame(context, message, options); } },
+      window: { get: self }, self: { get: self }, frames: { get: self },
+      parent: { get: function () { return context === frameInfo.top ? proxy : windowFor(frameParent(context)); } },
+      top: { get: function () { return windowFor(frameInfo.top); } },
+      closed: { value: false }, length: { value: 0 },
+      opener: { value: null },
+      focus: { value: function focus() {} }, blur: { value: function blur() {} }, close: { value: function close() {} }
+    });
+    frameProxies[context] = proxy;
+    return proxy;
+  }
+  // Only this frame's own parent chain is known here; others report the top.
+  function frameParent(context) { return context === frameInfo.self ? frameInfo.parent : frameInfo.top; }
+  if (frameInfo) {
+    g.postMessage = function postMessage(message, options) { postToFrame(frameInfo.self, message, options); };
+    if (frameInfo.parent != null) {
+      g.parent = windowFor(frameInfo.parent);
+      g.top = windowFor(frameInfo.top);
+      g.frameElement = null;
+    }
+    var IFrame = g.HTMLIFrameElement;
+    if (IFrame && IFrame.prototype && typeof g.__ekojitIframeNode === 'function') {
+      Object.defineProperty(IFrame.prototype, 'contentWindow', { configurable: true, get: function () {
+        if (this.isConnected === false) return null;
+        var node = g.__ekojitIframeNode(this);
+        return node == null ? null : windowFor(call({ op: 'frame-child', node: node }));
+      } });
+      // Cross-origin documents are not reachable; same-origin access needs one
+      // heap per page, which realms do not share.
+      Object.defineProperty(IFrame.prototype, 'contentDocument', { configurable: true, get: function () { return null; } });
+    }
+  }
+  function deliverFrameMessages() {
+    if (!frameInfo) return;
+    call({ op: 'frame-read' }).forEach(function (item) {
+      var type = 'message', data = null;
+      try { data = decode(item.wire); } catch (_) { type = 'messageerror'; }
+      var event = typeof g.MessageEvent === 'function' ? new g.MessageEvent(type, {}) : new g.Event(type);
+      Object.defineProperty(event, 'data', { value: data, configurable: true });
+      Object.defineProperty(event, 'origin', { value: item.origin, configurable: true });
+      Object.defineProperty(event, 'source', { value: windowFor(item.source), configurable: true });
+      Object.defineProperty(event, 'lastEventId', { value: '', configurable: true });
+      Object.defineProperty(event, 'ports', { value: [], configurable: true });
+      g.dispatchEvent(event);
+    });
+  }
   function pump() {
     var items = call({ op: 'broadcast-read' });
     items.forEach(function (item) { var channel = broadcasts[item.id]; if (channel && !channel._closed) dispatch(channel, eventFor(channel, decode(item.wire))); });
+    deliverFrameMessages();
     items = call({ op: 'port-read' });
     items.forEach(function (item) { var port = ports[item.id]; if (port && !port._closed) dispatch(port, eventFor(port, decode(item.wire))); });
     Object.keys(locks).forEach(function (key) {
@@ -246,6 +313,7 @@ mod tests {
                 wake: crate::net_bridge::PageWake::default(),
                 lifetime: blitz_dom::release::Teardown::new(),
                 signal: blitz_traits::net::AbortSignal::default(),
+                frame: None,
                 session_backing: None,
             },
         )

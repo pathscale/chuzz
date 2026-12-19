@@ -33,4 +33,13 @@ impl NetProvider for PageNet {
     fn is_noop(&self) -> bool {
         self.net.is_noop()
     }
+    fn resource_initiator(&self) -> blitz_traits::net::Initiator {
+        self.net.initiator()
+    }
+    fn for_child_document(&self, url: blitz_traits::net::Url) -> Option<Arc<dyn NetProvider>> {
+        Some(Arc::new(Self {
+            net: Arc::new(self.net.for_child(url)),
+            lifetime: Arc::clone(&self.lifetime),
+        }))
+    }
 }

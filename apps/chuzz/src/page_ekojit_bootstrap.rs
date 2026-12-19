@@ -18,7 +18,9 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
         var locks = g.navigator && g.navigator.locks;
         g.navigator = __chuzzBrowserEnvironment();
         if (locks) g.navigator.locks = locks;
-        g.top = g; g.parent = g;
+        // A frame's parent and top are set by the channel install; a top-level
+        // window is its own.
+        if (!g.parent || g.parent === g) { g.top = g; g.parent = g; }
     })(globalThis);"#,
     ),
     (

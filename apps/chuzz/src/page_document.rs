@@ -177,6 +177,82 @@ pub type PageRuntimeFactory = fn(
 
 static PAGE_RUNTIME_FACTORY: OnceLock<PageRuntimeFactory> = OnceLock::new();
 
+/// Parses `<iframe>` documents as pages with their own script realm, in the
+/// browsing context the parent names by the `<iframe>` node. Fragment parsing
+/// goes to the plain HTML parser.
+struct FrameProvider {
+    net: Arc<crate::document_loader::NetProvider>,
+    deadline: std::time::Duration,
+    wake: crate::net_bridge::PageWake,
+    parent: u64,
+    engine: PageEngine,
+}
+
+impl blitz_dom::HtmlParserProvider for FrameProvider {
+    fn parse_inner_html<'m, 'doc>(
+        &self,
+        mutr: &'m mut blitz_dom::DocumentMutator<'doc>,
+        element_id: NodeId,
+        html: &str,
+    ) {
+        blitz_html::HtmlProvider.parse_inner_html(mutr, element_id, html);
+    }
+
+    fn parse_fragment<'m, 'doc>(
+        &self,
+        mutr: &'m mut blitz_dom::DocumentMutator<'doc>,
+        element_id: NodeId,
+        html: &str,
+        allow_declarative_shadow_roots: bool,
+    ) {
+        blitz_html::HtmlProvider.parse_fragment(
+            mutr,
+            element_id,
+            html,
+            allow_declarative_shadow_roots,
+        );
+    }
+
+    fn parse_document(&self, html: &str, config: DocumentConfig) -> Box<dyn Document> {
+        let base = config
+            .base_url
+            .as_deref()
+            .and_then(|base| url::Url::parse(base).ok());
+        let net = match &base {
+            Some(base) => Arc::new(self.net.for_child(base.clone())),
+            None => Arc::clone(&self.net),
+        };
+        let frame = config
+            .iframe_owner
+            .map(|node| crate::webapi::frames::FrameSlot::child(self.parent, node.as_u64()));
+        let host_config = HostInstallContext {
+            net,
+            base,
+            deadline: self.deadline,
+            wake: self.wake.clone(),
+            lifetime: blitz_dom::release::Teardown::new(),
+            signal: config.abort_signal.clone().unwrap_or_default(),
+            session_backing: None,
+            frame,
+        };
+        match PageDocument::from_html_for_engine(Arc::from(html), config, host_config, self.engine)
+        {
+            Ok(mut page) => {
+                if let Err(error) = page.execute_scripts() {
+                    eprintln!("frame script error: {error}");
+                }
+                Box::new(page)
+            }
+            Err(error) => {
+                eprintln!("frame document error: {error}");
+                Box::new(blitz_dom::PlainDocument(blitz_dom::BaseDocument::new(
+                    DocumentConfig::default(),
+                )))
+            }
+        }
+    }
+}
+
 /// Register the default page backend for this process.
 pub fn register_page_runtime_factory(factory: PageRuntimeFactory) -> Result<(), String> {
     PAGE_RUNTIME_FACTORY
@@ -253,9 +329,17 @@ impl PageDocument {
         if document_config.net_provider.is_none() {
             document_config.net_provider = Some(Arc::clone(&host_config.net) as _);
         }
-        if document_config.html_parser_provider.is_none() {
-            document_config.html_parser_provider = Some(Arc::new(blitz_html::HtmlProvider));
-        }
+        let frame = *host_config
+            .frame
+            .get_or_insert_with(crate::webapi::frames::FrameSlot::top);
+        // Iframes become pages of their own, in this page's frame tree.
+        document_config.html_parser_provider = Some(Arc::new(FrameProvider {
+            net: Arc::clone(&host_config.net),
+            deadline: host_config.deadline,
+            wake: host_config.wake.clone(),
+            parent: frame.context,
+            engine,
+        }));
         let factory: PageRuntimeFactory = match engine {
             #[cfg(feature = "v8")]
             PageEngine::V8 => crate::page_public_driver::v8_factory,

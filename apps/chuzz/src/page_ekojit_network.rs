@@ -564,6 +564,7 @@ mod tests {
                 wake: crate::net_bridge::PageWake::default(),
                 lifetime,
                 signal,
+                frame: None,
                 session_backing: None,
             },
         )
