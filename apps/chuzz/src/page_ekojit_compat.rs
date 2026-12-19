@@ -398,7 +398,15 @@ const COMPAT: &str = r#"(function (g) {
     Object.defineProperty(CSSStyleSheet.prototype, 'cssRules', {
       configurable: true,
       get: function () {
-        return (sheetRules.get(this) || []).map(function (text) { return { cssText: text }; });
+        var sheet = this;
+        return (sheetRules.get(this) || []).map(function (text) {
+          var trimmed = String(text).trim();
+          var at = /^@([-a-zA-Z]+)/.exec(trimmed);
+          var types = { 'import': 3, media: 4, 'font-face': 5, page: 6, keyframes: 7, '-webkit-keyframes': 7, namespace: 10, supports: 12, charset: 2 };
+          var rule = { cssText: trimmed, type: at ? (types[at[1].toLowerCase()] || 0) : 1, parentStyleSheet: sheet };
+          if (!at) { rule.selectorText = trimmed.split('{')[0].trim(); }
+          return rule;
+        });
       }
     });
     function adoptedAccessor() {
@@ -419,7 +427,114 @@ const COMPAT: &str = r#"(function (g) {
     }
     if (g.ShadowRoot && g.ShadowRoot.prototype) { Object.defineProperty(g.ShadowRoot.prototype, 'adoptedStyleSheets', adoptedAccessor()); }
     if (g.Document && g.Document.prototype) { Object.defineProperty(g.Document.prototype, 'adoptedStyleSheets', adoptedAccessor()); }
+    // A <style> element's sheet is a native object: it is a CSSStyleSheet too.
+    Object.defineProperty(CSSStyleSheet, Symbol.hasInstance, {
+      configurable: true,
+      value: function (value) {
+        if (Object.prototype.isPrototypeOf.call(CSSStyleSheet.prototype, Object(value))) { return true; }
+        return value !== null && typeof value === 'object' && typeof value.insertRule === 'function'
+          && 'cssRules' in value && 'ownerNode' in value;
+      }
+    });
     define('CSSStyleSheet', CSSStyleSheet);
+  }
+
+  // CSSOM rule interfaces. Rules are native objects (or plain ones from the
+  // constructable sheet above); each interface recognises a rule by its
+  // `type`, the CSSRule constant it reports.
+  if (typeof g.CSSRule === 'undefined') {
+    var ruleTypes = {
+      CSSRule: null, CSSStyleRule: 1, CSSImportRule: 3, CSSMediaRule: 4, CSSFontFaceRule: 5,
+      CSSPageRule: 6, CSSKeyframesRule: 7, CSSKeyframeRule: 8, CSSNamespaceRule: 10,
+      CSSSupportsRule: 12, CSSLayerBlockRule: 0, CSSContainerRule: 0
+    };
+    var ruleConstants = {
+      STYLE_RULE: 1, CHARSET_RULE: 2, IMPORT_RULE: 3, MEDIA_RULE: 4, FONT_FACE_RULE: 5,
+      PAGE_RULE: 6, KEYFRAMES_RULE: 7, KEYFRAME_RULE: 8, NAMESPACE_RULE: 10, SUPPORTS_RULE: 12
+    };
+    var isRule = function (value) {
+      return value !== null && typeof value === 'object' && typeof value.type === 'number'
+        && typeof value.cssText === 'string';
+    };
+    var CSSRule = function CSSRule() { throw new TypeError('Illegal constructor'); };
+    Object.keys(ruleConstants).forEach(function (name) {
+      Object.defineProperty(CSSRule, name, { value: ruleConstants[name], enumerable: true });
+      Object.defineProperty(CSSRule.prototype, name, { value: ruleConstants[name], enumerable: true });
+    });
+    Object.defineProperty(CSSRule, Symbol.hasInstance, { configurable: true, value: isRule });
+    define('CSSRule', CSSRule);
+    Object.keys(ruleTypes).forEach(function (name) {
+      if (name === 'CSSRule') { return; }
+      var type = ruleTypes[name];
+      var Interface = function () { throw new TypeError('Illegal constructor'); };
+      Object.defineProperty(Interface, 'name', { value: name });
+      Interface.prototype = Object.create(CSSRule.prototype, { constructor: { value: Interface, configurable: true, writable: true } });
+      Object.setPrototypeOf(Interface, CSSRule);
+      Object.defineProperty(Interface, Symbol.hasInstance, {
+        configurable: true,
+        value: function (value) { return isRule(value) && type !== 0 && value.type === type; }
+      });
+      define(name, Interface);
+    });
+  }
+  if (typeof g.StyleSheet === 'undefined' && typeof g.CSSStyleSheet === 'function') {
+    var StyleSheet = function StyleSheet() { throw new TypeError('Illegal constructor'); };
+    Object.defineProperty(StyleSheet, Symbol.hasInstance, {
+      configurable: true,
+      value: function (value) { return value instanceof g.CSSStyleSheet; }
+    });
+    define('StyleSheet', StyleSheet);
+  }
+
+  // UI Events interfaces. Events are native objects; each interface recognises
+  // an event by its type, and constructing one makes a native Event of that type.
+  if (typeof g.Event === 'function') {
+    var eventFamilies = {
+      UIEvent: /^(?:load|unload|abort|error|select|resize|scroll|focus|blur|focusin|focusout|click|dblclick|auxclick|contextmenu|mouse\w+|pointer\w+|wheel|key\w+|beforeinput|input|composition\w+|touch\w+|drag\w*|drop)$/,
+      FocusEvent: /^(?:focus|blur|focusin|focusout)$/,
+      MouseEvent: /^(?:click|dblclick|auxclick|contextmenu|mouse\w+|pointer\w+|wheel|drag\w*|drop)$/,
+      PointerEvent: /^pointer\w+$/,
+      WheelEvent: /^wheel$/,
+      DragEvent: /^(?:drag\w*|drop)$/,
+      KeyboardEvent: /^key(?:down|up|press)$/,
+      InputEvent: /^(?:beforeinput|input)$/,
+      CompositionEvent: /^composition\w+$/,
+      TouchEvent: /^touch\w+$/,
+      SubmitEvent: /^submit$/,
+      ClipboardEvent: /^(?:copy|cut|paste)$/,
+      HashChangeEvent: /^hashchange$/,
+      StorageEvent: /^storage$/,
+      ErrorEvent: /^error$/,
+      MessageEvent: /^(?:message|messageerror)$/,
+      ProgressEvent: /^(?:loadstart|progress|load|loadend|abort|error|timeout)$/,
+      AnimationEvent: /^animation\w+$/,
+      TransitionEvent: /^transition\w+$/
+    };
+    var NativeEvent = g.Event;
+    Object.keys(eventFamilies).forEach(function (name) {
+      if (typeof g[name] !== 'undefined') { return; }
+      var family = eventFamilies[name];
+      var Interface = function (type, init) {
+        if (arguments.length < 1) { throw new TypeError("Failed to construct '" + name + "': 1 argument required"); }
+        return new NativeEvent(type, init);
+      };
+      Object.defineProperty(Interface, 'name', { value: name });
+      Interface.prototype = Object.create(NativeEvent.prototype || Object.prototype, { constructor: { value: Interface, configurable: true, writable: true } });
+      if (name === 'KeyboardEvent') {
+        [['DOM_KEY_LOCATION_STANDARD', 0], ['DOM_KEY_LOCATION_LEFT', 1], ['DOM_KEY_LOCATION_RIGHT', 2], ['DOM_KEY_LOCATION_NUMPAD', 3]].forEach(function (c) {
+          Object.defineProperty(Interface, c[0], { value: c[1], enumerable: true });
+          Object.defineProperty(Interface.prototype, c[0], { value: c[1], enumerable: true });
+        });
+      }
+      Object.defineProperty(Interface, Symbol.hasInstance, {
+        configurable: true,
+        value: function (value) {
+          return value !== null && typeof value === 'object' && typeof value.type === 'string'
+            && typeof value.preventDefault === 'function' && family.test(value.type);
+        }
+      });
+      define(name, Interface);
+    });
   }
 
   // DOMParser and document.implementation.createHTMLDocument as a detached
