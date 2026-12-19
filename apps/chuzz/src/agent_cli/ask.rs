@@ -10,16 +10,16 @@ use super::adapter::SiteAdapter;
 use super::args::{AskCommand, CliInvocation, OutputMode};
 use super::{AuthState, CliError, EXIT_NOT_SIGNED_IN, EXIT_OK, classify_auth, probe_settled, session};
 use blitz_control_protocol::client::Client;
-use blitz_control_protocol::{AgentAction, InputCommand, KeyPhase, Modifiers, SemanticNode};
+use blitz_control_protocol::{AgentAction, AgentSnapshot, InputCommand, KeyPhase, Modifiers, SemanticNode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::io::Write;
 use std::time::{Duration, Instant};
 
 /// Reply polling cadence; "settled" means two equal polls this far apart.
-const POLL_INTERVAL: Duration = Duration::from_millis(500);
+const POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// Cadence while waiting for the send button or for the send to take.
-const SEND_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const SEND_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// How long the send button may stay disabled after the text is in.
 const SEND_READY_WAIT: Duration = Duration::from_secs(5);
 /// With attachments the send button waits for their uploads too.
@@ -29,7 +29,7 @@ const SEND_ACK_WAIT: Duration = Duration::from_secs(15);
 /// How long a freshly loaded app may take to render its mode toggles.
 const MODE_READY_WAIT: Duration = Duration::from_secs(10);
 /// Idle polls with an empty reply before giving up on extraction (10 s).
-const EMPTY_IDLE_POLLS: u32 = 20;
+const EMPTY_IDLE_POLLS: u32 = 50;
 /// Longest prompt typed one key at a time; longer ones go in chunks.
 const KEY_PATH_MAX_CHARS: usize = 256;
 /// Prompt bytes per page text insertion call.
@@ -195,12 +195,18 @@ __HELPERS__
     }
     return null;
   }
-  // The reply element's text without its screen-reader announcements, which
+  // A reply element's text without page decoration (code block labels and
+  // buttons) and, when asked, without screen-reader announcements, which
   // repeat what is already shown.
-  function spokenless(el) {
+  function readable(el, quiet) {
+    if (!el) return '';
     var copy = el.cloneNode(true);
-    var live = all('[aria-live], [role="status"], [role="alert"], [role="log"]', copy);
-    for (var i = 0; i < live.length; i++) if (live[i] !== copy && live[i].parentNode) live[i].parentNode.removeChild(live[i]);
+    var drop = S.responseChrome.slice();
+    if (quiet) drop.push('[aria-live]', '[role="status"]', '[role="alert"]', '[role="log"]');
+    for (var d = 0; d < drop.length; d++) {
+      var found = all(drop[d], copy);
+      for (var i = 0; i < found.length; i++) if (found[i] !== copy && found[i].parentNode) found[i].parentNode.removeChild(found[i]);
+    }
     return squeeze(copy.textContent).length ? textOf(copy) : textOf(el);
   }
   var base = __BASE__;
@@ -224,7 +230,7 @@ __HELPERS__
     counts: c,
     fresh: fresh,
     busy: busy,
-    text: fresh ? (textOf(firstWithText(S.responseText, resp)) || spokenless(resp)) : '',
+    text: fresh ? (readable(firstWithText(S.responseText, resp), false) || readable(resp, true)) : '',
     editorChars: squeeze(textOf(editor())).length,
     href: String(location.href || '')
   };
@@ -277,6 +283,7 @@ impl Scripts {
             "send": adapter.send_selectors,
             "response": adapter.response_selectors,
             "responseText": adapter.response_text_selectors,
+            "responseChrome": adapter.response_chrome_selectors,
             "busy": adapter.busy_selectors,
             "responseBusy": adapter.response_busy_selectors,
             "tag": TAG_ATTR,
@@ -833,6 +840,82 @@ const MODE_STATE_JS: &str = r#"(function () {
 /// Switch the composer to `mode` by clicking its toggle in the semantic tree.
 /// The name must be one of the adapter's modes, and the toggle must be on the
 /// page: a mode the account is not offered stops here, naming what is shown.
+// Click the app's New chat control; reports whether one was found.
+const NEW_CHAT_JS: &str = r#"(function () {
+  var selectors = __SELECTORS__;
+  for (var i = 0; i < selectors.length; i++) {
+    var link = document.querySelector(selectors[i]);
+    if (link) { link.click(); return true; }
+  }
+  return false;
+})()"#;
+
+/// Whether the page shows a conversation rather than the site's new-chat page.
+pub(super) async fn in_conversation(
+    client: &mut Client,
+    adapter: &SiteAdapter,
+    timeout: Duration,
+) -> Result<bool, CliError> {
+    let href: String =
+        eval_as(client, "String(location.href || '')".to_owned(), timeout, "reading the page address").await?;
+    let page = href.split(['?', '#']).next().unwrap_or("").trim_end_matches('/');
+    Ok(page != adapter.url.trim_end_matches('/'))
+}
+
+// Click a dialog button confirming the new chat, if one is showing.
+const NEW_CHAT_CONFIRM_JS: &str = r#"(function () {
+  var selectors = __SELECTORS__, names = __NAMES__;
+  for (var i = 0; i < selectors.length; i++) {
+    var buttons = document.querySelectorAll(selectors[i]);
+    for (var j = 0; j < buttons.length; j++) {
+      var text = String(buttons[j].textContent || '').replace(/\s+/g, ' ').trim();
+      if (names.indexOf(text) >= 0) { buttons[j].click(); return true; }
+    }
+  }
+  return false;
+})()"#;
+
+/// How long the app gets to switch to a new chat after its control is clicked.
+const NEW_CHAT_WAIT: Duration = Duration::from_secs(5);
+
+/// Open a new chat in the page through the app's own control (its router, no
+/// reload), confirming the app's prompt if it asks, or by navigating when the
+/// page has no such control or does not switch.
+pub(super) async fn open_new_chat(
+    client: &mut Client,
+    adapter: &SiteAdapter,
+    timeout: Duration,
+) -> Result<(), CliError> {
+    let script = NEW_CHAT_JS
+        .replace("__SELECTORS__", &js_literal(&serde_json::json!(adapter.new_chat_selectors)));
+    let clicked: bool = eval_as(client, script, timeout, "opening a new chat").await?;
+    let mut switched = false;
+    if clicked {
+        let confirm = NEW_CHAT_CONFIRM_JS
+            .replace("__SELECTORS__", &js_literal(&serde_json::json!(adapter.new_chat_confirm_selectors)))
+            .replace("__NAMES__", &js_literal(&serde_json::json!(adapter.new_chat_confirm_names)));
+        let give_up = Instant::now() + NEW_CHAT_WAIT;
+        loop {
+            if !in_conversation(client, adapter, timeout).await? {
+                switched = true;
+                break;
+            }
+            if Instant::now() >= give_up {
+                break;
+            }
+            let _: bool = eval_as(client, confirm.clone(), timeout, "confirming the new chat").await?;
+            nagoya::sleep(SEND_POLL_INTERVAL).await;
+        }
+    }
+    if switched {
+        eprintln!("chuzz-agent: opened a new chat");
+    } else {
+        eprintln!("chuzz-agent: the page did not open a new chat in place; navigating to one");
+        session::navigate(client, adapter.url, timeout).await?;
+    }
+    session::wait_for_idle(client, timeout).await
+}
+
 async fn select_mode(
     client: &mut Client,
     adapter: &SiteAdapter,
@@ -851,23 +934,27 @@ async fn select_mode(
         )));
     };
     // The app renders its toggles after the editor; give it a moment. A
-    // finished conversation shows none, so open a new one once and wait again.
+    // conversation shows none: open a new chat at once, in the page (its own
+    // New chat control, no reload) or, failing that, by navigating.
     let is_toggle = |node: &&SemanticNode, wanted: &str| {
         node.visible && node.enabled && node.name.trim().eq_ignore_ascii_case(wanted)
     };
-    let mut ready_by = Instant::now() + MODE_READY_WAIT;
-    let mut reopened = false;
     let mut snapshot = session::inspect(client, timeout).await?;
-    loop {
-        if snapshot.nodes.iter().any(|node| is_toggle(&node, name)) {
-            break;
-        }
+    let has_toggle =
+        |snapshot: &AgentSnapshot| snapshot.nodes.iter().any(|node| is_toggle(&node, name));
+    if !has_toggle(&snapshot) && in_conversation(client, adapter, timeout).await? {
+        open_new_chat(client, adapter, timeout).await?;
+        snapshot = session::inspect(client, timeout).await?;
+    }
+    let mut ready_by = Instant::now() + MODE_READY_WAIT;
+    let mut navigated = false;
+    while !has_toggle(&snapshot) {
         if Instant::now() >= ready_by {
-            if reopened {
+            if navigated {
                 break;
             }
-            reopened = true;
-            eprintln!("chuzz-agent: no mode toggles here; opening a new chat");
+            navigated = true;
+            eprintln!("chuzz-agent: no mode toggles after opening a new chat; reloading it");
             session::navigate(client, adapter.url, timeout).await?;
             session::wait_for_idle(client, timeout).await?;
             ready_by = Instant::now() + MODE_READY_WAIT;

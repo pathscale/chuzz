@@ -357,7 +357,10 @@ async fn run_command(
                 invocation.timeout,
             )
             .await?;
-            session::navigate(&mut attached.client, adapter.url, invocation.timeout).await?;
+            session::wait_for_idle(&mut attached.client, invocation.timeout).await?;
+            if ask::in_conversation(&mut attached.client, adapter, invocation.timeout).await? {
+                ask::open_new_chat(&mut attached.client, adapter, invocation.timeout).await?;
+            }
             session::wait_for_idle(&mut attached.client, invocation.timeout).await?;
             let probe = probe_settled(&mut attached.client, adapter, invocation.timeout).await?;
             let report = ActionReport {

@@ -20,6 +20,13 @@ pub struct SiteAdapter {
     pub editor_selectors: &'static [&'static str],
     /// The composer's file upload input; the first match takes attachments.
     pub upload_input_selectors: &'static [&'static str],
+    /// The app's own New chat control: switches conversation in the page,
+    /// without a reload.
+    pub new_chat_selectors: &'static [&'static str],
+    /// Dialog buttons that confirm leaving the current conversation (Gemini
+    /// asks when History is off), matched by these selectors and button text.
+    pub new_chat_confirm_selectors: &'static [&'static str],
+    pub new_chat_confirm_names: &'static [&'static str],
     /// The send control; the first enabled match is clicked.
     pub send_selectors: &'static [&'static str],
     /// Accessible names of the send control, for the semantic-tree fallback.
@@ -30,6 +37,9 @@ pub struct SiteAdapter {
     pub response_selectors: &'static [&'static str],
     /// The reply body inside a response element; the element itself if none match.
     pub response_text_selectors: &'static [&'static str],
+    /// Page decoration inside a reply (code block labels and buttons); left
+    /// out of the reply text.
+    pub response_chrome_selectors: &'static [&'static str],
     /// Document-wide signs that a reply is still being generated.
     pub busy_selectors: &'static [&'static str],
     /// Signs of generation checked only inside the newest response.
@@ -49,6 +59,9 @@ pub static GEMINI_ADAPTER: SiteAdapter = SiteAdapter {
     sign_in_names: &["Sign in"],
     account_selectors: &["a[href*='accounts.google.com/SignOutOptions']"],
     account_label_prefixes: &["Google Account"],
+    new_chat_selectors: &["a[aria-label='New chat' i]", "a[href='/app']"],
+    new_chat_confirm_selectors: &["mat-dialog-actions button", "[role='dialog'] button"],
+    new_chat_confirm_names: &["New chat"],
     upload_input_selectors: &[
         "simplified-input-menu input[type='file']",
         "uploader input[type='file']",
@@ -76,6 +89,7 @@ pub static GEMINI_ADAPTER: SiteAdapter = SiteAdapter {
         ".model-response-text",
     ],
     response_text_selectors: &["message-content", ".markdown", ".model-response-text"],
+    response_chrome_selectors: &[".code-block-decoration"],
     busy_selectors: &[
         "button[aria-label*='Stop response' i]",
         "button[aria-label*='Stop generating' i]",
