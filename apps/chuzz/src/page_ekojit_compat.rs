@@ -340,6 +340,329 @@ const COMPAT: &str = r#"(function (g) {
     g.AbortController = AbortController;
   }
 
+  // Constructable stylesheets. Lit builds that assume them assign
+  // root.adoptedStyleSheets unconditionally; the adopted rules are rendered
+  // as one managed <style> at the end of the root, after its own sheets.
+  if (typeof g.CSSStyleSheet === 'undefined') {
+    var sheetRules = new WeakMap();
+    var sheetRoots = new WeakMap();
+    var adoptedOf = new WeakMap();
+    var adoptedStyle = new WeakMap();
+    function CSSStyleSheet() {
+      if (!(this instanceof CSSStyleSheet)) { throw new TypeError("Failed to construct 'CSSStyleSheet'"); }
+      sheetRules.set(this, []);
+      sheetRoots.set(this, []);
+      this.disabled = false;
+    }
+    function renderAdopted(root) {
+      var sheets = adoptedOf.get(root) || [];
+      var text = '';
+      for (var i = 0; i < sheets.length; i++) {
+        if (!sheets[i].disabled) { text += (sheetRules.get(sheets[i]) || []).join('\n') + '\n'; }
+      }
+      var style = adoptedStyle.get(root);
+      if (!style) {
+        if (!text) { return; }
+        style = document.createElement('style');
+        adoptedStyle.set(root, style);
+      }
+      style.textContent = text;
+      var parent = root.nodeType === 9 ? (root.head || root.documentElement) : root;
+      if (parent && (style.parentNode !== parent || style.nextSibling)) { parent.appendChild(style); }
+    }
+    function sheetChanged(sheet) {
+      var roots = sheetRoots.get(sheet) || [];
+      for (var i = 0; i < roots.length; i++) { renderAdopted(roots[i]); }
+    }
+    CSSStyleSheet.prototype.replaceSync = function (text) {
+      sheetRules.set(this, [String(text)]);
+      sheetChanged(this);
+    };
+    CSSStyleSheet.prototype.replace = function (text) {
+      try { this.replaceSync(text); return Promise.resolve(this); } catch (error) { return Promise.reject(error); }
+    };
+    CSSStyleSheet.prototype.insertRule = function (rule, index) {
+      var rules = sheetRules.get(this);
+      var at = index === undefined ? 0 : Number(index);
+      if (!(at >= 0 && at <= rules.length)) { throw new g.DOMException('index out of range', 'IndexSizeError'); }
+      rules.splice(at, 0, String(rule));
+      sheetChanged(this);
+      return at;
+    };
+    CSSStyleSheet.prototype.deleteRule = function (index) {
+      var rules = sheetRules.get(this);
+      if (!(index >= 0 && index < rules.length)) { throw new g.DOMException('index out of range', 'IndexSizeError'); }
+      rules.splice(index, 1);
+      sheetChanged(this);
+    };
+    Object.defineProperty(CSSStyleSheet.prototype, 'cssRules', {
+      configurable: true,
+      get: function () {
+        return (sheetRules.get(this) || []).map(function (text) { return { cssText: text }; });
+      }
+    });
+    function adoptedAccessor() {
+      return {
+        configurable: true,
+        get: function () { return (adoptedOf.get(this) || []).slice(); },
+        set: function (sheets) {
+          var list = Array.prototype.slice.call(sheets || []);
+          for (var i = 0; i < list.length; i++) {
+            if (!(list[i] instanceof CSSStyleSheet)) { throw new TypeError('adoptedStyleSheets entries must be CSSStyleSheet'); }
+            var roots = sheetRoots.get(list[i]);
+            if (roots.indexOf(this) < 0) { roots.push(this); }
+          }
+          adoptedOf.set(this, list);
+          renderAdopted(this);
+        }
+      };
+    }
+    if (g.ShadowRoot && g.ShadowRoot.prototype) { Object.defineProperty(g.ShadowRoot.prototype, 'adoptedStyleSheets', adoptedAccessor()); }
+    if (g.Document && g.Document.prototype) { Object.defineProperty(g.Document.prototype, 'adoptedStyleSheets', adoptedAccessor()); }
+    define('CSSStyleSheet', CSSStyleSheet);
+  }
+
+  // DOMParser and document.implementation.createHTMLDocument as a detached
+  // html/head/body tree in this document, wrapped in a document-shaped object.
+  // innerHTML on detached elements runs no script, as an inert document's
+  // parse does. Apps render sanitized HTML this way (Gemini's replies).
+  if (typeof g.DOMParser === 'undefined') {
+    function inertDocument(title) {
+      var html = document.createElement('html');
+      var head = document.createElement('head');
+      var body = document.createElement('body');
+      html.appendChild(head);
+      html.appendChild(body);
+      if (title !== undefined) {
+        var titleElement = document.createElement('title');
+        titleElement.textContent = String(title);
+        head.appendChild(titleElement);
+      }
+      var doc = {
+        nodeType: 9,
+        documentElement: html,
+        head: head,
+        body: body,
+        contentType: 'text/html',
+        createElement: function (name, options) { return document.createElement(name, options); },
+        createElementNS: function (ns, name) { return document.createElementNS(ns, name); },
+        createTextNode: function (text) { return document.createTextNode(text); },
+        createComment: function (text) { return document.createComment(text); },
+        createDocumentFragment: function () { return document.createDocumentFragment(); },
+        createRange: function () { return document.createRange(); },
+        createTreeWalker: function (root, show, filter) { return document.createTreeWalker(root, show, filter); },
+        createNodeIterator: function (root, show, filter) { return document.createNodeIterator(root, show, filter); },
+        createEvent: function (kind) { return document.createEvent(kind); },
+        importNode: function (node, deep) { return node.cloneNode(!!deep); },
+        adoptNode: function (node) { if (node.parentNode) { node.parentNode.removeChild(node); } return node; },
+        querySelector: function (selector) { return html.querySelector(selector); },
+        querySelectorAll: function (selector) { return html.querySelectorAll(selector); },
+        getElementsByTagName: function (name) { return html.getElementsByTagName(name); },
+        getElementsByClassName: function (name) { return html.getElementsByClassName(name); },
+        getElementById: function (id) { return html.querySelector('#' + (g.CSS && g.CSS.escape ? g.CSS.escape(String(id)) : String(id))); }
+      };
+      Object.defineProperty(doc, 'title', {
+        configurable: true,
+        get: function () { var t = head.querySelector('title'); return t ? t.textContent : ''; },
+        set: function (value) { var t = head.querySelector('title'); if (!t) { t = document.createElement('title'); head.appendChild(t); } t.textContent = String(value); }
+      });
+      Object.defineProperty(doc, 'children', { configurable: true, get: function () { return [html]; } });
+      Object.defineProperty(doc, 'firstElementChild', { configurable: true, get: function () { return html; } });
+      return doc;
+    }
+    // Head-only elements found at the start of an HTML string go to head.
+    var headOnly = /^(?:base|link|meta|style|title|script|noscript)$/i;
+    function DOMParser() {}
+    DOMParser.prototype.parseFromString = function (source, type) {
+      var text = String(source);
+      var kind = String(type);
+      if (['text/html', 'text/xml', 'application/xml', 'application/xhtml+xml', 'image/svg+xml'].indexOf(kind) < 0) {
+        throw new TypeError("Failed to execute 'parseFromString' on 'DOMParser': unsupported type " + kind);
+      }
+      var doc = inertDocument();
+      doc.contentType = kind;
+      var holder = document.createElement('template');
+      holder.innerHTML = text.replace(/^\s*<!doctype[^>]*>/i, '');
+      var nodes = Array.prototype.slice.call(holder.content.childNodes);
+      if (kind !== 'text/html') {
+        for (var x = 0; x < nodes.length; x++) {
+          if (nodes[x].nodeType === 1) { doc.documentElement = nodes[x]; doc.head = null; doc.body = null; break; }
+        }
+        return doc;
+      }
+      var inHead = true;
+      for (var i = 0; i < nodes.length; i++) {
+        var node = nodes[i];
+        var name = node.nodeType === 1 ? node.localName : '';
+        if (name === 'html' || name === 'head' || name === 'body') {
+          var target = name === 'head' ? doc.head : doc.body;
+          if (name === 'html') {
+            var parts = Array.prototype.slice.call(node.childNodes);
+            for (var k = 0; k < parts.length; k++) {
+              var part = parts[k], partName = part.nodeType === 1 ? part.localName : '';
+              var into = partName === 'head' ? doc.head : doc.body;
+              if (partName === 'head' || partName === 'body') {
+                while (part.firstChild) { into.appendChild(part.firstChild); }
+              } else { doc.body.appendChild(part); }
+            }
+          } else {
+            while (node.firstChild) { target.appendChild(node.firstChild); }
+          }
+          inHead = false;
+          continue;
+        }
+        if (inHead && node.nodeType === 1 && headOnly.test(name)) { doc.head.appendChild(node); continue; }
+        if (inHead && node.nodeType === 3 && !/\S/.test(node.nodeValue)) { continue; }
+        inHead = false;
+        doc.body.appendChild(node);
+      }
+      return doc;
+    };
+    define('DOMParser', DOMParser);
+    if (g.Document && g.Document.prototype && !('implementation' in document)) {
+      var implementation = {
+        createHTMLDocument: function (title) { return inertDocument(title === undefined ? '' : title); },
+        hasFeature: function () { return true; }
+      };
+      Object.defineProperty(g.Document.prototype, 'implementation', {
+        configurable: true,
+        get: function () { return implementation; }
+      });
+    }
+  }
+
+  // XMLSerializer over the engine's markup serialization: elements by
+  // outerHTML, other nodes by kind, documents and fragments child by child.
+  if (typeof g.XMLSerializer === 'undefined') {
+    var escapeText = function (text) {
+      return String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    };
+    var serializeNode = function (node) {
+      if (node == null) throw new TypeError("Failed to execute 'serializeToString' on 'XMLSerializer': parameter 1 is not of type 'Node'.");
+      switch (node.nodeType) {
+        case 1: return node.outerHTML;
+        case 3: return escapeText(node.nodeValue);
+        case 4: return '<![CDATA[' + node.nodeValue + ']]>';
+        case 7: return '<?' + node.target + ' ' + node.data + '?>';
+        case 8: return '<!--' + node.nodeValue + '-->';
+        case 10: return '<!DOCTYPE ' + node.name + '>';
+        case 9:
+          if (!node.childNodes && node.documentElement) return node.documentElement.outerHTML;
+          return Array.prototype.map.call(node.childNodes, serializeNode).join('');
+        case 11: return Array.prototype.map.call(node.childNodes, serializeNode).join('');
+        default: return '';
+      }
+    };
+    function XMLSerializer() {}
+    XMLSerializer.prototype.serializeToString = function (node) { return serializeNode(node); };
+    define('XMLSerializer', XMLSerializer);
+  }
+
+  // DOMTokenList: the engine's token lists answer add/remove/toggle/contains/
+  // item/replace/value/length and look other keys up on this prototype.
+  if (typeof g.DOMTokenList === 'undefined') {
+    function DOMTokenList() { throw new TypeError('Illegal constructor'); }
+    var tokensOf = function (list) {
+      var out = [];
+      for (var i = 0; i < list.length; i++) out.push(list.item(i));
+      return out;
+    };
+    DOMTokenList.prototype.values = function () { return tokensOf(this)[Symbol.iterator](); };
+    DOMTokenList.prototype.keys = function () { return tokensOf(this).keys(); };
+    DOMTokenList.prototype.entries = function () { return tokensOf(this).entries(); };
+    DOMTokenList.prototype.forEach = function (callback, thisArg) {
+      var tokens = tokensOf(this);
+      for (var i = 0; i < tokens.length; i++) callback.call(thisArg, tokens[i], i, this);
+    };
+    DOMTokenList.prototype.toString = function () { return this.value; };
+    // classList has no supported-token set, as in browsers.
+    DOMTokenList.prototype.supports = function () {
+      throw new TypeError("DOMTokenList has no supported tokens.");
+    };
+    define('DOMTokenList', DOMTokenList);
+  }
+
+  // Standard Node/Element/Document methods the engine does not provide,
+  // over the ones it does. HTML documents ignore namespaces for attributes
+  // with no namespace, which is what pages pass.
+  var addMethod = function (proto, name, fn) {
+    if (proto && typeof proto[name] !== 'function') {
+      Object.defineProperty(proto, name, { configurable: true, writable: true, value: fn });
+    }
+  };
+  if (g.Node && g.Node.prototype) {
+    var NP = g.Node.prototype;
+    addMethod(NP, 'hasChildNodes', function () { return this.firstChild != null; });
+    addMethod(NP, 'normalize', function () {
+      var child = this.firstChild;
+      while (child) {
+        var next = child.nextSibling;
+        if (child.nodeType === 3) {
+          if (child.nodeValue === '') { this.removeChild(child); }
+          else {
+            while (next && next.nodeType === 3) {
+              child.nodeValue += next.nodeValue;
+              var gone = next; next = next.nextSibling; this.removeChild(gone);
+            }
+          }
+        } else if (child.nodeType === 1) { child.normalize(); }
+        child = next;
+      }
+    });
+    addMethod(NP, 'lookupNamespaceURI', function (prefix) {
+      if (prefix == null || prefix === '') return this.nodeType === 1 ? (this.namespaceURI || 'http://www.w3.org/1999/xhtml') : null;
+      if (prefix === 'xml') return 'http://www.w3.org/XML/1998/namespace';
+      if (prefix === 'xmlns') return 'http://www.w3.org/2000/xmlns/';
+      return null;
+    });
+  }
+  if (g.Element && g.Element.prototype) {
+    var EP = g.Element.prototype;
+    addMethod(EP, 'getAttributeNS', function (ns, name) { return this.getAttribute(name); });
+    addMethod(EP, 'setAttributeNS', function (ns, name, value) { return this.setAttribute(String(name), value); });
+    addMethod(EP, 'removeAttributeNS', function (ns, name) { return this.removeAttribute(name); });
+    addMethod(EP, 'hasAttributeNS', function (ns, name) { return this.hasAttribute(name); });
+    addMethod(EP, 'getAttributeNode', function (name) {
+      if (!this.hasAttribute(name)) return null;
+      var owner = this, key = String(name).toLowerCase();
+      var attr = { nodeType: 2, name: key, localName: key, prefix: null, namespaceURI: null, ownerElement: owner, specified: true };
+      Object.defineProperty(attr, 'value', {
+        enumerable: true,
+        get: function () { return owner.getAttribute(key); },
+        set: function (value) { owner.setAttribute(key, value); }
+      });
+      Object.defineProperty(attr, 'nodeValue', { get: function () { return owner.getAttribute(key); } });
+      Object.defineProperty(attr, 'textContent', { get: function () { return owner.getAttribute(key); } });
+      Object.defineProperty(attr, 'nodeName', { value: key });
+      return attr;
+    });
+    addMethod(EP, 'getElementsByTagNameNS', function (ns, name) { return this.getElementsByTagName(name); });
+    addMethod(EP, 'insertAdjacentElement', function (where, element) {
+      switch (String(where).toLowerCase()) {
+        case 'beforebegin': if (!this.parentNode) return null; this.parentNode.insertBefore(element, this); return element;
+        case 'afterbegin': this.insertBefore(element, this.firstChild); return element;
+        case 'beforeend': this.appendChild(element); return element;
+        case 'afterend': if (!this.parentNode) return null; this.parentNode.insertBefore(element, this.nextSibling); return element;
+        default: throw new SyntaxError("Failed to execute 'insertAdjacentElement': invalid position " + where);
+      }
+    });
+    addMethod(EP, 'insertAdjacentText', function (where, text) {
+      this.insertAdjacentElement(where, document.createTextNode(String(text)));
+    });
+    addMethod(EP, 'checkVisibility', function () {
+      for (var node = this; node && node.nodeType === 1; node = node.parentElement) {
+        var style = g.getComputedStyle ? g.getComputedStyle(node) : null;
+        if (style && style.display === 'none') return false;
+      }
+      return this.isConnected !== false;
+    });
+  }
+  if (g.Document && g.Document.prototype) {
+    addMethod(g.Document.prototype, 'getElementsByName', function (name) {
+      return this.querySelectorAll('[name="' + String(name).replace(/["\\]/g, '\\$&') + '"]');
+    });
+  }
+
   if (typeof g.NodeFilter === 'undefined') {
     var nodeFilter = {
       FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3,
