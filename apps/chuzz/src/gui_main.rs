@@ -125,13 +125,14 @@ fn resolve_app_mode(args: &[String]) -> Result<Option<AppMode>, String> {
 }
 
 fn positional_startup_url(args: &[String]) -> Option<blitz_traits::net::Url> {
-    const VALUED_FLAGS: [&str; 6] = [
+    const VALUED_FLAGS: [&str; 7] = [
         "--app-dir",
         "--app-title",
         "--app-id",
         "--app-path",
         "--app-width",
         "--app-height",
+        "--control-socket",
     ];
     let mut skip_next = false;
     for argument in args.iter().skip(1) {
@@ -191,11 +192,13 @@ fn window_spec(app_mode: Option<&AppMode>) -> izumo::WindowSpec {
     }
 }
 
-fn control_override_enabled() -> bool {
+fn control_override_enabled(args: &[String]) -> bool {
     matches!(
         std::env::var("CHUZZ_CONTROL").ok().as_deref(),
         Some("1") | Some("true") | Some("on")
-    )
+    ) || args
+        .iter()
+        .any(|arg| arg == "--control" || arg == "--control-socket")
 }
 
 #[global_allocator]
@@ -381,9 +384,10 @@ fn main() {
             // able to force inspection on but never off. That asymmetry is the
             // way back in: a window whose stored choice left inspection off can
             // still be started with the variable and reached.
+            let control_flag = control_override_enabled(&arguments);
             let stored = browser::stored_diagnostics();
             izumo::apply_runtime_debug_options(izumo::RuntimeDebugOptions {
-                inspection_and_agent_control: control_override_enabled() || stored.inspection,
+                inspection_and_agent_control: control_flag || stored.inspection,
                 deep_intrusive_profiling: stored.profiling,
             })
             .map_err(|error| format!("could not configure Blitz diagnostics: {error}"))?;

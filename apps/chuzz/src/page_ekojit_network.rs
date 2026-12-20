@@ -306,24 +306,40 @@ const SOURCE: &str = r#"(function (g, workerBase) {
     };
     return response;
   }
+  function encodeRequestBody(body, headers) {
+    if (body == null) return null;
+    if (formEntries.has(body)) {
+      var nonce = __chuzzRandomBytes(18), boundary = '----chuzz-';
+      for (var index = 0; index < nonce.length; index++) boundary += ('0' + nonce[index].toString(16)).slice(-2);
+      var encoded = encodeFormData(body, boundary);
+      if (!headers.has('content-type')) headers.set('content-type', 'multipart/form-data; boundary=' + boundary);
+      return encoded;
+    }
+    if (typeof g.URLSearchParams === 'function' && body instanceof g.URLSearchParams) {
+      if (!headers.has('content-type')) headers.set('content-type', 'application/x-www-form-urlencoded;charset=UTF-8');
+      return __chuzzEncodeUtf8(body.toString());
+    }
+    if (blobBytes.has(body)) {
+      if (body.type && !headers.has('content-type')) headers.set('content-type', body.type);
+      return __chuzzCopyBytes(blobBytes.get(body));
+    }
+    if (typeof body === 'string') {
+      if (!headers.has('content-type')) headers.set('content-type', 'text/plain;charset=UTF-8');
+      return __chuzzEncodeUtf8(body);
+    }
+    return bytesOf(body);
+  }
   function requestRecord(input, init) {
     init = init || {};
     var url = input && typeof input === 'object' && input.url !== undefined ? input.url : String(input);
     url = new URL(url, requestBase()).href;
     var headers = new Headers(init.headers || (input && input.headers));
-    var body = init.body === undefined ? input && input._body : init.body, bodyBytes = null;
-    if (body != null) {
-      if (formEntries.has(body)) {
-        var nonce = __chuzzRandomBytes(18), boundary = '----chuzz-';
-        for (var index = 0; index < nonce.length; index++) boundary += ('0' + nonce[index].toString(16)).slice(-2);
-        bodyBytes = encodeFormData(body, boundary);
-        if (!headers.has('content-type')) headers.set('content-type', 'multipart/form-data; boundary=' + boundary);
-      } else bodyBytes = bytesOf(body);
-    }
+    var body = init.body === undefined ? input && input._body : init.body;
+    var bodyBytes = encodeRequestBody(body, headers);
     var entries = []; headers.forEach(function (value, name) { entries.push([name, value]); });
     return { url: url, method: String(init.method || (input && input.method) || 'GET').toUpperCase(), headers: entries, body: bodyBytes, credentials: init.credentials || (input && input.credentials) || 'same-origin' };
   }
-  function Request(input, init) { var record = requestRecord(input, init); this.url = record.url; this.method = record.method; this.headers = new Headers(record.headers); this.credentials = record.credentials; this._body = record.body; }
+  function Request(input, init) { var record = requestRecord(input, init); this.url = record.url; this.method = record.method; this.headers = new Headers(record.headers); this.credentials = record.credentials; this.signal = init && init.signal !== undefined ? init.signal : (input && typeof input === 'object' ? input.signal : undefined); this._body = record.body; }
   function Response(body, init) {
     init = init || {}; var data = bytesOf(body), reply = { ok: true, status: init.status == null ? 200 : init.status, statusText: init.statusText || '', url: '', headers: init.headers || [], bytes: data };
     return makeResponse(reply);
@@ -337,7 +353,7 @@ const SOURCE: &str = r#"(function (g, workerBase) {
       init = init || {};
       return new Promise(function (resolve, reject) {
         var signal;
-        try { signal = init.signal; } catch (error) { reject(error); return; }
+        try { signal = init.signal !== undefined ? init.signal : (input && typeof input === 'object' ? input.signal : undefined); } catch (error) { reject(error); return; }
         var settled = false, aborted = false, id = null, idAssigned = false, listening = false;
         function cleanup() {
           if (!listening) return;
@@ -406,17 +422,27 @@ const SOURCE: &str = r#"(function (g, workerBase) {
   }
   function XMLHttpRequest() {
     if (!(this instanceof XMLHttpRequest)) throw new TypeError("XMLHttpRequest must be constructed");
-    eventTarget(this); this.readyState = 0; this.responseType = ''; this.response = null; this.responseText = '';
+    eventTarget(this); this.upload = eventTarget({ onloadstart: null, onprogress: null, onabort: null, onerror: null, onload: null, ontimeout: null, onloadend: null });
+    this.onreadystatechange = this.onloadstart = this.onprogress = this.onabort = this.onerror = this.onload = this.ontimeout = this.onloadend = null;
+    this.readyState = 0; this.responseType = ''; this.response = null; this.responseText = '';
     this.responseURL = ''; this.status = 0; this.statusText = ''; this.timeout = 0; this.withCredentials = false;
-    this._headers = new Headers(); this._responseHeaders = new Headers(); this._async = true; this._sent = false; this._sequence = 0; this._send_generation = 0;
+    this._headers = new Headers(); this._responseHeaders = new Headers(); this._overrideMime = null; this._async = true; this._sent = false; this._sequence = 0; this._send_generation = 0;
   }
-  XMLHttpRequest.UNSENT = 0; XMLHttpRequest.OPENED = 1; XMLHttpRequest.HEADERS_RECEIVED = 2; XMLHttpRequest.LOADING = 3; XMLHttpRequest.DONE = 4;
+  XMLHttpRequest.UNSENT = XMLHttpRequest.prototype.UNSENT = 0;
+  XMLHttpRequest.OPENED = XMLHttpRequest.prototype.OPENED = 1;
+  XMLHttpRequest.HEADERS_RECEIVED = XMLHttpRequest.prototype.HEADERS_RECEIVED = 2;
+  XMLHttpRequest.LOADING = XMLHttpRequest.prototype.LOADING = 3;
+  XMLHttpRequest.DONE = XMLHttpRequest.prototype.DONE = 4;
   XMLHttpRequest.prototype.open = function (method, url, async) {
     this._method = String(method).toUpperCase(); this._url = new URL(String(url), requestBase()).href;
     this._async = async !== false; this._sent = false; this._sequence += 1;
     this.status = 0; this.statusText = ''; this.response = null; this.responseText = ''; this.responseURL = '';
-    this._headers = new Headers(); this._responseHeaders = new Headers();
+    this._headers = new Headers(); this._responseHeaders = new Headers(); this._overrideMime = null;
     this.readyState = 1; this.dispatchEvent({ type: 'readystatechange' });
+  };
+  XMLHttpRequest.prototype.overrideMimeType = function (mime) {
+    if (this.readyState === 3 || this.readyState === 4) throw new DOMException("Failed to execute 'overrideMimeType' on 'XMLHttpRequest': MimeType cannot be overridden when the state is LOADING or DONE.", 'InvalidStateError');
+    this._overrideMime = String(mime);
   };
   XMLHttpRequest.prototype.setRequestHeader = function (name, value) { if (this.readyState !== 1) throw new TypeError('XHR is not opened'); this._headers.append(name, value); };
   XMLHttpRequest.prototype.getResponseHeader = function (name) { return this.readyState < 2 ? null : this._responseHeaders.get(name); };
@@ -426,8 +452,9 @@ const SOURCE: &str = r#"(function (g, workerBase) {
     if (this.readyState !== 1 || this._sent) throw new TypeError('XHR is not opened or is already sending');
     var sequence = this._sequence, generation = ++this._send_generation, async = this._async;
     this._sent = true;
-    var request = { url: this._url, method: this._method, headers: [], body: body == null ? null : bytesOf(body), credentials: this.withCredentials ? 'include' : 'same-origin', initiator: 'xmlhttprequest' };
-    this._headers.forEach(function (value, name) { request.headers.push([name, value]); });
+    var sendHeaders = new Headers(this._headers), bodyBytes = encodeRequestBody(body, sendHeaders);
+    var request = { url: this._url, method: this._method, headers: [], body: bodyBytes, credentials: this.withCredentials ? 'include' : 'same-origin', initiator: 'xmlhttprequest' };
+    sendHeaders.forEach(function (value, name) { request.headers.push([name, value]); });
     function sameSend() { return self._sequence === sequence && self._send_generation === generation; }
     function active() { return sameSend() && self._sent; }
     function dispatch(event) {

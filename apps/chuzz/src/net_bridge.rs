@@ -523,14 +523,18 @@ impl NetworkHost {
             {
                 *value = HeaderValue::from_static(site);
             }
-            if cors {
-                if let Some(value) = wire.headers.get_mut("sec-fetch-mode") {
-                    *value = HeaderValue::from_static("cors");
-                }
+            if request.no_cors_destination.is_none()
+                && (cors || !matches!(wire.method, Method::GET | Method::HEAD))
+            {
                 wire.headers.insert(
                     "origin",
                     HeaderValue::from_str(request_origin).map_err(|error| error.to_string())?,
                 );
+            }
+            if cors {
+                if let Some(value) = wire.headers.get_mut("sec-fetch-mode") {
+                    *value = HeaderValue::from_static("cors");
+                }
                 // Redirect method rewrites can remove body headers, and a
                 // cross-origin hop can remove authorization.
                 unsafe_headers.retain(|name| wire.headers.contains_key(name.as_str()));

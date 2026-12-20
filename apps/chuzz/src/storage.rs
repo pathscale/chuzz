@@ -7,6 +7,7 @@ const MAX_REALMS: usize = 4096;
 #[derive(Default)]
 struct ReadyState {
     wakers: HashMap<u64, Option<Waker>>,
+    page_wakes: HashMap<u64, crate::net_bridge::PageWake>,
     ready: HashSet<u64>,
 }
 
@@ -16,36 +17,52 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
     value.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
-pub(super) fn bind_platform(token: u64, waker: Option<&Waker>) -> Result<(), String> {
+pub(super) fn bind_platform(
+    token: u64,
+    waker: Option<&Waker>,
+    page_wake: Option<&crate::net_bridge::PageWake>,
+) -> Result<(), String> {
     let mut state = lock(&READY);
     if !state.wakers.contains_key(&token) && state.wakers.len() >= MAX_REALMS {
         return Err("platform realm limit reached".to_owned());
     }
     state.wakers.entry(token).or_insert(None);
+    if let Some(page_wake) = page_wake {
+        page_wake.bind(waker);
+        state.page_wakes.insert(token, page_wake.clone());
+    }
     if let Some(waker) = waker {
         state.wakers.insert(token, Some(waker.clone()));
-        if state.ready.contains(&token) {
-            let wake = state.wakers.get(&token).cloned().flatten();
-            drop(state);
-            if let Some(wake) = wake {
-                wake.wake();
-            }
+    }
+    if (waker.is_some() || page_wake.is_some()) && state.ready.contains(&token) {
+        let wake = state.wakers.get(&token).cloned().flatten();
+        let fallback = state.page_wakes.get(&token).cloned();
+        drop(state);
+        if let Some(wake) = wake {
+            wake.wake();
+        } else if let Some(fallback) = fallback {
+            fallback.wake();
         }
     }
     Ok(())
 }
 
 pub(super) fn mark_platform_ready(token: u64) {
-    let wake = {
+    let (wake, fallback) = {
         let mut state = lock(&READY);
         if !state.wakers.contains_key(&token) {
             return;
         }
         state.ready.insert(token);
-        state.wakers.get(&token).cloned().flatten()
+        (
+            state.wakers.get(&token).cloned().flatten(),
+            state.page_wakes.get(&token).cloned(),
+        )
     };
     if let Some(wake) = wake {
         wake.wake();
+    } else if let Some(fallback) = fallback {
+        fallback.wake();
     }
 }
 
@@ -56,6 +73,7 @@ pub(super) fn take_platform_ready(token: u64) -> Result<bool, String> {
 pub(super) fn unbind_platform(token: u64) {
     let mut state = lock(&READY);
     state.wakers.remove(&token);
+    state.page_wakes.remove(&token);
     state.ready.remove(&token);
 }
 

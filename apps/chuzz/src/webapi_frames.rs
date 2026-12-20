@@ -48,6 +48,7 @@ struct FrameMessage {
     origin: Arc<str>,
     source: u64,
     ports: Vec<u64>,
+    target_origin: Option<String>,
 }
 
 #[derive(Default)]
@@ -118,8 +119,9 @@ pub(super) fn attach(realm: &Realm) {
     let Some(slot) = realm.frame else {
         return;
     };
-    let mut process = lock(&PROCESS);
-    let frames = &mut process.frames;
+    let mut guard = lock(&PROCESS);
+    let process = &mut *guard;
+    let (frames, ports) = (&mut process.frames, &mut process.ports.ports);
     if frames.contexts.len() >= MAX_FRAMES && !frames.contexts.contains_key(&slot.context) {
         return;
     }
@@ -130,8 +132,35 @@ pub(super) fn attach(realm: &Realm) {
         realm: None,
         inbox: VecDeque::new(),
     });
+    let replacing = entry.realm.is_some();
     entry.realm = Some((realm.id, Arc::from(realm.public_origin.as_str())));
-    entry.inbox.clear();
+    if replacing {
+        entry.inbox.clear();
+    } else if !entry.inbox.is_empty() {
+        let public_origin = realm.public_origin.as_str();
+        entry.inbox.retain(|msg| {
+            let keep = msg
+                .target_origin
+                .as_deref()
+                .is_none_or(|wanted| wanted == public_origin);
+            if keep {
+                for id in &msg.ports {
+                    if let Some(port) = ports.get_mut(id)
+                        && port.owner == 0
+                    {
+                        port.owner = realm.id;
+                        port.started = false;
+                    }
+                }
+            }
+            keep
+        });
+        let has_ready = !entry.inbox.is_empty();
+        drop(guard);
+        if has_ready {
+            storage::mark_platform_ready(realm.id);
+        }
+    }
 }
 
 /// Detach `realm` from its frame. A top-level page takes its whole frame tree.
@@ -215,9 +244,15 @@ pub(super) fn info(realm: &Realm) -> Json {
     })
 }
 
-pub(super) fn child(realm: &Realm, node: u64) -> Json {
+pub(super) fn child(realm: &Realm, node: u64, name: &str) -> Json {
     match realm.frame {
-        Some(slot) => json!(FrameSlot::child(slot.context, node).context),
+        Some(slot) => {
+            let child = FrameSlot::child(slot.context, node);
+            if !name.is_empty() {
+                set_name(child.context, name);
+            }
+            json!(child.context)
+        }
         None => Json::Null,
     }
 }
@@ -250,9 +285,6 @@ pub(super) fn post(
         let Some(entry) = frames.contexts.get_mut(&target) else {
             return Ok(());
         };
-        let Some((owner, origin)) = entry.realm.clone() else {
-            return Ok(());
-        };
         let wanted = match target_origin {
             "*" => None,
             "/" => Some(realm.public_origin.clone()),
@@ -263,9 +295,14 @@ pub(super) fn post(
                     .ascii_serialization(),
             ),
         };
-        if wanted.is_some_and(|wanted| wanted != origin.as_ref()) {
-            return Ok(());
-        }
+        let target_owner = if let Some((owner, origin)) = entry.realm.clone() {
+            if wanted.as_deref().is_some_and(|w| w != origin.as_ref()) {
+                return Ok(());
+            }
+            Some(owner)
+        } else {
+            None
+        };
         if entry.inbox.len() >= MAX_FRAME_QUEUE_MESSAGES {
             return Err("frame message queue limit reached".to_owned());
         }
@@ -280,7 +317,7 @@ pub(super) fn post(
         }
         for id in transfer {
             if let Some(port) = ports.get_mut(id) {
-                port.owner = owner;
+                port.owner = target_owner.unwrap_or(0);
                 port.started = false;
             }
         }
@@ -289,10 +326,13 @@ pub(super) fn post(
             origin: Arc::from(realm.public_origin.as_str()),
             source: slot.context,
             ports: transfer.to_vec(),
+            target_origin: if target_owner.is_some() { None } else { wanted },
         });
-        owner
+        target_owner
     };
-    storage::mark_platform_ready(ready);
+    if let Some(ready) = ready {
+        storage::mark_platform_ready(ready);
+    }
     Ok(())
 }
 

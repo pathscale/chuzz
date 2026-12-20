@@ -1179,10 +1179,61 @@ impl izumo::DocumentHost for PageDocumentHost {
                     Err(error) => DebugResponse::Error(error),
                 }
             }
-            DiagnosticsRequest::Evaluate { script } => match page.eval_json(&script) {
-                Ok(value) => DebugResponse::Evaluated(value),
-                Err(message) => host_error("scriptError", &message),
-            },
+            DiagnosticsRequest::Evaluate { script } => {
+                if let Some(sub_js) = script.strip_prefix("__chuzz_subdocs:") {
+                    let ids = page.inner().sub_document_node_ids();
+                    let mut out = Vec::new();
+                    for id in ids {
+                        if let Some(csub) = page.inner_mut().subdoc_mut(id)
+                            && let Some(cpage) = (csub as &mut dyn std::any::Any)
+                                .downcast_mut::<crate::page_document::PageDocument>()
+                        {
+                            let url = cpage.inner().current_url();
+                            let diag = cpage.diagnostic_batch(0, 0, 64).ok();
+                            let console: Vec<_> = diag
+                                .as_ref()
+                                .map(|d| {
+                                    d.console
+                                        .entries
+                                        .iter()
+                                        .map(|e| format!("{}: {}", e.level, e.message))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let errors: Vec<_> = diag
+                                .as_ref()
+                                .map(|d| {
+                                    d.errors
+                                        .entries
+                                        .iter()
+                                        .map(|e| format!("{} | {}", e.message, e.stack))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let eval = if sub_js.is_empty() {
+                                serde_json::Value::Null
+                            } else {
+                                match cpage.eval_json(sub_js) {
+                                    Ok(v) => v,
+                                    Err(e) => serde_json::json!({ "error": e }),
+                                }
+                            };
+                            out.push(serde_json::json!({
+                                "url": url,
+                                "console": console,
+                                "errors": errors,
+                                "eval": eval,
+                            }));
+                        }
+                    }
+                    DebugResponse::Evaluated(serde_json::Value::Array(out))
+                } else {
+                    match page.eval_json(&script) {
+                        Ok(value) => DebugResponse::Evaluated(value),
+                        Err(message) => host_error("scriptError", &message),
+                    }
+                }
+            }
             _ => host_error(
                 "unsupportedRequest",
                 "the native page backend does not implement this diagnostics operation",

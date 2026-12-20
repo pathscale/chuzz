@@ -514,8 +514,18 @@ const COMPAT: &str = r#"(function (g) {
     Object.keys(eventFamilies).forEach(function (name) {
       if (typeof g[name] !== 'undefined') { return; }
       var family = eventFamilies[name];
+      var isUiFamily = /^(?:UI|Focus|Mouse|Pointer|Wheel|Drag|Keyboard|Input|Composition|Touch)Event$/.test(name);
       var Interface = function (type, init) {
         if (arguments.length < 1) { throw new TypeError("Failed to construct '" + name + "': 1 argument required"); }
+        if (isUiFamily && (init == null || typeof init.detail !== 'number')) {
+          var patched = {};
+          if (init != null && typeof init === 'object') {
+            var keys = Object.keys(init);
+            for (var i = 0; i < keys.length; i++) { patched[keys[i]] = init[keys[i]]; }
+          }
+          patched.detail = 0;
+          return new NativeEvent(type, patched);
+        }
         return new NativeEvent(type, init);
       };
       Object.defineProperty(Interface, 'name', { value: name });

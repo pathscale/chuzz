@@ -452,6 +452,18 @@ impl ShellProvider for QueuedRedrawShell {
     }
 }
 
+struct BrowserNetWaker(Weak<BrowserInner>);
+
+impl blitz_traits::net::NetWaker for BrowserNetWaker {
+    fn wake(&self, _client_id: usize) {
+        if let Some(inner) = self.0.upgrade()
+            && let Some(app) = inner.app.lock().unwrap().clone()
+        {
+            app.script_queue().wake();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Browser(Arc<BrowserInner>);
 
@@ -460,10 +472,15 @@ impl Browser {
         Self::build(startup)
     }
 
+    fn net_waker(&self) -> Arc<dyn blitz_traits::net::NetWaker> {
+        Arc::new(BrowserNetWaker(Arc::downgrade(&self.0)))
+    }
+
     fn build(startup: Option<Url>) -> Self {
         let first = startup.unwrap_or_else(|| Url::parse(NEW_TAB_URL).unwrap());
         let user_agent_spoofing = stored_user_agent().spoofing;
-        Self(Arc::new(BrowserInner {
+        let ua = crate::identity::user_agent_for_spoofing(user_agent_spoofing);
+        let inner = Arc::new(BrowserInner {
             state: Mutex::new(BrowserState {
                 tabs: vec![TabState {
                     id: 0,
@@ -504,17 +521,20 @@ impl Browser {
                 next_seq: 1,
                 entries: VecDeque::new(),
             }),
-            net: Mutex::new(Arc::new(NetProvider::with_user_agent(
-                None,
-                &crate::identity::user_agent_for_spoofing(user_agent_spoofing),
-            ))),
+            net: Mutex::new(Arc::new(NetProvider::with_user_agent(None, &ua))),
             user_agent_spoofing: Mutex::new(user_agent_spoofing),
             completed: Mutex::new(VecDeque::new()),
             lifecycle: Mutex::new(VecDeque::new()),
             sleeping_budget: Arc::new(crate::tab_stash::SleepingBudget::default()),
             sleep_delay_ns: lifecycle::sleep_delay_ns(),
             app: Mutex::new(None),
-        }))
+        });
+        let browser = Self(inner);
+        *browser.0.net.lock().unwrap() = Arc::new(NetProvider::with_user_agent(
+            Some(browser.net_waker()),
+            &ua,
+        ));
+        browser
     }
 
     pub fn attach_app(&self, app: ChuzzAppHandle) {
@@ -669,7 +689,7 @@ impl Browser {
         };
         let user_agent_spoofing = *self.0.user_agent_spoofing.lock().unwrap();
         *self.0.net.lock().unwrap() = Arc::new(NetProvider::with_user_agent_cookies_and_cache(
-            None,
+            Some(self.net_waker()),
             &crate::identity::user_agent_for_spoofing(user_agent_spoofing),
             cookies,
             cache,
@@ -2068,7 +2088,7 @@ pub fn set_user_agent_spoofing(browser: Arc<Browser>, spoofing: bool) -> UserAge
     let cookies = net.cookie_store();
     let cache = net.http_cache();
     *browser.0.net.lock().unwrap() = Arc::new(NetProvider::with_user_agent_cookies_and_cache(
-        None,
+        Some(browser.net_waker()),
         &crate::identity::user_agent_for_spoofing(spoofing),
         cookies,
         cache,

@@ -41,6 +41,7 @@ chuzz-inspect: read and drive a running chuzz window
     nodes                      the same nodes, one per line, unindented
     find <needle>              nodes whose role or name contains <needle>
     click <node-id>            a synthesised pointer press on a node's centre
+    hover <x> <y>              a pointer move to window coordinates
     press <x> <y>              a pointer press at window coordinates
     set-value <node-id> <text> replace a text input's contents
     type <text>                type into the focused field, one key at a time
@@ -458,6 +459,12 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
             };
             client.key(key, &code).await?;
             println!("pressed {key}");
+        }
+        "hover" => {
+            let x: f64 = argument(1)?.parse()?;
+            let y: f64 = argument(2)?.parse()?;
+            client.hover(x, y).await?;
+            println!("hovered at {x},{y}");
         }
         "press" => {
             let x: f64 = argument(1)?.parse()?;

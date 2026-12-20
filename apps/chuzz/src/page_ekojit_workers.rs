@@ -104,6 +104,7 @@ enum ToPage {
 struct PageInbox {
     events: Mutex<VecDeque<(u64, ToPage)>>,
     waker: Mutex<Option<Waker>>,
+    page_wake: crate::net_bridge::PageWake,
 }
 
 impl PageInbox {
@@ -113,6 +114,8 @@ impl PageInbox {
         }
         if let Some(waker) = self.waker.lock().ok().and_then(|waker| waker.clone()) {
             waker.wake();
+        } else {
+            self.page_wake.wake();
         }
     }
 }
@@ -445,6 +448,7 @@ const PAGE_SOURCE: &str = r#"(function (g) {
 pub(super) fn install_page(
     document: &mut EkojitDocument,
     net: Arc<NetProvider>,
+    page_wake: crate::net_bridge::PageWake,
 ) -> Result<(), String> {
     let state = Rc::new(PageWorkers {
         cache: Arc::default(),
@@ -452,6 +456,7 @@ pub(super) fn install_page(
         inbox: Arc::new(PageInbox {
             events: Mutex::new(VecDeque::new()),
             waker: Mutex::new(None),
+            page_wake,
         }),
         lifetime: Arc::clone(&document.inner().teardown),
         workers: RefCell::new(HashMap::new()),
@@ -804,13 +809,15 @@ const SCOPE_SOURCE: &str = r#"(function (g, href, name, classic) {
   if (classic) {
     scope.importScripts = function () {
       for (var i = 0; i < arguments.length; i++) {
-        var url = new URL(String(arguments[i]), location.href).href;
+        var raw = String(arguments[i]);
+        var url = /^data:/i.test(raw) ? raw : new URL(raw, location.href).href;
         var source = load(url);
         if (typeof source !== 'string') {
           var error = typeof DOMException === 'function' ? new DOMException("Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '" + url + "' failed to load.", 'NetworkError') : new Error('importScripts failed: ' + url);
           throw error;
         }
-        (0, eval)(source + '\n//# sourceURL=' + url);
+        var label = /^data:/i.test(url) ? 'data:importScripts' : url;
+        (0, eval)(source + '\n//# sourceURL=' + label);
       }
     };
   }
@@ -827,7 +834,7 @@ const SCOPE_SOURCE: &str = r#"(function (g, href, name, classic) {
    'unescape',
    'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'queueMicrotask', 'structuredClone', 'console',
    'URL', 'URLSearchParams', 'TextEncoder', 'TextDecoder', 'crypto', 'Crypto', 'SubtleCrypto', 'CryptoKey',
-   'atob', 'btoa', 'fetch', 'AbortController', 'AbortSignal', 'Event', 'EventTarget', 'MessageEvent',
+   'atob', 'btoa', 'fetch', 'XMLHttpRequest', 'AbortController', 'AbortSignal', 'Event', 'EventTarget', 'MessageEvent',
    'ErrorEvent', 'CustomEvent', 'DOMException', 'Blob', 'File', 'FileReader', 'FormData', 'Response', 'Request',
    'Headers', 'MessageChannel', 'MessagePort', 'BroadcastChannel', 'ReadableStream', 'WritableStream',
    'TransformStream', 'CompressionStream', 'DecompressionStream', 'TextEncoderStream', 'TextDecoderStream',
@@ -980,7 +987,17 @@ fn scope_import(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<HostVal
 }
 
 async fn fetch_text(net: &NetProvider, url: &Url) -> Result<String, String> {
-    let request = Request::get(url.clone());
+    let mut request = Request::get(url.clone());
+    let initiator = net.initiator().document_url().cloned();
+    crate::identity::stamp_request_headers(
+        &mut request.headers,
+        net.user_agent(),
+        &request.url.clone(),
+        crate::identity::RequestKind::Subresource {
+            destination: "script",
+            initiator: initiator.as_ref(),
+        },
+    );
     match nagoya::timeout(SCRIPT_DEADLINE, net.fetch_async(request)).await {
         Ok(Ok((_, bytes))) => Ok(crate::decode::decode_owned_body(bytes)),
         Ok(Err(error)) => Err(format!("{error:?}")),
@@ -1039,6 +1056,11 @@ async fn run_worker(start: WorkerStart) {
         Ok(document) => cleanup.document.insert(Box::new(document)).as_mut(),
         Err(error) => return report(format!("worker realm failed to start: {error}")),
     };
+    let _ = document.set_initial_script_budget(Duration::from_secs(if cfg!(debug_assertions) {
+        60
+    } else {
+        30
+    }));
     let network = crate::script_host::HostInstallContext {
         net: Arc::clone(&net),
         // Resolve ordinary relative requests from the worker script while
@@ -1121,7 +1143,6 @@ async fn run_worker(start: WorkerStart) {
             &[
                 "document",
                 "window",
-                "XMLHttpRequest",
                 "__chuzzWorkerScopeInstall",
             ],
         )?;
@@ -1158,10 +1179,15 @@ async fn run_worker(start: WorkerStart) {
         }
         match source {
             Ok(text) => {
+                let source_url = if url.scheme() == "data" {
+                    "data:worker"
+                } else {
+                    url.as_str()
+                };
                 if let Err(error) = document
                     .eval_source_async(Arc::new(PageSource {
                         text,
-                        url: Arc::from(url.as_str()),
+                        url: Arc::from(source_url),
                     }))
                     .await
                 {

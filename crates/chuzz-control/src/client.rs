@@ -460,6 +460,31 @@ impl Client {
         Ok(())
     }
 
+    /// Move the pointer to window coordinates without pressing any buttons.
+    ///
+    /// Needed for controls that arm or restyle on `pointerover` / `mouseover` /
+    /// `mousemove` before a click, or when probing hit-testing without
+    /// triggering activation.
+    pub async fn hover(&mut self, x: f64, y: f64) -> Result<(), Box<dyn std::error::Error>> {
+        let modifiers = json!({"shift": false, "control": false, "alt": false, "meta": false});
+        self.call(json!({
+            "command": "act",
+            "params": {
+                "action": "input",
+                "params": {
+                    "input": "pointer",
+                    "phase": "move",
+                    "x": x,
+                    "y": y,
+                    "button": 0,
+                    "modifiers": modifiers,
+                },
+            },
+        }))
+        .await?;
+        Ok(())
+    }
+
     /// A pointer press at window coordinates, hitting whatever is on top there.
     ///
     /// [`Self::click`] cannot answer "what is actually at this point": it

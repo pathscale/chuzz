@@ -136,6 +136,7 @@ struct Realm {
     origin: Arc<str>,
     public_origin: String,
     secure: bool,
+    wake: crate::net_bridge::PageWake,
     notifications: Arc<crate::webauthn::Notifications>,
     frame: Option<frames::FrameSlot>,
 }
@@ -226,6 +227,8 @@ enum Operation {
     FrameInfo,
     FrameChild {
         node: u64,
+        #[serde(default)]
+        name: String,
     },
     FramePost {
         target: u64,
@@ -322,13 +325,18 @@ fn new_realm(
         origin: Arc::from(origin),
         public_origin,
         secure,
+        wake: wake.clone(),
         notifications: crate::webauthn::Notifications::new(wake),
         frame,
     })
 }
 
-pub(super) fn bind_platform(token: u64, waker: Option<&std::task::Waker>) -> Result<(), String> {
-    storage::bind_platform(token, waker)
+pub(super) fn bind_platform(
+    token: u64,
+    waker: Option<&std::task::Waker>,
+    page_wake: Option<&crate::net_bridge::PageWake>,
+) -> Result<(), String> {
+    storage::bind_platform(token, waker, page_wake)
 }
 
 pub(super) fn take_platform_ready(token: u64) -> Result<bool, String> {
@@ -493,7 +501,7 @@ fn dispatch(realm: &Realm, operation: Operation) -> Result<Reply, String> {
             Ok(Reply::BroadcastDeliveries(deliveries))
         }
         Operation::FrameInfo => Ok(Reply::Json(frames::info(realm))),
-        Operation::FrameChild { node } => Ok(Reply::Json(frames::child(realm, node))),
+        Operation::FrameChild { node, name } => Ok(Reply::Json(frames::child(realm, node, &name))),
         Operation::FramePost {
             target,
             wire,
@@ -505,7 +513,7 @@ fn dispatch(realm: &Realm, operation: Operation) -> Result<Reply, String> {
         Operation::FrameRead => Ok(Reply::Json(frames::read(realm))),
         Operation::FrameChildren { context } => Ok(Reply::Json(frames::children(realm, context))),
         Operation::PlatformBind => {
-            storage::bind_platform(realm.id, None)?;
+            storage::bind_platform(realm.id, None, Some(&realm.wake))?;
             Ok(Reply::Id(realm.id))
         }
         Operation::PortRelease { ports } => {

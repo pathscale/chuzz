@@ -191,11 +191,14 @@ pub fn install(
         })
         .map_err(native_error)?;
     channels::install(document)?;
-    let net = state.host.borrow().net_provider().map(Arc::clone);
+    let (net, wake) = {
+        let host = state.host.borrow();
+        (host.net_provider().map(Arc::clone), host.page_wake())
+    };
     match net {
         // Dedicated Workers are enabled by default; set CHUZZ_WORKERS=0 to disable.
         Ok(_) if std::env::var_os("CHUZZ_WORKERS").is_some_and(|value| value == "0") => Ok(()),
-        Ok(net) => crate::page_ekojit_workers::install_page(document, net),
+        Ok(net) => crate::page_ekojit_workers::install_page(document, net, wake),
         // Without a page network provider there is nothing to load a worker script from.
         Err(_) => Ok(()),
     }

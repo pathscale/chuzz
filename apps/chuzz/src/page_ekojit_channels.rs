@@ -127,7 +127,12 @@ const SOURCE: &str = r#"(function (g) {
     });
     try { if (typeof target.onmessage === 'function') target.onmessage.call(target, event); }
     catch (error) { if (!firstError) firstError = error; }
-    if (firstError) Promise.resolve().then(function () { throw firstError; });
+    if (firstError) {
+      if (g.console && typeof g.console.error === 'function') {
+        try { g.console.error('Uncaught (in channel listener) ' + String(firstError && firstError.stack || firstError)); } catch (_) {}
+      }
+      Promise.resolve().then(function () { throw firstError; });
+    }
   }
   function add(target, type, callback) { if (typeof callback !== 'function' && !(callback && typeof callback.handleEvent === 'function')) return; (target._listeners[type] || (target._listeners[type] = [])).push(callback); }
   function remove(target, type, callback) { var list = target._listeners[type] || []; target._listeners[type] = list.filter(function (item) { return item !== callback; }); }
@@ -281,23 +286,59 @@ const SOURCE: &str = r#"(function (g) {
   if (typeof g.name !== 'string') g.name = '';
   if (frameInfo) {
     g.postMessage = function postMessage(message, options, transfer) { postToFrame(frameInfo.self, message, options, transfer); };
+    var ownFramesBase = {};
+    var ownFrames = typeof Proxy === 'function' ? new Proxy(ownFramesBase, { get: function (target, key) {
+      if (typeof key === 'string') {
+        if (key in target) return target[key];
+        var children = frameChildren(frameInfo.self);
+        if (key === 'length') return children.length;
+        if (/^(?:0|[1-9][0-9]*)$/.test(key)) { var child = children[Number(key)]; return child ? windowFor(child.context) : undefined; }
+        for (var i = 0; i < children.length; i++) if (children[i].name === key) return windowFor(children[i].context);
+      }
+      return g[key];
+    } }) : g;
+    Object.defineProperty(g, 'frames', { configurable: true, writable: true, value: ownFrames });
+    Object.defineProperty(g, 'length', { configurable: true, get: function () { return frameChildren(frameInfo.self).length; } });
     if (frameInfo.parent != null) {
       g.parent = windowFor(frameInfo.parent);
       g.top = windowFor(frameInfo.top);
       g.frameElement = null;
     }
-    var IFrame = g.HTMLIFrameElement;
-    if (IFrame && IFrame.prototype && typeof g.__ekojitIframeNode === 'function') {
-      Object.defineProperty(IFrame.prototype, 'contentWindow', { configurable: true, get: function () {
-        if (this.isConnected === false) return null;
-        if (isBlankFrame(this)) return blankWindowFor(this);
-        var node = g.__ekojitIframeNode(this);
-        return node == null ? null : windowFor(call({ op: 'frame-child', node: node }));
-      } });
-      // Cross-origin documents are not reachable; same-origin access needs one
-      // heap per page, which realms do not share.
-      Object.defineProperty(IFrame.prototype, 'contentDocument', { configurable: true, get: function () { return null; } });
+  }
+  var IFrame = g.HTMLIFrameElement;
+  if (IFrame && IFrame.prototype && typeof g.__ekojitIframeNode === 'function') {
+    Object.defineProperty(IFrame.prototype, 'contentWindow', { configurable: true, get: function () {
+      if (this.isConnected === false) return null;
+      if (isBlankFrame(this)) return blankWindowFor(this);
+      if (!frameInfo) return null;
+      var node = g.__ekojitIframeNode(this);
+      var fname = (typeof this.getAttribute === 'function' ? this.getAttribute('name') : this.name) || '';
+      return node == null ? null : windowFor(call({ op: 'frame-child', node: node, name: fname }));
+    } });
+    var origSetAttr = g.Element && g.Element.prototype && g.Element.prototype.setAttribute;
+    if (typeof origSetAttr === 'function') {
+      IFrame.prototype.setAttribute = function setAttribute(attr, value) {
+        var res = origSetAttr.call(this, attr, value);
+        if (frameInfo && String(attr).toLowerCase() === 'name' && value) {
+          var node = g.__ekojitIframeNode(this);
+          if (node != null) call({ op: 'frame-child', node: node, name: String(value) });
+        }
+        return res;
+      };
     }
+    var nameDesc = Object.getOwnPropertyDescriptor(IFrame.prototype, 'name');
+    if (!nameDesc || nameDesc.configurable) {
+      Object.defineProperty(IFrame.prototype, 'name', {
+        configurable: true,
+        get: function () { return (typeof this.getAttribute === 'function' ? this.getAttribute('name') : '') || ''; },
+        set: function (value) {
+          if (typeof this.setAttribute === 'function') this.setAttribute('name', String(value));
+        }
+      });
+    }
+    // Cross-origin documents are not reachable; same-origin access needs one
+    // heap per page, which realms do not share.
+    Object.defineProperty(IFrame.prototype, 'contentDocument', { configurable: true, get: function () { return null; } });
   }
   // An iframe with no src shows about:blank: same-origin, with no document of
   // its own here. Its window inherits this realm's built-ins, which is what
@@ -307,13 +348,17 @@ const SOURCE: &str = r#"(function (g) {
   // The globals a blank frame's window reads from this realm.
   var blankGlobals = ['Object', 'Function', 'Array', 'String', 'Number', 'Boolean', 'Symbol', 'BigInt',
     'Date', 'RegExp', 'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError',
-    'JSON', 'Math', 'Reflect', 'Proxy', 'Promise', 'Map', 'Set', 'WeakMap', 'WeakSet', 'WeakRef',
-    'ArrayBuffer', 'SharedArrayBuffer', 'DataView', 'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array',
-    'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array',
-    'Intl', 'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'encodeURI', 'encodeURIComponent', 'decodeURI',
-    'decodeURIComponent', 'escape', 'unescape', 'NaN', 'Infinity', 'undefined', 'eval',
-    'TextEncoder', 'TextDecoder', 'URL', 'URLSearchParams', 'atob', 'btoa', 'crypto', 'performance',
-    'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'queueMicrotask', 'navigator', 'console'];
+    'AggregateError', 'JSON', 'Math', 'Reflect', 'Proxy', 'Promise', 'Map', 'Set', 'WeakMap', 'WeakSet', 'WeakRef',
+    'FinalizationRegistry', 'ArrayBuffer', 'SharedArrayBuffer', 'DataView', 'Atomics', 'Int8Array', 'Uint8Array',
+    'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array',
+    'BigInt64Array', 'BigUint64Array', 'Intl', 'WebAssembly', 'parseInt', 'parseFloat', 'isNaN', 'isFinite',
+    'encodeURI', 'encodeURIComponent', 'decodeURI', 'decodeURIComponent', 'escape', 'unescape', 'NaN', 'Infinity',
+    'undefined', 'eval', 'structuredClone', 'TextEncoder', 'TextDecoder', 'URL', 'URLSearchParams', 'atob', 'btoa',
+    'crypto', 'Crypto', 'SubtleCrypto', 'CryptoKey', 'performance', 'Event', 'CustomEvent', 'MessageEvent',
+    'ErrorEvent', 'EventTarget', 'DOMException', 'AbortController', 'AbortSignal', 'Blob', 'File', 'FileReader',
+    'FormData', 'Headers', 'Request', 'Response', 'fetch', 'XMLHttpRequest', 'MessageChannel', 'MessagePort',
+    'BroadcastChannel', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'queueMicrotask',
+    'requestAnimationFrame', 'cancelAnimationFrame', 'getComputedStyle', 'matchMedia', 'navigator', 'console'];
   function isBlankFrame(element) {
     if (element.hasAttribute('srcdoc')) return false;
     var src = element.getAttribute('src');
@@ -334,7 +379,13 @@ const SOURCE: &str = r#"(function (g) {
       frameElement: { get: function () { return element; } },
       document: { value: null },
       closed: { value: false }, length: { value: 0 },
-      postMessage: { value: function postMessage() {} }
+      postMessage: { value: function postMessage() {} },
+      addEventListener: { value: function addEventListener() {} },
+      removeEventListener: { value: function removeEventListener() {} },
+      dispatchEvent: { value: function dispatchEvent() { return true; } },
+      focus: { value: function focus() {} },
+      blur: { value: function blur() {} },
+      close: { value: function close() {} }
     });
     if (blankWindows) blankWindows.set(element, blank);
     else Object.defineProperty(element, '__chuzzBlankWindow', { value: blank });
@@ -354,6 +405,9 @@ const SOURCE: &str = r#"(function (g) {
       Object.defineProperty(event, 'ports', { value: received, configurable: true });
       g.dispatchEvent(event);
     });
+  }
+  if (g.document && typeof g.document.addEventListener === 'function') {
+    g.document.addEventListener('DOMContentLoaded', function () { deliverFrameMessages(); });
   }
   function pump() {
     var items = call({ op: 'broadcast-read' });

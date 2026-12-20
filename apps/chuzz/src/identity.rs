@@ -196,15 +196,7 @@ pub fn stamp_request_headers(
         RequestKind::Fetch { initiator } => {
             let site = initiator.map_or("none", |initiator| fetch_site(initiator, url));
             set("sec-fetch-site", site.to_owned());
-            set(
-                "sec-fetch-mode",
-                if site == "same-origin" {
-                    "same-origin"
-                } else {
-                    "cors"
-                }
-                .to_owned(),
-            );
+            set("sec-fetch-mode", "cors".to_owned());
             set("accept", "*/*".to_owned());
             set("sec-fetch-dest", "empty".to_owned());
             set("priority", "u=1, i".to_owned());

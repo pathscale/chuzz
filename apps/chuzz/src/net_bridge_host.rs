@@ -344,7 +344,9 @@ pub(crate) fn install_worker(
     host: &mut dyn ChuzzScriptHost,
     config: &HostInstallContext,
 ) -> Result<(), HostError> {
-    install_async(host, config, true)
+    install_async(host, config, true)?;
+    host.register_intrinsic("__chuzzNetSync", 1, network_sync)?;
+    Ok(())
 }
 
 fn install_async(

@@ -268,7 +268,7 @@ pub fn install(
 ) -> Result<(), HostError> {
     let native = super::new_realm(config.base.as_ref(), config.wake.clone(), config.frame);
     super::frames::attach(&native);
-    super::bind_platform(native.id, None).map_err(type_error)?;
+    super::bind_platform(native.id, None, Some(&config.wake)).map_err(type_error)?;
     host.set_state(
         STATE_KEY,
         HostObject::new(Rc::new(Realm {
@@ -294,7 +294,7 @@ pub fn poll(
 ) -> Result<bool, HostError> {
     let realm = realm(host)?;
     realm.native.notifications.bind(waker);
-    super::bind_platform(realm.native.id, waker).map_err(type_error)?;
+    super::bind_platform(realm.native.id, waker, Some(&realm.native.wake)).map_err(type_error)?;
 
     let deliveries = realm.native.notifications.take(realm.native.id);
     {

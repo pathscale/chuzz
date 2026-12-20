@@ -245,6 +245,13 @@ impl ChuzzPageRuntimeHost {
             })
     }
 
+    pub(crate) fn page_wake(&self) -> crate::net_bridge::PageWake {
+        self.config
+            .as_ref()
+            .map(|config| config.wake.clone())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn script_network(&self) -> Result<crate::net_bridge::NetworkHost, HostError> {
         self.ensure_live()?;
         let config = self
