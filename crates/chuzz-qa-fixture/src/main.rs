@@ -8,6 +8,7 @@ use nagoya::net::{TcpListener, TcpStream};
 use nagoya::reactor::{Addr, Reactor};
 
 mod echo;
+mod recaptcha;
 mod udp;
 
 const INDEX_HTML: &[u8] = include_bytes!("../../../apps/chuzz/tests/fixture-site/index.html");
@@ -67,7 +68,7 @@ fn main() -> io::Result<()> {
         let value = args.next().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "usage: chuzz-qa-fixture [--port PORT] [--front-port PORT] [--echo-host ABSOLUTE_PATH]",
+                "usage: chuzz-qa-fixture [--port PORT] [--front-port PORT] [--echo-host ABSOLUTE_PATH] [--recaptcha-dir DIR]",
             )
         })?;
         match argument.as_str() {
@@ -89,6 +90,11 @@ fn main() -> io::Result<()> {
                     )
                 })?);
             }
+            // A saved reCAPTCHA release, never committed; see recaptcha.rs.
+            "--recaptcha-dir" => {
+                recaptcha::load(std::path::Path::new(&value))
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+            }
             "--echo-host" if echo_host.is_none() => {
                 let path = PathBuf::from(value);
                 if !path.is_absolute() {
@@ -101,7 +107,7 @@ fn main() -> io::Result<()> {
             }
             _ => {
                 eprintln!(
-                    "usage: chuzz-qa-fixture [--port PORT] [--front-port PORT] [--echo-host ABSOLUTE_PATH]"
+                    "usage: chuzz-qa-fixture [--port PORT] [--front-port PORT] [--echo-host ABSOLUTE_PATH] [--recaptcha-dir DIR]"
                 );
                 std::process::exit(2);
             }
@@ -289,6 +295,12 @@ async fn serve(
             GPU_BUFFERS_HTML,
         )
         .await;
+    }
+
+    if let Some((status, content_type, body)) =
+        recaptcha::route(method, path, &|name| header(name).to_owned(), &request_body)
+    {
+        return respond(&mut stream, status, content_type, &body).await;
     }
 
     let (content_type, body) = match path.split('?').next().unwrap_or(path) {
