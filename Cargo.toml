@@ -34,7 +34,7 @@ homepage = "https://github.com/pathscale/chuzz"
 # exercises what a release actually resolves.
 blitz-dom = { package = "ps-blitz-dom", version = "^0.7.2" }
 blitz-html = { package = "ps-blitz-html", version = "^0.7.0" }
-blitz-net = { package = "ps-blitz-net", version = "^0.7.1" }
+blitz-net = { package = "ps-blitz-net", version = "^0.7.3" }
 blitz-script = { package = "ps-blitz-script", version = "^0.7.4" }
 ps-boa-engine = "^1.1.4"
 blitz-traits = { package = "ps-blitz-traits", version = "^0.7.1" }

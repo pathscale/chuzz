@@ -220,6 +220,7 @@ fn main() {
     // function's own comment for why the provider is named here rather than
     // left to the resolution.
     chuzz::install_crypto_provider();
+    chuzz::install_connect_overrides();
 
     // Keep the process worker pool and socket reactor alive for captures,
     // page loads, and cookie persistence.
