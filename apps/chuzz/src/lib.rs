@@ -26,6 +26,29 @@ pub fn install_crypto_provider() {
         .install_default();
 }
 
+/// `CHUZZ_CONNECT_TO=host:port:ip:port[,...]` sends those origins to a loopback
+/// socket instead of their DNS answer (curl's `--connect-to`). Off unless set;
+/// loopback targets only. QA uses it so a local fixture can answer for a real
+/// host name with that host's origin, cookies and TLS name intact.
+pub fn install_connect_overrides() {
+    let Ok(spec) = std::env::var("CHUZZ_CONNECT_TO") else {
+        return;
+    };
+    let installed = blitz_net::parse_connect_overrides(&spec).and_then(|overrides| {
+        for entry in &overrides {
+            eprintln!(
+                "chuzz: CHUZZ_CONNECT_TO {}:{} -> {}",
+                entry.host, entry.port, entry.to
+            );
+        }
+        blitz_net::set_connect_overrides(overrides)
+    });
+    if let Err(error) = installed {
+        eprintln!("chuzz: CHUZZ_CONNECT_TO refused: {error}");
+        std::process::exit(2);
+    }
+}
+
 /// Enable purging on eligible span frees. In rusty_alloc 2.4.1 a nonnegative
 /// delay enables synchronous purging. Live allocations remain resident.
 pub fn tune_allocator() {
@@ -91,6 +114,7 @@ pub mod image_document;
 pub mod languages;
 // The browser's own documents: view source, the error page. Pages rather than
 // chrome, so the headless host reaches them too.
+pub(crate) mod init_scripts;
 pub mod internal_pages;
 #[cfg(feature = "javascript")]
 pub mod media;
@@ -110,16 +134,15 @@ mod page_ekojit_compat;
 mod page_ekojit_network;
 #[cfg(all(feature = "javascript", feature = "ekojit"))]
 mod page_ekojit_workers;
-pub(crate) mod init_scripts;
 #[cfg(all(feature = "javascript", feature = "ekojit"))]
 mod page_native_driver;
-mod script_preload;
 #[cfg(all(feature = "javascript", any(not(feature = "ekojit"), feature = "v8")))]
 mod page_public_driver;
 #[cfg(feature = "javascript")]
 pub mod page_script_host;
 #[cfg(feature = "v8")]
 mod page_v8;
+mod script_preload;
 #[cfg(feature = "gui")]
 mod tab_native;
 #[cfg(feature = "gui")]

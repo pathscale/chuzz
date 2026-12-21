@@ -33,6 +33,7 @@ fn main() {
     // Before the loader can reach the network. See the function's own comment
     // for why the provider is named here rather than left to the resolution.
     chuzz::install_crypto_provider();
+    chuzz::install_connect_overrides();
     chuzz::set_device_audio_enabled(false);
     chuzz::webauthn::set_authenticator(chuzz::webauthn::AuthenticatorChoice::Software);
 
