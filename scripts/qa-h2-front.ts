@@ -39,7 +39,7 @@ if (!existsSync(`${dir}/leaf.pem`)) {
   openssl("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "leaf.key");
   openssl("req", "-new", "-key", "leaf.key", "-subj", "/CN=127.0.0.1", "-out", "leaf.csr");
   await Bun.write(`${dir}/leaf.ext`,
-    "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n");
+    "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost,DNS:www.google.com,DNS:www.gstatic.com,DNS:fonts.gstatic.com\n");
   openssl("x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
     "-CAcreateserial", "-sha256", "-days", "2", "-extfile", "leaf.ext", "-out", "leaf.pem");
 }

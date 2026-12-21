@@ -1,0 +1,24 @@
+// Needs a saved reCAPTCHA release (never committed): chuzz-qa-fixture
+// --recaptcha-dir DIR, and CHUZZ_CONNECT_TO pointing www.google.com:443 and
+// www.gstatic.com:443 at the fixture's HTTPS front. See
+// crates/chuzz-qa-fixture/src/recaptcha.rs.
+[
+    (
+        id: "recaptcha-checkbox-ready",
+        group: "recaptcha",
+        what: "the sorry page, anchor, bframe and worker realms all run the real bundle and the checkbox is rendered",
+        subject: "READY: RECAPTCHA CHECKBOX READY",
+        expect: PaintsNamed,
+        outcome_timeout_ms: 90000,
+    ),
+    (
+        id: "recaptcha-checkbox-opens-challenge",
+        group: "recaptcha",
+        what: "clicking the checkbox sends the reload RPC with same-origin CORS headers and opens the image challenge popup",
+        click: Some("#qa-checkbox-target"),
+        press: true,
+        subject: "READY: RECAPTCHA CHALLENGE PASS",
+        expect: PaintsNamed,
+        outcome_timeout_ms: 60000,
+    ),
+]

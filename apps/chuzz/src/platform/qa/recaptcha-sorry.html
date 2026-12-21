@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>reCAPTCHA sorry fixture</title>
+  <style>
+    body { margin: 0; font: 16px sans-serif; color: #182436; }
+    #result { display: block; margin: 120px 0 0 16px; }
+  </style>
+</head>
+<body>
+  <!-- Served by chuzz-qa-fixture at https://www.google.com/sorry/index through
+       CHUZZ_CONNECT_TO. {{API_BASE}} and {{SCRIPT_SRC}} come from the saved
+       release's anchor.html, which is never committed. -->
+  <form id="captcha-form" action="index" method="post">
+    <div id="recaptcha"></div>
+  </form>
+  <!-- ps-qa's semantic tree stops at the iframe, so this marker sits over the
+       anchor's 28x28 checkbox (iframe-local 13,23). It takes no pointer input:
+       a `press` at its centre is hit-tested through to the real checkbox in
+       the anchor iframe, the path a person's click takes. -->
+  <span id="qa-checkbox-target" role="button" aria-label="QA reCAPTCHA checkbox"
+    style="position:absolute;left:13px;top:23px;width:28px;height:28px;pointer-events:none"></span>
+  <output id="result">READY: RECAPTCHA WAITING</output>
+  <script>
+    window['__google_recaptcha_client'] = true;
+    window['__recaptcha_api'] = '{{API_BASE}}';
+    window['___grecaptcha_cfg'] = { enterprise: [true], render: ['explicit'], onload: ['__rcOnload'] };
+    window.submitCallback = function () {
+      document.getElementById('captcha-form').submit();
+    };
+    window.__rcOnload = function () {
+      var api = window.grecaptcha && (window.grecaptcha.enterprise || window.grecaptcha);
+      api.render('recaptcha', {
+        sitekey: '6LdLLIMbAAAAAIl-KLj9p1ePhM-4LCCDbjtJLqRO',
+        callback: window.submitCallback
+      });
+    };
+  </script>
+  <script src="{{SCRIPT_SRC}}"></script>
+  <script>
+    (function () {
+      var result = document.getElementById('result');
+      var started = Date.now();
+      function popupVisible() {
+        var frame = document.querySelector('iframe[src*="bframe"]');
+        var holder = frame && frame.parentElement && frame.parentElement.parentElement;
+        return !!(holder && holder.style.visibility === 'visible' && holder.style.opacity === '1');
+      }
+      function report(text) {
+        if (result.textContent !== text) result.textContent = text;
+      }
+      async function verify() {
+        var state = null;
+        try {
+          state = await (await fetch('/recaptcha-qa/state', { cache: 'no-store' })).json();
+        } catch (error) {
+          report('FAIL: fixture state ' + error);
+        }
+        if (state) {
+          var reload = state.reload;
+          if (reload && !(reload.method === 'POST' && reload.origin === location.origin &&
+              reload.mode === 'cors' && reload.site === 'same-origin' && reload.bytes > 100)) {
+            report('FAIL: reload request ' + JSON.stringify(reload));
+            return;
+          }
+          if (reload && state.worker > 0 && popupVisible()) {
+            report('READY: RECAPTCHA CHALLENGE PASS');
+            return;
+          }
+          if (!reload && state.bundle >= 4 && document.querySelector('iframe[src*="anchor"]')) {
+            report('READY: RECAPTCHA CHECKBOX READY');
+          }
+        }
+        if (Date.now() - started > 120000) {
+          report('FAIL: no challenge after 120 s; state ' + JSON.stringify(state));
+          return;
+        }
+        setTimeout(verify, 250);
+      }
+      verify();
+    })();
+  </script>
+</body>
+</html>
