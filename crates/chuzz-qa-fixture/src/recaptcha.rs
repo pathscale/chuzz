@@ -20,7 +20,7 @@ const PNG_9X9: &[u8] = &[
     174, 66, 96, 130,
 ];
 
-const RELOAD_ANSWER: &[u8] = b")]}'\n[\"rresp\",\"03AFcWeA-c-multicaptcha\",120,null,[\"pmeta\",null,[\"/m/0k4j\",null,null,3,3]],\"dynamic\"]";
+const RELOAD_ANSWER: &[u8] = b")]}'\n[\"rresp\",\"03AFcWeA-c-tileselect\",null,120,[\"pmeta\",[\"/m/0k4j\",null,1,3,3]],\"tileselect\"]";
 const USERVERIFY_ANSWER: &[u8] = b")]}'\n[\"uvresp\",\"03AFcWeA-fixture-token\",null,120]";
 
 struct Release {

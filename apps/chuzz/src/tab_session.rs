@@ -61,8 +61,11 @@ impl SessionStore {
                     .map(|pair| SessionPair {
                         key: Text::capture(pair.key.units().iter().copied(), STORAGE_ORIGIN_BYTES)
                             .expect("bounded native key"),
-                        value: Text::capture(pair.value.units().iter().copied(), STORAGE_ORIGIN_BYTES)
-                            .expect("bounded native value"),
+                        value: Text::capture(
+                            pair.value.units().iter().copied(),
+                            STORAGE_ORIGIN_BYTES,
+                        )
+                        .expect("bounded native value"),
                     })
                     .collect(),
             };
@@ -96,7 +99,9 @@ impl SessionStore {
                 self.pairs()
                     .iter()
                     .find(|pair| pair.key.units() == key.units())
-                    .and_then(|pair| Text::capture(pair.value.units().iter().copied(), STORAGE_ORIGIN_BYTES)),
+                    .and_then(|pair| {
+                        Text::capture(pair.value.units().iter().copied(), STORAGE_ORIGIN_BYTES)
+                    }),
             )),
             SessionOperation::Set { key, value } => {
                 self.make_mut();
@@ -110,8 +115,7 @@ impl SessionStore {
                     .entries
                     .iter()
                     .position(|pair| pair.key.units() == key.units());
-                if bytes + key.allocated_bytes() + value.allocated_bytes() > STORAGE_ORIGIN_BYTES
-                {
+                if bytes + key.allocated_bytes() + value.allocated_bytes() > STORAGE_ORIGIN_BYTES {
                     return Err(SessionError::QuotaExceeded);
                 }
                 let pair = SessionPair { key, value };
@@ -288,8 +292,8 @@ impl LocalStorageStore {
         let mut seeded = Vec::with_capacity(entries.len());
         let mut bytes = 0usize;
         for (key, value) in entries {
-            let key =
-                Text::capture(key.encode_utf16(), STORAGE_ORIGIN_BYTES).ok_or(LocalStorageError::QuotaExceeded)?;
+            let key = Text::capture(key.encode_utf16(), STORAGE_ORIGIN_BYTES)
+                .ok_or(LocalStorageError::QuotaExceeded)?;
             let value = Text::capture(value.encode_utf16(), STORAGE_ORIGIN_BYTES)
                 .ok_or(LocalStorageError::QuotaExceeded)?;
             bytes = bytes
@@ -363,7 +367,9 @@ impl LocalStorageStore {
 }
 
 fn validate_local_pair(key: &Text, value: &Text) -> Result<(), LocalStorageError> {
-    if key.allocated_bytes() > STORAGE_ORIGIN_BYTES || value.allocated_bytes() > STORAGE_ORIGIN_BYTES {
+    if key.allocated_bytes() > STORAGE_ORIGIN_BYTES
+        || value.allocated_bytes() > STORAGE_ORIGIN_BYTES
+    {
         Err(LocalStorageError::QuotaExceeded)
     } else {
         Ok(())

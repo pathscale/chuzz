@@ -9,10 +9,10 @@ use blitz_traits::net::Url;
 use serde::Deserialize;
 use serde_json::Value as Json;
 
-#[path = "webapi_host.rs"]
-pub mod native_host;
 #[path = "webapi_frames.rs"]
 pub mod frames;
+#[path = "webapi_host.rs"]
+pub mod native_host;
 #[path = "storage.rs"]
 mod storage;
 
@@ -131,7 +131,7 @@ impl Process {
     }
 }
 
-struct Realm {
+pub(crate) struct Realm {
     id: u64,
     origin: Arc<str>,
     public_origin: String,
@@ -347,6 +347,38 @@ pub(super) fn unbind_platform(token: u64) {
     storage::unbind_platform(token);
 }
 
+/// Create a platform realm for a dedicated worker and bind its wake token to
+/// the owning page wake, so port traffic wakes the page poll loop.
+#[cfg(any(not(feature = "ekojit"), feature = "v8"))]
+pub(crate) fn new_worker_realm(
+    url: &Url,
+    wake: crate::net_bridge::PageWake,
+) -> Result<Arc<Realm>, String> {
+    let realm = new_realm(Some(url), wake.clone(), None);
+    bind_platform(realm.id, None, Some(&wake))?;
+    Ok(realm)
+}
+
+/// Dispatch a web API operation on behalf of a worker realm. Replies use the
+/// same JSON shape as `__chuzzPlatformCall`.
+#[cfg(any(not(feature = "ekojit"), feature = "v8"))]
+pub(crate) fn worker_platform_call(realm: &Realm, raw: &str) -> Result<String, String> {
+    let operation: Operation = serde_json::from_str(raw).map_err(|error| error.to_string())?;
+    let reply = dispatch(realm, operation)?;
+    Ok(native_host::reply_json(reply).to_string())
+}
+
+/// True when the worker realm has queued port deliveries to drain.
+#[cfg(any(not(feature = "ekojit"), feature = "v8"))]
+pub(crate) fn worker_port_ready(realm: &Realm) -> bool {
+    let process = lock(&PROCESS);
+    process
+        .ports
+        .ports
+        .values()
+        .any(|port| port.owner == realm.id && port.started && !port.incoming.is_empty())
+}
+
 fn dispatch(realm: &Realm, operation: Operation) -> Result<Reply, String> {
     match operation {
         Operation::Info => Ok(Reply::Info(InfoReply {
@@ -507,9 +539,7 @@ fn dispatch(realm: &Realm, operation: Operation) -> Result<Reply, String> {
             wire,
             target_origin,
             ports,
-        } => {
-            frames::post(realm, target, wire, &target_origin, &ports).map(|()| Reply::Null)
-        }
+        } => frames::post(realm, target, wire, &target_origin, &ports).map(|()| Reply::Null),
         Operation::FrameRead => Ok(Reply::Json(frames::read(realm))),
         Operation::FrameChildren { context } => Ok(Reply::Json(frames::children(realm, context))),
         Operation::PlatformBind => {
@@ -524,7 +554,9 @@ fn dispatch(realm: &Realm, operation: Operation) -> Result<Reply, String> {
                     .iter()
                     .any(|id| !owned.get(id).is_some_and(|port| port.owner == realm.id))
             {
-                return Err("DataCloneError: a transferred port is not owned by this realm".to_owned());
+                return Err(
+                    "DataCloneError: a transferred port is not owned by this realm".to_owned(),
+                );
             }
             // Owner 0 is no realm: the port is in transit until adopted.
             for id in &ports {

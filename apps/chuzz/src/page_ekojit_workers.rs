@@ -802,8 +802,60 @@ const SCOPE_SOURCE: &str = r#"(function (g, href, name, classic) {
   scope.location = { href: location.href, origin: location.origin, protocol: location.protocol, host: location.host,
     hostname: location.hostname, port: location.port, pathname: location.pathname, search: location.search,
     hash: location.hash, toString: function () { return location.href; } };
-  scope.navigator = { hardwareConcurrency: g.navigator && g.navigator.hardwareConcurrency || 1,
-    userAgent: g.navigator && g.navigator.userAgent || '', language: 'en-US', languages: ['en-US'], onLine: true };
+  scope.navigator = (function () {
+    var env = typeof __chuzzBrowserEnvironment === 'function' ? __chuzzBrowserEnvironment() : (g.navigator || {});
+    var meta = env.__chuzzUaHints;
+    var wnav = {
+      userAgent: env.userAgent || '',
+      appVersion: env.appVersion || '',
+      appCodeName: 'Mozilla',
+      appName: 'Netscape',
+      product: 'Gecko',
+      vendor: env.vendor === undefined ? '' : env.vendor,
+      platform: env.platform || '',
+      language: env.language || 'en-US',
+      languages: Array.isArray(env.languages) ? env.languages.slice() : ['en-US', 'en'],
+      hardwareConcurrency: env.hardwareConcurrency || 1,
+      onLine: true,
+      webdriver: false
+    };
+    if (typeof Object.freeze === 'function') Object.freeze(wnav.languages);
+    if (meta) {
+      wnav.userAgentData = {
+        brands: meta.brands,
+        mobile: false,
+        platform: meta.platform,
+        toJSON: function () {
+          return { brands: meta.brands, mobile: false, platform: meta.platform };
+        },
+        getHighEntropyValues: function (hints) {
+          var out = {
+            brands: meta.brands.map(function (item) { return { brand: item.brand, version: item.version }; }),
+            mobile: false,
+            platform: meta.platform
+          };
+          var list = Array.isArray(hints) ? hints : [];
+          for (var i = 0; i < list.length; i++) {
+            var h = String(list[i]);
+            if (h === 'architecture') out.architecture = meta.architecture;
+            else if (h === 'bitness') out.bitness = meta.bitness;
+            else if (h === 'fullVersionList') {
+              out.fullVersionList = meta.fullVersionList.map(function (item) {
+                return { brand: item.brand, version: item.version };
+              });
+            } else if (h === 'model') out.model = '';
+            else if (h === 'platformVersion') out.platformVersion = meta.platformVersion;
+            else if (h === 'uaFullVersion') out.uaFullVersion = meta.uaFullVersion;
+            else if (h === 'wow64') out.wow64 = false;
+            else if (h === 'formFactors') out.formFactors = ['Desktop'];
+          }
+          return Promise.resolve(out);
+        }
+      };
+    }
+    if (g.navigator && g.navigator.locks) wnav.locks = g.navigator.locks;
+    return wnav;
+  })();
   var origin = now();
   scope.performance = { timeOrigin: origin, now: function () { return now() - origin; } };
   if (classic) {
@@ -1140,11 +1192,7 @@ async fn run_worker(start: WorkerStart) {
                 "navigator",
                 "performance",
             ],
-            &[
-                "document",
-                "window",
-                "__chuzzWorkerScopeInstall",
-            ],
+            &["document", "window", "__chuzzWorkerScopeInstall"],
         )?;
         if !module {
             realm.install_global_scope("__chuzzScope", &["importScripts"], &[])?;
@@ -1319,4 +1367,3 @@ fn forward_diagnostics(
         }
     }
 }
-

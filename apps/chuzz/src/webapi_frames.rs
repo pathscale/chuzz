@@ -313,7 +313,9 @@ pub(super) fn post(
                 .iter()
                 .any(|id| !ports.get(id).is_some_and(|port| port.owner == realm.id))
         {
-            return Err("DataCloneError: a transferred port is not owned by this window".to_owned());
+            return Err(
+                "DataCloneError: a transferred port is not owned by this window".to_owned(),
+            );
         }
         for id in transfer {
             if let Some(port) = ports.get_mut(id) {
@@ -344,11 +346,7 @@ pub(super) fn read(realm: &Realm) -> Json {
     let Some(entry) = process.frames.contexts.get_mut(&slot.context) else {
         return Json::Array(Vec::new());
     };
-    if !entry
-        .realm
-        .as_ref()
-        .is_some_and(|(id, _)| *id == realm.id)
-    {
+    if !entry.realm.as_ref().is_some_and(|(id, _)| *id == realm.id) {
         return Json::Array(Vec::new());
     }
     let count = entry.inbox.len().min(64);

@@ -491,8 +491,10 @@ impl ChuzzPageRuntimeHost {
 
     pub fn local_storage_set(&mut self, key: &[u16], value: &[u16]) -> Result<(), HostError> {
         self.ensure_live()?;
-        let key = Text::capture(key.iter().copied(), STORAGE_ORIGIN_BYTES).ok_or_else(local_quota_error)?;
-        let value = Text::capture(value.iter().copied(), STORAGE_ORIGIN_BYTES).ok_or_else(local_quota_error)?;
+        let key = Text::capture(key.iter().copied(), STORAGE_ORIGIN_BYTES)
+            .ok_or_else(local_quota_error)?;
+        let value = Text::capture(value.iter().copied(), STORAGE_ORIGIN_BYTES)
+            .ok_or_else(local_quota_error)?;
         self.local_storage
             .borrow_mut()
             .set(key, value)

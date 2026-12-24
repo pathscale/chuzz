@@ -29,6 +29,7 @@ use blitz_traits::events::{BlitzPointerEvent, DomEvent, UiEvent};
 use url::Url;
 
 use crate::page_document::{PageDiagnosticBatch, PageRuntimeDriver};
+use crate::page_public_workers::{PageWorker, WorkerRealm, WorkerShared};
 use crate::page_script_host::ChuzzPageRuntimeHost;
 use crate::script_host::{HostError, HostFrame, HostFrameSource, HostValue};
 
@@ -199,6 +200,9 @@ struct PublicPageBridge {
     timers: BTreeMap<u64, GuestTimer>,
     next_timer_id: u64,
     global: Option<GuestValue>,
+    channels_pump: Option<GuestValue>,
+    workers: BTreeMap<u64, PageWorker>,
+    next_worker_id: u64,
     #[cfg(feature = "boa")]
     boa: Rc<RefCell<BoaEvaluator>>,
 }
@@ -323,7 +327,10 @@ impl PublicPageBridge {
         let Some(callback) = arguments.first().cloned() else {
             return Err(GuestError::type_error("timer callback is required"));
         };
-        let callable = matches!(callback.kind().as_str(), "Function" | "Native");
+        let callable = matches!(
+            callback.kind().as_str(),
+            "Function" | "Native" | "BoundFunction"
+        );
         if !callable {
             return Err(GuestError::type_error("timer callback must be callable"));
         }
@@ -399,20 +406,7 @@ impl RuntimeBridge for PublicPageBridge {
             .map(|net| net.user_agent())
             .unwrap_or("Chuzz")
             .to_owned();
-        let navigator = GuestValue::object("Navigator");
-        navigator.put("userAgent", GuestValue::string(&user_agent));
-        navigator.put("language", GuestValue::string("en-US"));
-        navigator.put(
-            "languages",
-            GuestValue::array(vec![GuestValue::string("en-US"), GuestValue::string("en")]),
-        );
-        navigator.put(
-            "hardwareConcurrency",
-            GuestValue::Number(std::thread::available_parallelism().map_or(1, |n| n.get()) as f64),
-        );
-        // The page has a persistent cookie jar; sign-in flows refuse when this is not true.
-        navigator.put("cookieEnabled", GuestValue::Bool(true));
-        navigator.put("onLine", GuestValue::Bool(true));
+        let navigator = crate::page_public_workers::build_guest_navigator(&user_agent, false);
         navigator.put("sendBeacon", GuestValue::native("Navigator.sendBeacon"));
         global.put("navigator", navigator);
 
@@ -426,6 +420,19 @@ impl RuntimeBridge for PublicPageBridge {
 
         #[cfg(feature = "boa")]
         global.put("__chuzzBoaEval", GuestValue::native("__chuzzBoaEval"));
+        global.put(
+            "__chuzzChannelsRegisterPump",
+            GuestValue::native("__chuzzChannelsRegisterPump"),
+        );
+        for name in [
+            "__chuzzWorkerCreate",
+            "__chuzzWorkerPost",
+            "__chuzzWorkerTerminate",
+            "__chuzzWorkerPollAll",
+            "__chuzzPageNetSync",
+        ] {
+            global.put(name, GuestValue::native(name));
+        }
         Ok(())
     }
 
@@ -497,6 +504,75 @@ impl RuntimeBridge for PublicPageBridge {
                 .map(GuestValue::text)
                 .ok_or_else(|| GuestError::type_error("__chuzzBoaEval expects a source string"))?;
             return self.boa.borrow_mut().eval_guest_value(&source).map(Some);
+        }
+
+        if name == "__chuzzChannelsRegisterPump" {
+            let callback = arguments.first().cloned().unwrap_or(GuestValue::Undefined);
+            if !matches!(
+                callback.kind().as_str(),
+                "Function" | "Native" | "BoundFunction"
+            ) {
+                return Err(GuestError::type_error(
+                    "channel pump callback must be callable",
+                ));
+            }
+            self.channels_pump = Some(callback);
+            return Ok(Some(GuestValue::Undefined));
+        }
+
+        if name == "__chuzzWorkerCreate" {
+            let url = arguments.first().map(GuestValue::text).unwrap_or_default();
+            let id = self.next_worker_id;
+            self.next_worker_id = id.wrapping_add(1).max(1);
+            let wake = self.host.borrow().page_wake();
+            let shared = Rc::new(RefCell::new(WorkerShared::default()));
+            self.workers.insert(id, PageWorker::new(url, shared, wake));
+            return Ok(Some(GuestValue::number(id as f64)));
+        }
+        if name == "__chuzzWorkerPost" {
+            let id = arguments
+                .first()
+                .map(GuestValue::number_value)
+                .unwrap_or(0.0) as u64;
+            let wire = arguments.get(1).map(GuestValue::text).unwrap_or_default();
+            if let Some(worker) = self.workers.get(&id) {
+                worker.shared.borrow_mut().to_worker.push_back(wire);
+                worker.wake.wake();
+            }
+            return Ok(Some(GuestValue::Undefined));
+        }
+        if name == "__chuzzWorkerTerminate" {
+            let id = arguments
+                .first()
+                .map(GuestValue::number_value)
+                .unwrap_or(0.0) as u64;
+            self.workers.remove(&id);
+            return Ok(Some(GuestValue::Undefined));
+        }
+        if name == "__chuzzWorkerPollAll" {
+            let mut items = Vec::new();
+            for (id, worker) in &self.workers {
+                let mut shared = worker.shared.borrow_mut();
+                while let Some(wire) = shared.to_page.pop_front() {
+                    items.push(serde_json::json!({ "id": *id, "wire": wire }));
+                }
+            }
+            let encoded = serde_json::to_string(&items).unwrap_or_else(|_| String::from("[]"));
+            return Ok(Some(GuestValue::string(&encoded)));
+        }
+        if name == "__chuzzPageNetSync" {
+            let raw = arguments.first().map(GuestValue::text).unwrap_or_default();
+            let request = crate::page_public_workers::parse_net_request(&raw)
+                .map_err(GuestError::type_error)?;
+            let network = self
+                .host
+                .borrow()
+                .script_network()
+                .map_err(host_error_to_guest)?;
+            let reply = crate::page_public_workers::perform_blocking(network, request);
+            let encoded = serde_json::to_string(&crate::page_public_workers::encode_reply(reply))
+                .unwrap_or_else(|_| String::from("{\"ok\":false,\"error\":\"encode failed\"}"));
+            return Ok(Some(GuestValue::string(&encoded)));
         }
 
         match name {
@@ -595,14 +671,61 @@ impl RuntimeBridge for PublicPageBridge {
         waker: Option<&Waker>,
         run_timers: bool,
     ) -> GuestResult<Vec<HostJob>> {
+        let (worker_network, worker_base) = {
+            let host = self.host.borrow();
+            (
+                host.script_network().ok(),
+                host.base_url().ok().flatten().cloned(),
+            )
+        };
+        let mut worker_posted = false;
+        for worker in self.workers.values_mut() {
+            if worker.realm.is_none() && worker.error.is_none() {
+                match &worker_network {
+                    Some(network) => match WorkerRealm::create(
+                        &worker.url,
+                        network.clone(),
+                        worker_base.clone(),
+                        worker.wake.clone(),
+                        Rc::clone(&worker.shared),
+                    ) {
+                        Ok(realm) => worker.realm = Some(realm),
+                        Err(error) => {
+                            worker.error = Some(error);
+                        }
+                    },
+                    None => {
+                        worker.error = Some(String::from("script network unavailable"));
+                    }
+                }
+            }
+            if let Some(realm) = worker.realm.as_mut() {
+                realm.pump();
+            }
+            if !worker.shared.borrow().to_page.is_empty() {
+                worker_posted = true;
+            }
+        }
+        let mut host_changed = false;
         {
             let mut host = self.host.borrow_mut();
             if !host.is_torn_down() {
-                host.poll_with_timers(waker, run_timers)
+                host_changed = host
+                    .poll_with_timers(waker, run_timers)
                     .map_err(host_error_to_guest)?;
             }
         }
         let mut jobs = Vec::new();
+        if (host_changed || worker_posted)
+            && let Some(pump) = self.channels_pump.clone()
+        {
+            let this = self.global.clone().unwrap_or(GuestValue::Undefined);
+            jobs.push(HostJob {
+                callback: pump,
+                this,
+                args: Vec::new(),
+            });
+        }
         if run_timers {
             let now = nagoya::now_ns();
             let due_ids: Vec<u64> = self
@@ -633,6 +756,7 @@ impl RuntimeBridge for PublicPageBridge {
     fn has_pending_jobs(&self) -> bool {
         self.nearest_timer_deadline_ns()
             .is_some_and(|deadline| deadline <= nagoya::now_ns())
+            || self.workers.values().any(PageWorker::has_pending_work)
     }
 
     fn pending_task_count(&self) -> u64 {
@@ -642,6 +766,8 @@ impl RuntimeBridge for PublicPageBridge {
     fn teardown(&mut self) {
         self.timers.clear();
         self.global = None;
+        self.channels_pump = None;
+        self.workers.clear();
         self.host.borrow_mut().teardown_page_script_host();
     }
 }
@@ -798,6 +924,9 @@ fn build_driver(
         timers: BTreeMap::new(),
         next_timer_id: 1,
         global: None,
+        channels_pump: None,
+        workers: BTreeMap::new(),
+        next_worker_id: 1,
         #[cfg(feature = "boa")]
         boa: Rc::clone(&boa),
     };
@@ -805,7 +934,6 @@ fn build_driver(
     let mut document =
         BoundScriptDocument::new_bound_with_fetcher(html, config, guest_host, fetcher)?;
     const IMAGE_SHIM: &str = r#"(function (g) {
-  if (typeof g.Image === 'function') return;
   function Image(w, h) {
     this.width = w || 0;
     this.height = h || 0;
@@ -846,7 +974,9 @@ fn build_driver(
   });
   g.Image = Image;
 })(globalThis);"#;
+    const WEBAPI_SHIM: &str = include_str!("js/webapi_shim.js");
     document.eval_named(IMAGE_SHIM, "chuzz:image-shim")?;
+    document.eval_named(WEBAPI_SHIM, "chuzz:webapi-shim")?;
     Ok(PagePublicDriver {
         #[cfg(feature = "v8")]
         v8: None,
@@ -1044,8 +1174,21 @@ impl PageRuntimeDriver for PagePublicDriver {
             return result.map_err(|error| self.inspect_execution_error(error));
         }
 
-        ScriptDocumentBackend::execute_scripts(&mut self.document)
-            .map_err(|error| self.inspect_execution_error(error))
+        for (index, script) in crate::init_scripts::snapshot().into_iter().enumerate() {
+            if let Err(error) = self
+                .document
+                .eval_named(&script, &format!("<init-script-{index}>"))
+            {
+                self.record_host_error(format!("init script {index} failed: {error}"));
+            }
+        }
+
+        let result = ScriptDocumentBackend::execute_scripts(&mut self.document)
+            .map_err(|error| self.inspect_execution_error(error));
+        if let Some(last_error) = self.document.take_last_error() {
+            self.record_host_error(last_error);
+        }
+        result
     }
 
     fn eval(&mut self, source: &str) -> Result<(), String> {
@@ -1193,6 +1336,9 @@ impl PageRuntimeDriver for PagePublicDriver {
             self.eval_named(&source, &name)?;
         }
         let mut work = self.document.poll_for_settle(context, run_timers);
+        if let Some(last_error) = self.document.take_last_error() {
+            self.record_host_error(last_error);
+        }
         work |= self.drain_native_frames();
         Ok(work)
     }

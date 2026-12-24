@@ -1242,11 +1242,13 @@ fn settle_immediate(
             let id = scheduler_id();
             let _span = SchedulerSpan::new("poll.settle", id);
             let _turn = supervisor::operation(supervisor::Operation::Poll("settle", id));
-            // Settle the action's immediate checkpoint and DOM. Starting a
-            // timer here can start an unrelated mesh build or animation while
-            // the caller is waiting for its action acknowledgement. Timers run
-            // on host ticks, between control requests.
-            document.poll_for_settle(Some(supervisor::task_context()), false)
+            let cx = supervisor::task_context();
+            let waker = cx.waker().clone();
+            let main_progressed = document.poll_for_settle(Some(cx), false);
+            let sub_progressed = document
+                .inner_mut()
+                .poll_subdocuments_for_settle(Some(&waker), false);
+            main_progressed || sub_progressed
         };
         iterations = iterations.saturating_add(1);
         // A yielded promise slice is progress, not a failure to settle:
@@ -1328,7 +1330,11 @@ fn tick_document(document: &mut PageDocument, clock: &std::time::Instant) -> boo
         let id = scheduler_id();
         let _span = SchedulerSpan::new("poll.tick", id);
         let _turn = supervisor::operation(supervisor::Operation::Poll("tick", id));
-        document.poll(Some(supervisor::task_context()))
+        let cx = supervisor::task_context();
+        let waker = cx.waker().clone();
+        let main_progressed = document.poll(Some(cx));
+        let sub_progressed = document.inner_mut().poll_subdocuments(Some(&waker));
+        main_progressed || sub_progressed
     };
     let poll_elapsed = poll_started.elapsed();
     let resolve_started = std::time::Instant::now();
@@ -1349,6 +1355,121 @@ fn tick_document(document: &mut PageDocument, clock: &std::time::Instant) -> boo
         ));
     }
     painted
+}
+
+fn evaluate_headless_script(
+    document: &mut PageDocument,
+    script: &str,
+) -> Result<serde_json::Value, String> {
+    if script == "__chuzz_diagnostics" {
+        let diag = document.diagnostic_batch(0, 0, 256)?;
+        let console: Vec<_> = diag
+            .console
+            .entries
+            .iter()
+            .map(|e| {
+                serde_json::json!({
+                    "sequence": e.sequence,
+                    "level": e.level,
+                    "message": e.message,
+                })
+            })
+            .collect();
+        let errors: Vec<_> = diag
+            .errors
+            .entries
+            .iter()
+            .map(|e| {
+                serde_json::json!({
+                    "sequence": e.sequence,
+                    "level": e.level,
+                    "message": e.message,
+                    "stack": e.stack,
+                })
+            })
+            .collect();
+        return Ok(serde_json::json!({
+            "url": document.inner().current_url(),
+            "console": console,
+            "errors": errors,
+        }));
+    }
+    if let Some(sub_js) = script.strip_prefix("__chuzz_subdocs:") {
+        let ids = document.inner().sub_document_node_ids();
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(csub) = document.inner_mut().subdoc_mut(id)
+                && let Some(cpage) = (csub as &mut dyn std::any::Any)
+                    .downcast_mut::<crate::page_document::PageDocument>()
+            {
+                let url = cpage.inner().current_url();
+                let diag = cpage.diagnostic_batch(0, 0, 64).ok();
+                let console: Vec<_> = diag
+                    .as_ref()
+                    .map(|d| {
+                        d.console
+                            .entries
+                            .iter()
+                            .map(|e| format!("{}: {}", e.level, e.message))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let errors: Vec<_> = diag
+                    .as_ref()
+                    .map(|d| {
+                        d.errors
+                            .entries
+                            .iter()
+                            .map(|e| format!("{} | {}", e.message, e.stack))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let eval = if sub_js.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    match cpage.eval_json(sub_js) {
+                        Ok(v) => v,
+                        Err(e) => serde_json::json!({ "error": e }),
+                    }
+                };
+                out.push(serde_json::json!({
+                    "nodeId": id.as_u64(),
+                    "url": url,
+                    "console": console,
+                    "errors": errors,
+                    "eval": eval,
+                }));
+            }
+        }
+        return Ok(serde_json::Value::Array(out));
+    }
+    if let Some(rest) = script.strip_prefix("__chuzz_subdoc:")
+        && let Some((needle, sub_js)) = rest.split_once(':')
+    {
+        let ids = document.inner().sub_document_node_ids();
+        for id in ids {
+            if let Some(csub) = document.inner_mut().subdoc_mut(id)
+                && let Some(cpage) = (csub as &mut dyn std::any::Any)
+                    .downcast_mut::<crate::page_document::PageDocument>()
+            {
+                let url = cpage.inner().current_url();
+                if url.contains(needle) || id.as_u64().to_string() == needle {
+                    let eval = if sub_js.is_empty() {
+                        serde_json::Value::Null
+                    } else {
+                        cpage.eval_json(sub_js)?
+                    };
+                    return Ok(serde_json::json!({
+                        "nodeId": id.as_u64(),
+                        "url": url,
+                        "eval": eval,
+                    }));
+                }
+            }
+        }
+        return Err(format!("no subdocument matching {needle:?}"));
+    }
+    document.eval_json(script)
 }
 
 fn settle_response(
@@ -2426,7 +2547,7 @@ fn serve_page(
                     if !policy.bot_child =>
                 {
                     painted = true;
-                    match document.eval_json(&script) {
+                    match evaluate_headless_script(&mut document, &script) {
                         Ok(value) => DebugResponse::Evaluated(value),
                         Err(message) => DebugResponse::Error(DebugError {
                             code: "scriptError".into(),

@@ -16,8 +16,52 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
         "environment",
         r#"(function (g) {
         var locks = g.navigator && g.navigator.locks;
-        g.navigator = __chuzzBrowserEnvironment();
-        if (locks) g.navigator.locks = locks;
+        var nav = __chuzzBrowserEnvironment();
+        var meta = nav.__chuzzUaHints;
+        delete nav.__chuzzUaHints;
+        nav.javaEnabled = function () { return false; };
+        if (Array.isArray(nav.languages) && typeof Object.freeze === 'function') {
+          Object.freeze(nav.languages);
+        }
+        if (meta) {
+          if (Array.isArray(meta.brands) && typeof Object.freeze === 'function') {
+            for (var b = 0; b < meta.brands.length; b++) Object.freeze(meta.brands[b]);
+            Object.freeze(meta.brands);
+          }
+          nav.userAgentData = {
+            brands: meta.brands,
+            mobile: false,
+            platform: meta.platform,
+            toJSON: function () {
+              return { brands: meta.brands, mobile: false, platform: meta.platform };
+            },
+            getHighEntropyValues: function (hints) {
+              var out = {
+                brands: meta.brands.map(function (item) { return { brand: item.brand, version: item.version }; }),
+                mobile: false,
+                platform: meta.platform
+              };
+              var list = Array.isArray(hints) ? hints : [];
+              for (var i = 0; i < list.length; i++) {
+                var h = String(list[i]);
+                if (h === 'architecture') out.architecture = meta.architecture;
+                else if (h === 'bitness') out.bitness = meta.bitness;
+                else if (h === 'fullVersionList') {
+                  out.fullVersionList = meta.fullVersionList.map(function (item) {
+                    return { brand: item.brand, version: item.version };
+                  });
+                } else if (h === 'model') out.model = '';
+                else if (h === 'platformVersion') out.platformVersion = meta.platformVersion;
+                else if (h === 'uaFullVersion') out.uaFullVersion = meta.uaFullVersion;
+                else if (h === 'wow64') out.wow64 = false;
+                else if (h === 'formFactors') out.formFactors = ['Desktop'];
+              }
+              return Promise.resolve(out);
+            }
+          };
+        }
+        if (locks) nav.locks = locks;
+        g.navigator = nav;
         // A frame's parent and top are set by the channel install; a top-level
         // window is its own.
         if (!g.parent || g.parent === g) { g.top = g; g.parent = g; }

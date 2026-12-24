@@ -219,6 +219,7 @@ pub(super) async fn install_worker_network(
             realm.set_poll_hook(Some(poll_worker_network))?;
             realm.register_intrinsic("__chuzzMonotonicNow", 0, monotonic_now)?;
             realm.register_intrinsic("__chuzzTimeOrigin", 0, time_origin)?;
+            realm.register_intrinsic("__chuzzBrowserEnvironment", 0, browser_environment)?;
             install_network_codecs(realm)?;
             for binding in bindings {
                 realm.register_intrinsic(binding.name, binding.arity, intrinsic_trampoline)?;
@@ -270,7 +271,7 @@ fn base64_decode(
         .copied()
         .filter(|unit| !matches!(unit, 0x09 | 0x0a | 0x0c | 0x0d | 0x20))
         .collect();
-    if data.len() % 4 == 0 {
+    if data.len().is_multiple_of(4) {
         for _ in 0..2 {
             if data.last() == Some(&0x3d) {
                 data.pop();
@@ -842,31 +843,55 @@ fn browser_environment(
     let state = bridge_state(realm)?;
     let host = state.host.borrow();
     let user_agent = host.net_provider().map_err(host_error)?.user_agent();
+    let profile = crate::identity::NavigatorProfile::from_user_agent(user_agent);
+    let text = |value: &str| EkojitValue::Utf16(value.encode_utf16().collect());
+    let brand_list = |items: &[(String, String)]| {
+        EkojitValue::Array(
+            items
+                .iter()
+                .map(|(brand, version)| {
+                    record([("brand", text(brand)), ("version", text(version))])
+                })
+                .collect(),
+        )
+    };
     Ok(record([
-        (
-            "userAgent",
-            EkojitValue::Utf16(user_agent.encode_utf16().collect()),
-        ),
-        (
-            "language",
-            EkojitValue::Utf16("en-US".encode_utf16().collect()),
-        ),
+        ("userAgent", text(&profile.user_agent)),
+        ("appVersion", text(&profile.app_version)),
+        ("appCodeName", text("Mozilla")),
+        ("appName", text("Netscape")),
+        ("product", text("Gecko")),
+        ("productSub", text("20030107")),
+        ("vendor", text(profile.vendor)),
+        ("vendorSub", text("")),
+        ("platform", text(profile.platform)),
+        ("language", text(&profile.language)),
         (
             "languages",
-            EkojitValue::Array(vec![
-                EkojitValue::Utf16("en-US".encode_utf16().collect()),
-                EkojitValue::Utf16("en".encode_utf16().collect()),
-            ]),
+            EkojitValue::Array(profile.languages.iter().map(|tag| text(tag)).collect()),
         ),
         (
             "hardwareConcurrency",
-            EkojitValue::Number(
-                std::thread::available_parallelism().map_or(1, |value| value.get()) as f64,
-            ),
+            EkojitValue::Number(profile.hardware_concurrency as f64),
         ),
+        ("maxTouchPoints", EkojitValue::Number(0.0)),
+        ("webdriver", EkojitValue::Boolean(false)),
+        ("pdfViewerEnabled", EkojitValue::Boolean(true)),
         // The page has a persistent cookie jar; sign-in flows refuse when this is not true.
         ("cookieEnabled", EkojitValue::Boolean(true)),
         ("onLine", EkojitValue::Boolean(true)),
+        (
+            "__chuzzUaHints",
+            record([
+                ("brands", brand_list(&profile.brands)),
+                ("fullVersionList", brand_list(&profile.full_version_list)),
+                ("platform", text(profile.ua_platform)),
+                ("platformVersion", text(profile.platform_version)),
+                ("architecture", text(profile.architecture)),
+                ("bitness", text(profile.bitness)),
+                ("uaFullVersion", text(&profile.ua_full_version)),
+            ]),
+        ),
     ]))
 }
 

@@ -530,10 +530,8 @@ impl Browser {
             app: Mutex::new(None),
         });
         let browser = Self(inner);
-        *browser.0.net.lock().unwrap() = Arc::new(NetProvider::with_user_agent(
-            Some(browser.net_waker()),
-            &ua,
-        ));
+        *browser.0.net.lock().unwrap() =
+            Arc::new(NetProvider::with_user_agent(Some(browser.net_waker()), &ua));
         browser
     }
 
