@@ -73,7 +73,8 @@ impl PageScriptFetcher {
         for url in urls {
             let network = self.network.clone();
             let target = url.clone();
-            let handle = nagoya::spawn(async move { fetch_document_script(&network, &target).await });
+            let handle =
+                nagoya::spawn(async move { fetch_document_script(&network, &target).await });
             preloads.insert(url, handle);
         }
     }
@@ -200,7 +201,11 @@ pub(super) fn default_page_runtime_factory(
             Some(Arc::clone(host.net_provider().map_err(|error| error.to_string())?) as _);
     }
     let fetcher = PageScriptFetcher::new(host.script_network().map_err(|error| error.to_string())?);
-    if let Some(base) = config.base_url.as_deref().and_then(|base| Url::parse(base).ok()) {
+    if let Some(base) = config
+        .base_url
+        .as_deref()
+        .and_then(|base| Url::parse(base).ok())
+    {
         fetcher.preload(&html, &base);
     }
     let pending_frames = Rc::new(RefCell::new(Vec::new()));
@@ -1186,7 +1191,8 @@ impl izumo::DocumentHost for PageDocumentHost {
                     for id in ids {
                         if let Some(csub) = page.inner_mut().subdoc_mut(id)
                             && let Some(cpage) = (csub as &mut dyn std::any::Any)
-                                .downcast_mut::<crate::page_document::PageDocument>()
+                                .downcast_mut::<crate::page_document::PageDocument>(
+                            )
                         {
                             let url = cpage.inner().current_url();
                             let diag = cpage.diagnostic_batch(0, 0, 64).ok();

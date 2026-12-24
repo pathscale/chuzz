@@ -507,7 +507,14 @@ pub(super) fn operation(operation: Operation) -> OperationGuard {
                 })
         }
         Operation::Storage => Duration::from_secs(2),
-        Operation::Request => Duration::from_secs(10),
+        // Diagnostics/agent requests run inside the page's script lane; a page
+        // that is busy or blocked inside a synchronous shim call keeps the
+        // request waiting. Allow an explicit override while debugging an
+        // interaction instead of killing the process at ten seconds.
+        Operation::Request => std::env::var("CHUZZ_REQUEST_SECS")
+            .ok()
+            .and_then(|secs| secs.parse::<u64>().ok())
+            .map_or(Duration::from_secs(10), Duration::from_secs),
     };
     let poll_trace = match operation {
         Operation::Poll(_, id) if id != 0 => Some(PollTrace {

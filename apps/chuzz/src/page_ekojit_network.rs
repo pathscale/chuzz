@@ -37,15 +37,20 @@ const SOURCE: &str = r#"(function (g, workerBase) {
     else if (init && typeof init.forEach === 'function') init.forEach(function (v, k) { this.append(k, v); }, this);
     else if (init) Object.keys(init).forEach(function (key) { this.append(key, init[key]); }, this);
   }
+  function headerKey(name) {
+    var key = String(name).toLowerCase();
+    if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(key)) throw new TypeError('Invalid header name');
+    return key;
+  }
   Headers.prototype.append = function (name, value) {
-    var key = String(name).toLowerCase(), val = String(value).trim();
-    if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(key) || /[\r\n]/.test(val)) throw new TypeError('Invalid header');
+    var key = headerKey(name), val = String(value).trim();
+    if (/[\r\n]/.test(val)) throw new TypeError('Invalid header');
     this._entries[key] = Object.prototype.hasOwnProperty.call(this._entries, key) ? this._entries[key] + ', ' + val : val;
   };
   Headers.prototype.set = function (name, value) { this.delete(name); this.append(name, value); };
-  Headers.prototype.get = function (name) { var key = String(name).toLowerCase(); return Object.prototype.hasOwnProperty.call(this._entries, key) ? this._entries[key] : null; };
-  Headers.prototype.has = function (name) { return Object.prototype.hasOwnProperty.call(this._entries, String(name).toLowerCase()); };
-  Headers.prototype.delete = function (name) { delete this._entries[String(name).toLowerCase()]; };
+  Headers.prototype.get = function (name) { var key = headerKey(name); return Object.prototype.hasOwnProperty.call(this._entries, key) ? this._entries[key] : null; };
+  Headers.prototype.has = function (name) { return Object.prototype.hasOwnProperty.call(this._entries, headerKey(name)); };
+  Headers.prototype.delete = function (name) { delete this._entries[headerKey(name)]; };
   Headers.prototype.forEach = function (callback, receiver) { var self = this; Object.keys(this._entries).sort().forEach(function (key) { callback.call(receiver, self._entries[key], key, self); }); };
   Headers.prototype.entries = function () { var rows = []; this.forEach(function (v, k) { rows.push([k, v]); }); return rows[Symbol.iterator](); };
   Headers.prototype.keys = function () { var keys = []; this.forEach(function (value, key) { keys.push(key); }); return keys[Symbol.iterator](); };

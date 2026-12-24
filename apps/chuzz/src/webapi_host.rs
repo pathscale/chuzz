@@ -35,7 +35,7 @@ fn realm(host: &dyn ChuzzScriptHost) -> Result<Rc<Realm>, HostError> {
         .ok_or_else(|| type_error("web API realm state is invalid"))
 }
 
-fn reply_json(reply: super::Reply) -> Json {
+pub(super) fn reply_json(reply: super::Reply) -> Json {
     match reply {
         super::Reply::Info(info) => json!({
             "origin": info.origin,

@@ -46,8 +46,12 @@ pub(crate) fn script_urls(html: &str, document: &Url) -> Vec<Url> {
             }
             "link" => {
                 // Explicit hints: `rel=modulepreload`, and `rel=preload as=script`.
-                let rel = attribute(&attributes, "rel").unwrap_or("").to_ascii_lowercase();
-                let hinted = rel.split_ascii_whitespace().any(|token| token == "modulepreload")
+                let rel = attribute(&attributes, "rel")
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let hinted = rel
+                    .split_ascii_whitespace()
+                    .any(|token| token == "modulepreload")
                     || (rel.split_ascii_whitespace().any(|token| token == "preload")
                         && attribute(&attributes, "as")
                             .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("script")));
@@ -106,7 +110,10 @@ fn script_type_runs(kind: Option<&str>) -> bool {
 }
 
 fn find(bytes: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
-    bytes.get(from..)?.windows(needle.len()).position(|window| window == needle)
+    bytes
+        .get(from..)?
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 /// Case-insensitive search for an ASCII needle.
@@ -128,9 +135,11 @@ fn skip_element(bytes: &[u8], from: usize, name: &str) -> usize {
         .map_or(bytes.len(), |offset| skip_past(bytes, from + offset, b">"))
 }
 
+type OpenTag = (String, Vec<(String, String)>, usize);
+
 /// A start tag at `start` (`<name attributes>`): lowercase name, raw
 /// attributes and the position after `>`.
-fn open_tag(bytes: &[u8], start: usize) -> Option<(String, Vec<(String, String)>, usize)> {
+fn open_tag(bytes: &[u8], start: usize) -> Option<OpenTag> {
     let mut at = start + 1;
     let name_start = at;
     while at < bytes.len() && bytes[at].is_ascii_alphanumeric() {

@@ -225,8 +225,10 @@ pub fn seed(host: &dyn ChuzzScriptHost, entries: &[(String, String)]) -> Result<
     let mut seeded = Vec::with_capacity(entries.len());
     let mut allocated = 0usize;
     for (key, value) in entries {
-        let key = Text::capture(key.encode_utf16(), STORAGE_ORIGIN_BYTES).ok_or_else(quota_error)?;
-        let value = Text::capture(value.encode_utf16(), STORAGE_ORIGIN_BYTES).ok_or_else(quota_error)?;
+        let key =
+            Text::capture(key.encode_utf16(), STORAGE_ORIGIN_BYTES).ok_or_else(quota_error)?;
+        let value =
+            Text::capture(value.encode_utf16(), STORAGE_ORIGIN_BYTES).ok_or_else(quota_error)?;
         allocated = allocated
             .saturating_add(key.allocated_bytes())
             .saturating_add(value.allocated_bytes());

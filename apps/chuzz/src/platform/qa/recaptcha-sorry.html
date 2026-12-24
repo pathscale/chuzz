@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <title>reCAPTCHA sorry fixture</title>
   <style>
-    body { margin: 0; font: 16px sans-serif; color: #182436; }
+    html, body { min-height: 100vh; margin: 0; font: 16px sans-serif; color: #182436; }
     #result { display: block; margin: 120px 0 0 16px; }
   </style>
 </head>
@@ -42,6 +42,7 @@
     (function () {
       var result = document.getElementById('result');
       var started = Date.now();
+      var popupReadyAt = 0;
       function popupVisible() {
         var frame = document.querySelector('iframe[src*="bframe"]');
         var holder = frame && frame.parentElement && frame.parentElement.parentElement;
@@ -65,8 +66,11 @@
             return;
           }
           if (reload && state.worker > 0 && popupVisible()) {
-            report('READY: RECAPTCHA CHALLENGE PASS');
-            return;
+            if (!popupReadyAt) popupReadyAt = Date.now();
+            if (Date.now() - popupReadyAt >= 250) {
+              report('READY: RECAPTCHA CHALLENGE PASS');
+              return;
+            }
           }
           if (!reload && state.bundle >= 4 && document.querySelector('iframe[src*="anchor"]')) {
             report('READY: RECAPTCHA CHECKBOX READY');

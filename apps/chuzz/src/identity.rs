@@ -49,18 +49,159 @@ impl Identity {
 
     /// The `User-Agent` this identity sends.
     pub fn user_agent(self) -> String {
+        let os_token = host_ua_os_token();
         match self {
             Self::Chuzz => format!(
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
+                "Mozilla/5.0 ({os_token}) AppleWebKit/537.36 \
                  (KHTML, like Gecko) Chuzz/{} Safari/537.36",
                 env!("CARGO_PKG_VERSION")
             ),
             Self::Chrome => format!(
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
+                "Mozilla/5.0 ({os_token}) AppleWebKit/537.36 \
                  (KHTML, like Gecko) Chrome/{CHROME_VERSION} Safari/537.36"
             ),
         }
     }
+}
+
+const fn host_ua_os_token() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Macintosh; Intel Mac OS X 10_15_7"
+    } else if cfg!(target_os = "windows") {
+        "Windows NT 10.0; Win64; x64"
+    } else {
+        "X11; Linux x86_64"
+    }
+}
+
+/// Coherent JavaScript `Navigator` and UA Client Hints metadata derived from
+/// the active wire `User-Agent` and `Accept-Language` configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NavigatorProfile {
+    pub user_agent: String,
+    pub app_version: String,
+    pub vendor: &'static str,
+    pub platform: &'static str,
+    pub ua_platform: &'static str,
+    pub platform_version: &'static str,
+    pub architecture: &'static str,
+    pub bitness: &'static str,
+    pub language: String,
+    pub languages: Vec<String>,
+    pub hardware_concurrency: usize,
+    pub brands: Vec<(String, String)>,
+    pub full_version_list: Vec<(String, String)>,
+    pub ua_full_version: String,
+}
+
+impl NavigatorProfile {
+    pub fn from_user_agent(user_agent: &str) -> Self {
+        let app_version = user_agent
+            .strip_prefix("Mozilla/")
+            .unwrap_or(user_agent)
+            .to_owned();
+        let (platform, ua_platform, platform_version) = infer_platform_tokens(user_agent);
+        let architecture = if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
+            "arm"
+        } else {
+            "x86"
+        };
+        let bitness = if cfg!(target_pointer_width = "32") {
+            "32"
+        } else {
+            "64"
+        };
+        let preferred = crate::languages::preferred_languages();
+        let languages: Vec<String> = if preferred.is_empty() {
+            vec![String::from("en-US"), String::from("en")]
+        } else {
+            preferred.to_vec()
+        };
+        let language = languages
+            .first()
+            .cloned()
+            .unwrap_or_else(|| String::from("en-US"));
+        let hardware_concurrency =
+            std::thread::available_parallelism().map_or(1, |count| count.get());
+
+        let (vendor, brands, full_version_list, ua_full_version) =
+            if let Some((major, full)) = product_version(user_agent, "Chrome/") {
+                (
+                    "Google Inc.",
+                    vec![
+                        (String::from("Chromium"), major.to_owned()),
+                        (String::from("Not-A.Brand"), String::from("99")),
+                    ],
+                    vec![
+                        (String::from("Chromium"), full.to_owned()),
+                        (String::from("Not-A.Brand"), String::from("99.0.0.0")),
+                    ],
+                    full.to_owned(),
+                )
+            } else if let Some((major, full)) = product_version(user_agent, "Chuzz/") {
+                (
+                    "",
+                    vec![
+                        (String::from("Chuzz"), major.to_owned()),
+                        (String::from("Not-A.Brand"), String::from("99")),
+                    ],
+                    vec![
+                        (String::from("Chuzz"), full.to_owned()),
+                        (String::from("Not-A.Brand"), String::from("99.0.0.0")),
+                    ],
+                    full.to_owned(),
+                )
+            } else {
+                let version = env!("CARGO_PKG_VERSION");
+                let major = version.split('.').next().unwrap_or("0");
+                (
+                    "",
+                    vec![(String::from("Not-A.Brand"), String::from("99"))],
+                    vec![(String::from("Not-A.Brand"), String::from("99.0.0.0"))],
+                    major.to_owned(),
+                )
+            };
+
+        Self {
+            user_agent: user_agent.to_owned(),
+            app_version,
+            vendor,
+            platform,
+            ua_platform,
+            platform_version,
+            architecture,
+            bitness,
+            language,
+            languages,
+            hardware_concurrency,
+            brands,
+            full_version_list,
+            ua_full_version,
+        }
+    }
+}
+
+fn infer_platform_tokens(user_agent: &str) -> (&'static str, &'static str, &'static str) {
+    if user_agent.contains("Windows") {
+        ("Win32", "Windows", "15.0.0")
+    } else if user_agent.contains("Macintosh") || user_agent.contains("Mac OS X") {
+        ("MacIntel", "macOS", "15.0.0")
+    } else if user_agent.contains("Linux") || user_agent.contains("X11") {
+        ("Linux x86_64", "Linux", "6.8.0")
+    } else if cfg!(target_os = "macos") {
+        ("MacIntel", "macOS", "15.0.0")
+    } else if cfg!(target_os = "windows") {
+        ("Win32", "Windows", "15.0.0")
+    } else {
+        ("Linux x86_64", "Linux", "6.8.0")
+    }
+}
+
+fn product_version<'a>(user_agent: &'a str, prefix: &str) -> Option<(&'a str, &'a str)> {
+    let tail = user_agent.split(prefix).nth(1)?;
+    let full = tail.split_whitespace().next()?;
+    let major = full.split('.').next()?;
+    (!major.is_empty() && major.bytes().all(|byte| byte.is_ascii_digit())).then_some((major, full))
 }
 
 impl fmt::Display for Identity {
@@ -118,9 +259,7 @@ pub enum RequestKind<'a> {
 
 /// The Chrome major version a `User-Agent` claims, when it claims one.
 fn chrome_major(user_agent: &str) -> Option<&str> {
-    let version = user_agent.split("Chrome/").nth(1)?;
-    let major = version.split('.').next()?;
-    (!major.is_empty() && major.bytes().all(|byte| byte.is_ascii_digit())).then_some(major)
+    product_version(user_agent, "Chrome/").map(|(major, _)| major)
 }
 
 /// `same-origin`, `same-site` or `cross-site`, by registrable domain.
@@ -164,6 +303,7 @@ pub fn stamp_request_headers(
     if !secure {
         return;
     }
+    let (_, ua_platform, _) = infer_platform_tokens(user_agent);
     let mut set = |name: &'static str, value: String| {
         if let Ok(value) = HeaderValue::from_str(&value) {
             headers
@@ -176,7 +316,7 @@ pub fn stamp_request_headers(
         format!("\"Chromium\";v=\"{major}\", \"Not-A.Brand\";v=\"99\""),
     );
     set("sec-ch-ua-mobile", "?0".to_owned());
-    set("sec-ch-ua-platform", "\"macOS\"".to_owned());
+    set("sec-ch-ua-platform", format!("\"{ua_platform}\""));
     match kind {
         RequestKind::Navigate { initiator } => {
             set(

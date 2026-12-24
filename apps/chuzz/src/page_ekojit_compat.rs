@@ -493,7 +493,7 @@ const COMPAT: &str = r#"(function (g) {
       UIEvent: /^(?:load|unload|abort|error|select|resize|scroll|focus|blur|focusin|focusout|click|dblclick|auxclick|contextmenu|mouse\w+|pointer\w+|wheel|key\w+|beforeinput|input|composition\w+|touch\w+|drag\w*|drop)$/,
       FocusEvent: /^(?:focus|blur|focusin|focusout)$/,
       MouseEvent: /^(?:click|dblclick|auxclick|contextmenu|mouse\w+|pointer\w+|wheel|drag\w*|drop)$/,
-      PointerEvent: /^pointer\w+$/,
+      PointerEvent: /^(?:pointer\w+|click|auxclick|contextmenu)$/,
       WheelEvent: /^wheel$/,
       DragEvent: /^(?:drag\w*|drop)$/,
       KeyboardEvent: /^key(?:down|up|press)$/,
@@ -511,6 +511,11 @@ const COMPAT: &str = r#"(function (g) {
       TransitionEvent: /^transition\w+$/
     };
     var NativeEvent = g.Event;
+    if (NativeEvent.prototype && typeof NativeEvent.prototype.initEvent !== 'function') {
+      NativeEvent.prototype.initEvent = function (type, bubbles, cancelable) {
+        return this.initEvent(type, bubbles, cancelable);
+      };
+    }
     Object.keys(eventFamilies).forEach(function (name) {
       if (typeof g[name] !== 'undefined') { return; }
       var family = eventFamilies[name];
@@ -529,8 +534,29 @@ const COMPAT: &str = r#"(function (g) {
         return new NativeEvent(type, init);
       };
       Object.defineProperty(Interface, 'name', { value: name });
-      Interface.prototype = Object.create(NativeEvent.prototype || Object.prototype, { constructor: { value: Interface, configurable: true, writable: true } });
+      var parentProto = (name === 'MouseEvent' && g.UIEvent && g.UIEvent.prototype)
+        || ((name === 'PointerEvent' || name === 'WheelEvent' || name === 'DragEvent') && g.MouseEvent && g.MouseEvent.prototype)
+        || (isUiFamily && name !== 'UIEvent' && g.UIEvent && g.UIEvent.prototype)
+        || NativeEvent.prototype
+        || Object.prototype;
+      Interface.prototype = Object.create(parentProto, { constructor: { value: Interface, configurable: true, writable: true } });
+      if (name === 'UIEvent') {
+        Interface.prototype.initUIEvent = function (type, bubbles, cancelable, view, detail) {
+          return this.initUIEvent(type, bubbles, cancelable, view, detail);
+        };
+      }
+      if (name === 'MouseEvent') {
+        Interface.prototype.initMouseEvent = function (type, bubbles, cancelable, view, detail, screenX, screenY, clientX, clientY, ctrlKey, altKey, shiftKey, metaKey, button, relatedTarget) {
+          return this.initMouseEvent(type, bubbles, cancelable, view, detail, screenX, screenY, clientX, clientY, ctrlKey, altKey, shiftKey, metaKey, button, relatedTarget);
+        };
+        Interface.prototype.getModifierState = function (key) {
+          return this.getModifierState(key);
+        };
+      }
       if (name === 'KeyboardEvent') {
+        Interface.prototype.getModifierState = function (key) {
+          return this.getModifierState(key);
+        };
         [['DOM_KEY_LOCATION_STANDARD', 0], ['DOM_KEY_LOCATION_LEFT', 1], ['DOM_KEY_LOCATION_RIGHT', 2], ['DOM_KEY_LOCATION_NUMPAD', 3]].forEach(function (c) {
           Object.defineProperty(Interface, c[0], { value: c[1], enumerable: true });
           Object.defineProperty(Interface.prototype, c[0], { value: c[1], enumerable: true });
