@@ -53,6 +53,7 @@ export function createIzumoApi(): BrowserApi {
     goForward: (id) => izumo.invoke<void>("go_forward", { id }),
     reload: (id) => izumo.invoke<void>("reload", { id }),
     stop: (id) => izumo.invoke<void>("stop", { id }),
+    selectAddressAll: () => izumo.invoke<void>("select_address_all"),
 
     panelState: () => izumo.invoke<PanelState>("panel_state"),
     setPanelCollapsed: (collapsed) => izumo.invoke<void>("set_panel_collapsed", { collapsed }),
