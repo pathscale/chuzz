@@ -1259,13 +1259,55 @@ fn earliest_timer_deadline_ns(document: &mut PageDocument) -> Option<u64> {
     earliest
 }
 
-fn settle_immediate(
+fn resolve_document(
     document: &mut PageDocument,
     clock: &std::time::Instant,
-    deadline: std::time::Duration,
-) -> bool {
+    span_name: &'static str,
+    profile_name: &'static str,
+) {
+    let _span = SchedulerSpan::new(span_name, 0);
+    let _resolve = supervisor::operation(supervisor::Operation::Resolve);
+    let _profile = profile::scope(Kind::Layout, profile_name);
+    document.inner_mut().resolve(clock.elapsed().as_secs_f64());
+}
+
+fn ensure_resolved(
+    document: &mut PageDocument,
+    clock: &std::time::Instant,
+    needs_resolve: &mut bool,
+) {
+    if *needs_resolve {
+        resolve_document(document, clock, "resolve.settle", "rust.resolve.settle");
+        *needs_resolve = false;
+    }
+}
+
+fn script_reads_layout(script: &str) -> bool {
+    const LAYOUT_APIS: [&str; 18] = [
+        "getBoundingClientRect",
+        "getClientRects",
+        "getComputedStyle",
+        "offsetWidth",
+        "offsetHeight",
+        "offsetTop",
+        "offsetLeft",
+        "offsetParent",
+        "clientWidth",
+        "clientHeight",
+        "clientTop",
+        "clientLeft",
+        "scrollWidth",
+        "scrollHeight",
+        "scrollTop",
+        "scrollLeft",
+        "elementFromPoint",
+        "elementsFromPoint",
+    ];
+    LAYOUT_APIS.iter().any(|api| script.contains(api))
+}
+
+fn settle_scripts_immediate(document: &mut PageDocument, deadline: std::time::Duration) {
     let _profile = profile::scope(Kind::Frame, "rust.headless.settle");
-    let before = document.inner().paint_damage().generation;
     let started = std::time::Instant::now();
     let mut iterations = 0_u32;
     loop {
@@ -1290,7 +1332,7 @@ fn settle_immediate(
         };
         iterations = iterations.saturating_add(1);
         // A yielded promise slice is progress, not a failure to settle:
-        // resolve the partial DOM and answer this request before the next one.
+        // answer this request before the next one.
         if any_pending_jobs(document) {
             break;
         }
@@ -1301,12 +1343,6 @@ fn settle_immediate(
             break;
         }
     }
-    {
-        let _span = SchedulerSpan::new("resolve.settle", 0);
-        let _resolve = supervisor::operation(supervisor::Operation::Resolve);
-        let _profile = profile::scope(Kind::Layout, "rust.resolve.settle");
-        document.inner_mut().resolve(clock.elapsed().as_secs_f64());
-    }
     if started.elapsed() >= deadline {
         verbose(&format!(
             "settle took {}ms against a {}ms budget",
@@ -1314,6 +1350,16 @@ fn settle_immediate(
             deadline.as_millis()
         ));
     }
+}
+
+fn settle_immediate(
+    document: &mut PageDocument,
+    clock: &std::time::Instant,
+    deadline: std::time::Duration,
+) -> bool {
+    let before = document.inner().paint_damage().generation;
+    settle_scripts_immediate(document, deadline);
+    resolve_document(document, clock, "resolve.settle", "rust.resolve.settle");
     document.inner().paint_damage().generation != before
 }
 
@@ -1357,9 +1403,22 @@ fn headless_revisions(rendered: u64, page: &PageDocument) -> RevisionSet {
 /// as it was left running.
 ///
 /// Returns whether the page painted.
-fn tick_document(document: &mut PageDocument, clock: &std::time::Instant) -> bool {
+fn tick_document(
+    document: &mut PageDocument,
+    clock: &std::time::Instant,
+    needs_resolve: &mut bool,
+) -> bool {
     let _profile = profile::scope(Kind::Frame, "rust.headless.tick");
     let before = document.inner().paint_damage().generation;
+    // Resolve an unlaid-out document before firing timers so callbacks reading
+    // layout geometry (e.g. getBoundingClientRect) never see 0x0 boxes.
+    let did_initial_resolve = if *needs_resolve {
+        resolve_document(document, clock, "resolve.tick", "rust.resolve.tick");
+        *needs_resolve = false;
+        true
+    } else {
+        false
+    };
     // One due timer or one continuing checkpoint per poll. Return to the
     // request receiver before another timer starts. The supervisor remains
     // the native hang guard for a runaway runtime call.
@@ -1376,11 +1435,8 @@ fn tick_document(document: &mut PageDocument, clock: &std::time::Instant) -> boo
     };
     let poll_elapsed = poll_started.elapsed();
     let resolve_started = std::time::Instant::now();
-    {
-        let _span = SchedulerSpan::new("resolve.tick", 0);
-        let _resolve = supervisor::operation(supervisor::Operation::Resolve);
-        let _profile = profile::scope(Kind::Layout, "rust.resolve.tick");
-        document.inner_mut().resolve(clock.elapsed().as_secs_f64());
+    if progressed || !did_initial_resolve {
+        resolve_document(document, clock, "resolve.tick", "rust.resolve.tick");
     }
     let resolve_elapsed = resolve_started.elapsed();
     let painted = document.inner().paint_damage().generation != before;
@@ -2088,10 +2144,11 @@ fn serve_page(
             inner.set_paint_damage_tracking(true);
             inner.set_shell_provider(Arc::clone(&clipboard) as _);
         }
-        // Settle the live document before publishing it. Later host ticks
-        // resume any work that remains after this checkpoint.
+        // Drain immediate script work before publishing the document. Initial
+        // style/layout resolution (and any deferred system-font enumeration)
+        // runs on demand before the first layout-reading request or timer tick.
         let settle_started = std::time::Instant::now();
-        settle_immediate(&mut document, &animation_clock, settle_deadline);
+        settle_scripts_immediate(&mut document, settle_deadline);
         if trace_enabled() {
             verbose(&format!(
                 "initial document settle took {}ms",
@@ -2149,7 +2206,7 @@ fn serve_page(
             })?
             .into_page_document()
             .ok_or("this build cannot run scripts, so it cannot host a page worth inspecting")?;
-            settle_immediate(&mut document, &animation_clock, settle_deadline);
+            settle_scripts_immediate(&mut document, settle_deadline);
             document
         }
         Err(error) => return Err(error),
@@ -2191,10 +2248,11 @@ fn serve_page(
 
     supervisor::ready(document.inner().url());
     let render_events = supervisor::events();
-    // `load` already settled and resolved the initial document. Only run an
-    // extra startup tick if `CHUZZ_DEBUG_EVAL` mutated the page; pending jobs
-    // and due timers are picked up immediately by the main loop below.
-    if !debug_eval_ran || tick_document(&mut document, &animation_clock) {
+    let mut needs_resolve = true;
+    // `load` already drained immediate script work. Initial style/layout
+    // resolution is deferred until a layout-reading request or timer tick,
+    // unless `CHUZZ_DEBUG_EVAL` mutated the page before ready.
+    if !debug_eval_ran || tick_document(&mut document, &animation_clock, &mut needs_resolve) {
         let _ = render_events.set_now(DebugEvent::PaintCommitted { revision: 0 });
     }
 
@@ -2248,12 +2306,12 @@ fn serve_page(
             Ok(pair) => pair,
             Err(page_control::RecvTimeoutError::Timeout) => {
                 let turn_started = Instant::now();
-                if tick_document(&mut document, &animation_clock) {
+                if tick_document(&mut document, &animation_clock, &mut needs_resolve) {
                     commit_render(&render_events, &mut render_revision);
                 }
                 last_tick = std::time::Instant::now();
-                if let Some(destination) = navigation.take()
-                    && let Err(error) = follow_navigation(
+                if let Some(destination) = navigation.take() {
+                    match follow_navigation(
                         destination,
                         &mut document,
                         &mut origin,
@@ -2261,9 +2319,10 @@ fn serve_page(
                         &load,
                         (&render_events, &mut render_revision),
                         false,
-                    )
-                {
-                    trace(&format!("the navigation failed, staying put: {error}"));
+                    ) {
+                        Ok(()) => needs_resolve = true,
+                        Err(error) => trace(&format!("the navigation failed, staying put: {error}")),
+                    }
                 }
                 request_rx.record_page_turn(turn_started.elapsed());
                 continue;
@@ -2415,6 +2474,7 @@ fn serve_page(
                 ControlBridgeRequest::Agent(request) => match request {
                     AgentControlRequest::Inspect { root, max_depth } => {
                         let _profile = profile::scope(Kind::Frame, "rust.control.inspect");
+                        ensure_resolved(&mut document, &animation_clock, &mut needs_resolve);
                         revision += 1;
                         let depth = if policy.bot_child {
                             let limit = if lookup_bridge {
@@ -2438,6 +2498,7 @@ fn serve_page(
                     }
                     AgentControlRequest::Act(action) => {
                         let _action = supervisor::operation(supervisor::Operation::Action);
+                        ensure_resolved(&mut document, &animation_clock, &mut needs_resolve);
                         if let Some(at) = scheduler_now() {
                             scheduler_event("control.action_dispatch", reply.trace_id(), at, None);
                         }
@@ -2448,12 +2509,15 @@ fn serve_page(
                             action,
                             lookup_click,
                         ) {
-                            Ok(()) => settle_response(
-                                &mut document,
-                                &animation_clock,
-                                settle_deadline,
-                                &mut painted,
-                            ),
+                            Ok(()) => {
+                                needs_resolve = false;
+                                settle_response(
+                                    &mut document,
+                                    &animation_clock,
+                                    settle_deadline,
+                                    &mut painted,
+                                )
+                            }
                             Err(error) => DebugResponse::Error(error),
                         }
                     }
@@ -2471,7 +2535,10 @@ fn serve_page(
                                 (&render_events, &mut render_revision),
                                 true,
                             ) {
-                                Ok(()) => DebugResponse::Ack,
+                                Ok(()) => {
+                                    needs_resolve = true;
+                                    DebugResponse::Ack
+                                }
                                 Err(message) => DebugResponse::Error(DebugError {
                                     code: "navigationFailed".into(),
                                     message,
@@ -2486,6 +2553,7 @@ fn serve_page(
                         }
                     }
                     AgentControlRequest::Condense { level, options } => {
+                        ensure_resolved(&mut document, &animation_clock, &mut needs_resolve);
                         condense_response(&policy, level, options, || {
                             revision += 1;
                             let response = inspect_document(&mut document, None, 0, revision);
@@ -2527,6 +2595,7 @@ fn serve_page(
                             message: "capture scale must be finite and between 0.25 and 8".into(),
                         })
                     } else {
+                        ensure_resolved(&mut document, &animation_clock, &mut needs_resolve);
                         match capture.capture(&mut document, request) {
                             Ok(captured) => DebugResponse::Captured(captured),
                             Err(error) => DebugResponse::Error(error),
@@ -2537,6 +2606,7 @@ fn serve_page(
                     if !policy.bot_child =>
                 {
                     let _profile = profile::scope(Kind::Frame, "rust.control.snapshot");
+                    ensure_resolved(&mut document, &animation_clock, &mut needs_resolve);
                     revision += 1;
                     let status_only = !request.include_dom;
                     match snapshot_document(&mut document, request, revision) {
@@ -2594,6 +2664,9 @@ fn serve_page(
                 ControlBridgeRequest::Diagnostics(DiagnosticsRequest::Evaluate { script })
                     if !policy.bot_child =>
                 {
+                    if needs_resolve && script_reads_layout(&script) {
+                        ensure_resolved(&mut document, &animation_clock, &mut needs_resolve);
+                    }
                     painted = true;
                     match evaluate_headless_script(&mut document, &script) {
                         Ok(value) => DebugResponse::Evaluated(value),
@@ -2606,6 +2679,7 @@ fn serve_page(
                 ControlBridgeRequest::Diagnostics(DiagnosticsRequest::Metrics)
                     if !policy.bot_child =>
                 {
+                    ensure_resolved(&mut document, &animation_clock, &mut needs_resolve);
                     if native_profile || native_dispatch_counts {
                         trace_native_phase_profile(&document);
                     }
@@ -2625,8 +2699,10 @@ fn serve_page(
                     // page that reschedules forever still gets an answer.
                     let deadline = std::time::Instant::now() + IDLE_WAIT_LIMIT;
                     while any_pending_jobs(&mut document) && std::time::Instant::now() < deadline {
-                        painted |= tick_document(&mut document, &animation_clock);
+                        painted |=
+                            tick_document(&mut document, &animation_clock, &mut needs_resolve);
                     }
+                    ensure_resolved(&mut document, &animation_clock, &mut needs_resolve);
                     last_tick = std::time::Instant::now();
                     DebugResponse::Idle(headless_revisions(render_revision, &document))
                 }
@@ -2709,7 +2785,7 @@ fn serve_page(
                 Err(page_control::TryRecvError::Empty) => {}
                 Err(page_control::TryRecvError::Disconnected) => break,
             }
-            if tick_document(&mut document, &animation_clock) {
+            if tick_document(&mut document, &animation_clock, &mut needs_resolve) {
                 commit_render(&render_events, &mut render_revision);
             }
             last_tick += IDLE_TICK;
@@ -2751,7 +2827,7 @@ fn serve_page(
                 (&render_events, &mut render_revision),
                 false,
             ) {
-                Ok(()) => {}
+                Ok(()) => needs_resolve = true,
                 Err(error) => trace(&format!("the navigation failed, staying put: {error}")),
             }
         }

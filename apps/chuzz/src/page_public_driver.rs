@@ -204,7 +204,7 @@ struct PublicPageBridge {
     workers: BTreeMap<u64, PageWorker>,
     next_worker_id: u64,
     #[cfg(feature = "boa")]
-    boa: Rc<RefCell<BoaEvaluator>>,
+    boa: Rc<RefCell<Option<BoaEvaluator>>>,
 }
 
 fn host_error_to_guest(error: HostError) -> GuestError {
@@ -503,7 +503,12 @@ impl RuntimeBridge for PublicPageBridge {
                 .first()
                 .map(GuestValue::text)
                 .ok_or_else(|| GuestError::type_error("__chuzzBoaEval expects a source string"))?;
-            return self.boa.borrow_mut().eval_guest_value(&source).map(Some);
+            return self
+                .boa
+                .borrow_mut()
+                .get_or_insert_with(BoaEvaluator::new)
+                .eval_guest_value(&source)
+                .map(Some);
         }
 
         if name == "__chuzzChannelsRegisterPump" {
@@ -860,17 +865,245 @@ impl blitz_script::ScriptFetcher for PageScriptFetcher {
     }
 }
 
+enum PublicDocument {
+    Script(PublicScriptDocument),
+    #[cfg(feature = "v8")]
+    Plain(blitz_html::HtmlDocument),
+}
+
+impl PublicDocument {
+    fn inner(&self) -> DocGuard<'_> {
+        match self {
+            Self::Script(doc) => doc.inner(),
+            #[cfg(feature = "v8")]
+            Self::Plain(doc) => doc.inner(),
+        }
+    }
+
+    fn inner_mut(&mut self) -> DocGuardMut<'_> {
+        match self {
+            Self::Script(doc) => doc.inner_mut(),
+            #[cfg(feature = "v8")]
+            Self::Plain(doc) => doc.inner_mut(),
+        }
+    }
+
+    fn execute_scripts(&mut self) -> Result<(), String> {
+        match self {
+            Self::Script(doc) => ScriptDocumentBackend::execute_scripts(doc),
+            #[cfg(feature = "v8")]
+            Self::Plain(_) => Err(String::from("script document unavailable")),
+        }
+    }
+
+    fn eval(&mut self, source: &str) -> Result<(), String> {
+        match self {
+            Self::Script(doc) => doc.eval(source),
+            #[cfg(feature = "v8")]
+            Self::Plain(_) => Err(String::from("script document unavailable")),
+        }
+    }
+
+    fn eval_named(&mut self, source: &str, name: &str) -> Result<(), String> {
+        match self {
+            Self::Script(doc) => doc.eval_named(source, name),
+            #[cfg(feature = "v8")]
+            Self::Plain(_) => Err(String::from("script document unavailable")),
+        }
+    }
+
+    fn eval_json(&mut self, source: &str) -> Result<serde_json::Value, String> {
+        match self {
+            Self::Script(doc) => doc.eval_json(source),
+            #[cfg(feature = "v8")]
+            Self::Plain(_) => Err(String::from("script document unavailable")),
+        }
+    }
+
+    fn dispatch_node_event(&mut self, node: NodeId, name: &str) -> Result<bool, String> {
+        match self {
+            Self::Script(doc) => doc.dispatch_node_event(node, name),
+            #[cfg(feature = "v8")]
+            Self::Plain(_) => Err(String::from("script document unavailable")),
+        }
+    }
+
+    fn dispatch_dom_event(&mut self, event: DomEvent) -> Result<(), String> {
+        match self {
+            Self::Script(doc) => doc.dispatch_dom_event(event),
+            #[cfg(feature = "v8")]
+            Self::Plain(_) => Ok(()),
+        }
+    }
+
+    fn handle_pointer_move_to_node(
+        &mut self,
+        event: BlitzPointerEvent,
+        node: NodeId,
+    ) -> Result<(), String> {
+        match self {
+            Self::Script(doc) => doc.handle_pointer_move_to_node(event, node),
+            #[cfg(feature = "v8")]
+            Self::Plain(_) => Ok(()),
+        }
+    }
+
+    fn handle_ui_event_to_node(&mut self, event: UiEvent, node: NodeId) -> Result<(), String> {
+        match self {
+            Self::Script(doc) => doc.handle_ui_event_to_node(event, node),
+            #[cfg(feature = "v8")]
+            Self::Plain(_) => Ok(()),
+        }
+    }
+
+    #[cfg(feature = "gui")]
+    fn set_ipc_handler(&mut self, handler: Box<dyn Fn(String)>) -> Result<bool, String> {
+        match self {
+            Self::Script(doc) => doc.set_ipc_handler(handler).map(|()| true),
+            #[cfg(feature = "v8")]
+            Self::Plain(_) => Ok(false),
+        }
+    }
+
+    #[cfg(feature = "gui")]
+    fn add_poll_hook(&mut self, hook: blitz_script::DocumentPollHook) -> Result<(), String> {
+        match self {
+            Self::Script(doc) => doc.add_poll_hook(hook),
+            #[cfg(feature = "v8")]
+            Self::Plain(_) => Ok(()),
+        }
+    }
+
+    fn has_pending_jobs(&self) -> bool {
+        match self {
+            Self::Script(doc) => doc.has_pending_jobs(),
+            #[cfg(feature = "v8")]
+            Self::Plain(_) => false,
+        }
+    }
+
+    fn pending_task_count(&self) -> u64 {
+        match self {
+            Self::Script(doc) => doc.pending_task_count(),
+            #[cfg(feature = "v8")]
+            Self::Plain(_) => 0,
+        }
+    }
+
+    fn take_last_error(&mut self) -> Option<String> {
+        match self {
+            Self::Script(doc) => doc.take_last_error(),
+            #[cfg(feature = "v8")]
+            Self::Plain(_) => None,
+        }
+    }
+
+    fn diagnostic_batch(
+        &self,
+        console_after: u64,
+        errors_after: u64,
+        limit: usize,
+    ) -> Result<DiagnosticBatch, String> {
+        match self {
+            Self::Script(doc) => doc.diagnostic_batch(console_after, errors_after, limit),
+            #[cfg(feature = "v8")]
+            Self::Plain(_) => Ok(DiagnosticBatch {
+                console: DiagnosticStreamBatch {
+                    entries: Vec::new(),
+                    lost: 0,
+                    next_sequence: console_after,
+                },
+                errors: DiagnosticStreamBatch {
+                    entries: Vec::new(),
+                    lost: 0,
+                    next_sequence: errors_after,
+                },
+            }),
+        }
+    }
+
+    fn poll(&mut self, context: Option<Context>) -> bool {
+        match self {
+            Self::Script(doc) => doc.poll(context),
+            #[cfg(feature = "v8")]
+            Self::Plain(doc) => {
+                doc.inner_mut().handle_messages();
+                false
+            }
+        }
+    }
+
+    fn poll_for_settle(&mut self, context: Option<Context>, run_timers: bool) -> bool {
+        match self {
+            Self::Script(doc) => doc.poll_for_settle(context, run_timers),
+            #[cfg(feature = "v8")]
+            Self::Plain(doc) => {
+                doc.inner_mut().handle_messages();
+                false
+            }
+        }
+    }
+
+    fn prepare_teardown(&mut self) {
+        match self {
+            Self::Script(doc) => doc.prepare_teardown(),
+            #[cfg(feature = "v8")]
+            Self::Plain(doc) => doc.prepare_teardown(),
+        }
+    }
+
+    fn dispose(self) -> Arc<blitz_dom::release::Teardown> {
+        match self {
+            Self::Script(doc) => Box::new(doc).dispose(),
+            #[cfg(feature = "v8")]
+            Self::Plain(doc) => Box::new(doc).dispose(),
+        }
+    }
+
+    fn set_page_visible(&mut self, visible: bool) {
+        match self {
+            Self::Script(doc) => doc.set_page_visible(visible),
+            #[cfg(feature = "v8")]
+            Self::Plain(doc) => doc.set_page_visible(visible),
+        }
+    }
+
+    fn freeze(&mut self) {
+        match self {
+            Self::Script(doc) => doc.freeze(),
+            #[cfg(feature = "v8")]
+            Self::Plain(doc) => doc.freeze(),
+        }
+    }
+
+    fn finish_restore(&mut self) {
+        match self {
+            Self::Script(doc) => doc.finish_restore(),
+            #[cfg(feature = "v8")]
+            Self::Plain(doc) => doc.finish_restore(),
+        }
+    }
+
+    fn resume(&mut self) {
+        match self {
+            Self::Script(doc) => doc.resume(),
+            #[cfg(feature = "v8")]
+            Self::Plain(doc) => doc.resume(),
+        }
+    }
+}
+
 /// Public page runtime driver backed by `ps-blitz-script::native::Guest` and
-/// optional `ps-boa-engine`.
+/// optional `ps-boa-engine`, or a direct V8 comparison realm.
 pub(super) struct PagePublicDriver {
     #[cfg(feature = "v8")]
     v8: Option<crate::page_v8::Realm>,
-    document: PublicScriptDocument,
+    document: PublicDocument,
     host: Rc<RefCell<ChuzzPageRuntimeHost>>,
     pending_frames: Rc<RefCell<Vec<HostFrame>>>,
     frame_revision: u64,
     #[cfg(feature = "boa")]
-    boa: Rc<RefCell<BoaEvaluator>>,
+    boa: Rc<RefCell<Option<BoaEvaluator>>>,
     #[cfg(feature = "gui")]
     deferred_scripts: Vec<(Arc<str>, Arc<str>)>,
     was_discarded: bool,
@@ -887,18 +1120,45 @@ pub(super) fn default_page_runtime_factory(
 ) -> Result<Box<dyn PageRuntimeDriver>, String> {
     Ok(Box::new(build_driver(html, config, host)?))
 }
+
 #[cfg(feature = "v8")]
 pub(super) fn v8_factory(
     html: Arc<str>,
-    config: DocumentConfig,
-    host: ChuzzPageRuntimeHost,
+    mut config: DocumentConfig,
+    mut host: ChuzzPageRuntimeHost,
 ) -> Result<Box<dyn PageRuntimeDriver>, String> {
-    let mut driver = build_driver(html, config, host)?;
-    driver.v8 = Some(crate::page_v8::Realm::new(
-        &mut driver.document.inner_mut(),
-    )?);
-    Ok(Box::new(driver))
+    if config.net_provider.is_none() {
+        config.net_provider =
+            Some(Arc::clone(host.net_provider().map_err(|error| error.to_string())?) as _);
+    }
+    let pending_frames = Rc::new(RefCell::new(Vec::new()));
+    let frame_queue = Rc::clone(&pending_frames);
+    host.set_frame_sink(move |frame| {
+        frame_queue.borrow_mut().push(frame);
+        Ok(())
+    })
+    .map_err(|error| format!("could not install native page frame sink: {error}"))?;
+    let host = Rc::new(RefCell::new(host));
+    let mut html_doc = blitz_html::HtmlDocument::from_html(&html, config);
+    let v8 = crate::page_v8::Realm::new(&mut html_doc.inner_mut())?;
+    Ok(Box::new(PagePublicDriver {
+        v8: Some(v8),
+        document: PublicDocument::Plain(html_doc),
+        host,
+        pending_frames,
+        frame_revision: 0,
+        #[cfg(feature = "boa")]
+        boa: Rc::new(RefCell::new(None)),
+        #[cfg(feature = "gui")]
+        deferred_scripts: Vec::new(),
+        was_discarded: false,
+        terminated: None,
+        host_errors: Vec::new(),
+        next_error_seq: 1,
+    }))
 }
+
+#[cfg_attr(feature = "ekojit", allow(dead_code))]
 fn build_driver(
     html: Arc<str>,
     mut config: DocumentConfig,
@@ -918,7 +1178,7 @@ fn build_driver(
     .map_err(|error| format!("could not install native page frame sink: {error}"))?;
     let host = Rc::new(RefCell::new(host));
     #[cfg(feature = "boa")]
-    let boa = Rc::new(RefCell::new(BoaEvaluator::new()));
+    let boa = Rc::new(RefCell::new(None));
     let bridge = PublicPageBridge {
         host: Rc::clone(&host),
         timers: BTreeMap::new(),
@@ -980,7 +1240,7 @@ fn build_driver(
     Ok(PagePublicDriver {
         #[cfg(feature = "v8")]
         v8: None,
-        document,
+        document: PublicDocument::Script(document),
         host,
         pending_frames,
         frame_revision: 0,
@@ -998,7 +1258,10 @@ fn build_driver(
 impl PagePublicDriver {
     #[cfg(all(feature = "boa", test))]
     pub(crate) fn eval_boa_json(&mut self, source: &str) -> Result<serde_json::Value, String> {
-        self.boa.borrow_mut().eval_json(source)
+        self.boa
+            .borrow_mut()
+            .get_or_insert_with(BoaEvaluator::new)
+            .eval_json(source)
     }
 
     fn record_host_error(&mut self, message: String) {
@@ -1183,7 +1446,9 @@ impl PageRuntimeDriver for PagePublicDriver {
             }
         }
 
-        let result = ScriptDocumentBackend::execute_scripts(&mut self.document)
+        let result = self
+            .document
+            .execute_scripts()
             .map_err(|error| self.inspect_execution_error(error));
         if let Some(last_error) = self.document.take_last_error() {
             self.record_host_error(last_error);
@@ -1237,6 +1502,7 @@ impl PageRuntimeDriver for PagePublicDriver {
             Err(guest_err) if guest_err.contains("SyntaxError") => self
                 .boa
                 .borrow_mut()
+                .get_or_insert_with(BoaEvaluator::new)
                 .eval_json(source)
                 .map_err(|_| guest_err),
             Err(error) => Err(self.inspect_execution_error(error)),
@@ -1368,7 +1634,11 @@ impl Document for PagePublicDriver {
             return;
         }
 
-        self.document.handle_ui_event(event);
+        match &mut self.document {
+            PublicDocument::Script(document) => document.handle_ui_event(event),
+            #[cfg(feature = "v8")]
+            PublicDocument::Plain(_) => {}
+        }
     }
 
     fn poll(&mut self, context: Option<Context>) -> bool {
@@ -1397,7 +1667,7 @@ impl Document for PagePublicDriver {
 
     fn dispose(self: Box<Self>) -> Arc<blitz_dom::release::Teardown> {
         let Self { document, .. } = *self;
-        Box::new(document).dispose()
+        document.dispose()
     }
 
     fn set_page_visible(&mut self, visible: bool) {
@@ -1541,10 +1811,15 @@ impl izumo::DocumentHost for PageDocumentHost {
 
     fn set_ipc_handler(&self, document: &mut dyn Document, handler: Box<dyn Fn(String)>) {
         if let Some(page) = page_mut(document) {
-            if let Err(error) = page.document.set_ipc_handler(handler) {
-                page.report_runtime_error(error);
-            } else if let Err(error) = page.document.eval_named(IZUMO_IPC_SHIM, "chuzz:izumo-ipc") {
-                page.report_runtime_error(error);
+            match page.document.set_ipc_handler(handler) {
+                Ok(true) => {
+                    if let Err(error) = page.document.eval_named(IZUMO_IPC_SHIM, "chuzz:izumo-ipc")
+                    {
+                        page.report_runtime_error(error);
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => page.report_runtime_error(error),
             }
         }
     }
