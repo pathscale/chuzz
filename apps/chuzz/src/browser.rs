@@ -340,6 +340,7 @@ struct BrowserInner {
     lifecycle: Mutex<VecDeque<LifecycleMessage>>,
     sleeping_budget: Arc<crate::tab_stash::SleepingBudget>,
     sleep_delay_ns: u64,
+    select_address_pending: std::sync::atomic::AtomicBool,
     app: Mutex<Option<ChuzzAppHandle>>,
 }
 
@@ -527,6 +528,7 @@ impl Browser {
             lifecycle: Mutex::new(VecDeque::new()),
             sleeping_budget: Arc::new(crate::tab_stash::SleepingBudget::default()),
             sleep_delay_ns: lifecycle::sleep_delay_ns(),
+            select_address_pending: std::sync::atomic::AtomicBool::new(false),
             app: Mutex::new(None),
         });
         let browser = Self(inner);
@@ -976,11 +978,31 @@ impl Browser {
         ui: &mut dyn blitz_dom::Document,
         pending: &mut VecDeque<PageBundle>,
     ) -> bool {
+        if self
+            .0
+            .select_address_pending
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            ui.inner_mut().select_all_focused_text_input();
+        }
         pending.extend(self.0.completed.lock().unwrap().drain(..));
+        // Prioritize the active tab so background tab loads never delay it.
+        let active_id = self.0.state.lock().unwrap().active;
+        if let Some(pos) = pending.iter().position(|b| b.tab_id == active_id)
+            && pos > 0
+            && let Some(active_bundle) = pending.remove(pos)
+        {
+            pending.push_front(active_bundle);
+        }
         let mut retained = VecDeque::new();
         let mut changed = self.poll_lifecycle(ui);
+        let mut attached_this_tick = false;
 
         while let Some(bundle) = pending.pop_front() {
+            if attached_this_tick {
+                retained.push_back(bundle);
+                continue;
+            }
             let engine = {
                 let state = self.0.state.lock().unwrap();
                 state
@@ -1313,9 +1335,14 @@ impl Browser {
             );
             self.attached_lifecycle(bundle.tab_id);
             changed = true;
+            attached_this_tick = true;
         }
 
+        let has_more = !retained.is_empty();
         *pending = retained;
+        if has_more {
+            self.wake_document();
+        }
         if changed {
             self.emit_state();
         }
@@ -1615,7 +1642,7 @@ where
 /// JSON handlers for the chrome's existing command names.
 ///
 /// Register these on the izumo builder using the same Arc passed to manage.
-pub fn commands(browser: Arc<Browser>) -> [(&'static str, izumo::CommandHandler); 22] {
+pub fn commands(browser: Arc<Browser>) -> [(&'static str, izumo::CommandHandler); 23] {
     [
         (
             "list_tabs",
@@ -1698,6 +1725,17 @@ pub fn commands(browser: Arc<Browser>) -> [(&'static str, izumo::CommandHandler)
             "stop",
             command_handler(&browser, |browser, args: TabArgs| {
                 stop(browser, args.id);
+                Ok(())
+            }),
+        ),
+        (
+            "select_address_all",
+            command_handler(&browser, |browser, _: NoArgs| {
+                browser
+                    .0
+                    .select_address_pending
+                    .store(true, std::sync::atomic::Ordering::Release);
+                browser.wake_document();
                 Ok(())
             }),
         ),
@@ -1861,7 +1899,31 @@ fn open_tab_record(
 
 fn close_tab_locked(state: &mut BrowserState, id: u64) -> bool {
     if state.tabs.len() == 1 {
-        return false;
+        let Some(tab) = state.tabs.first_mut() else {
+            return false;
+        };
+        if tab.id != id {
+            return false;
+        }
+        let blank = crate::nav::browser_request(Url::parse("about:blank").unwrap());
+        tab.script_ms = None;
+        tab.script_error = None;
+        tab.mounted_generation = 0;
+        tab.mounted = None;
+        tab.history = vec![blank];
+        tab.pending_navigation = None;
+        tab.current = 0;
+        tab.title.clear();
+        tab.loading = false;
+        tab.outcome = PageOutcome::Blank;
+        tab.consecutive_document_failures = 0;
+        tab.generation = tab
+            .generation
+            .checked_add(1)
+            .expect("document generation exhausted");
+        tab.life = TabLife::default();
+        state.active = id;
+        return true;
     }
     let Some(index) = state.tabs.iter().position(|tab| tab.id == id) else {
         return false;
@@ -1875,25 +1937,35 @@ fn close_tab_locked(state: &mut BrowserState, id: u64) -> bool {
 }
 
 pub fn close_tab(browser: Arc<Browser>, id: u64) {
-    let closed = {
+    let (closed, reset_single) = {
         let mut state = browser.0.state.lock().unwrap();
-        close_tab_locked(&mut state, id)
+        let was_single = state.tabs.len() == 1;
+        let closed = close_tab_locked(&mut state, id);
+        (closed, closed && was_single)
     };
     if closed {
         let active = browser.0.state.lock().unwrap().active;
+        if reset_single {
+            browser.schedule_current(active, false);
+        }
         let _ = select_tab(Arc::clone(&browser), active);
         browser.wake_document();
     }
 }
 
 pub fn close_active_tab(browser: Arc<Browser>) {
-    let closed = {
+    let (closed, reset_single) = {
         let mut state = browser.0.state.lock().unwrap();
         let id = state.active;
-        close_tab_locked(&mut state, id)
+        let was_single = state.tabs.len() == 1;
+        let closed = close_tab_locked(&mut state, id);
+        (closed, closed && was_single)
     };
     if closed {
         let active = browser.0.state.lock().unwrap().active;
+        if reset_single {
+            browser.schedule_current(active, false);
+        }
         let _ = select_tab(Arc::clone(&browser), active);
         browser.wake_document();
     }

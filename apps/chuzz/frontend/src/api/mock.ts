@@ -189,6 +189,8 @@ export function createMockApi(): BrowserApi {
       announce();
     },
 
+    selectAddressAll: async () => {},
+
     panelState: async () => panel,
 
     setPanelCollapsed: async (collapsed) => {

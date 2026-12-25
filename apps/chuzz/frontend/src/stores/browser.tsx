@@ -167,11 +167,9 @@ function createBrowserStore() {
       const focusAddress = () => {
         const address = document.getElementById("chuzz-address-bar");
         if (address instanceof HTMLInputElement) {
-          // Boa exposes the DOM shape before every method has an implementation.
-          // Keep this usable in browser dev builds without calling a non-callable
-          // placeholder in the native Blitz document.
           if (typeof address.focus === "function") address.focus();
           if (typeof address.select === "function") address.select();
+          void api.selectAddressAll();
         }
       };
       const cycleTab = (offset: number) => {
@@ -185,9 +183,13 @@ function createBrowserStore() {
           case "new-tab":
             void api.openTab().then(focusAddress);
             break;
-          case "close-tab":
-            void api.closeTab(state.activeTabId);
+          case "close-tab": {
+            const wasSingle = state.tabs.length <= 1;
+            void api.closeTab(state.activeTabId).then(() => {
+              if (wasSingle) focusAddress();
+            });
             break;
+          }
           case "previous-tab":
             cycleTab(-1);
             break;
