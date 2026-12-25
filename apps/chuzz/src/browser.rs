@@ -1900,7 +1900,8 @@ pub fn close_active_tab(browser: Arc<Browser>) {
 }
 
 pub fn navigate(browser: Arc<Browser>, id: u64, input: String) -> bool {
-    request_from_input(&input).is_some_and(|request| browser.navigate_request(id, request))
+    crate::nav::request_from_address_bar(&input)
+        .is_some_and(|request| browser.navigate_request(id, request))
 }
 
 pub fn go_back(browser: Arc<Browser>, id: u64) {

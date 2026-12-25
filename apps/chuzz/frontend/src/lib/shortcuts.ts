@@ -24,15 +24,8 @@ export function resolveBrowserShortcut(event: ShortcutInput): BrowserShortcut | 
   if (event.key === "F5" || event.code === "F5") return "reload";
 
   const key = event.key.toLowerCase();
-  if (
-    event.ctrlKey &&
-    !event.metaKey &&
-    !event.shiftKey &&
-    (key === "t" || event.code === "KeyT")
-  ) {
-    return "new-tab";
-  }
-  if (!event.metaKey) return undefined;
+  const primary = event.metaKey !== event.ctrlKey;
+  if (!primary) return undefined;
 
   if (event.shiftKey) {
     if (key === "{" || event.code === "BracketLeft") return "previous-tab";

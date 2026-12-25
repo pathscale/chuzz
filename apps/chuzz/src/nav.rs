@@ -50,11 +50,21 @@ pub fn request_from_input(input: &str) -> Option<Request> {
         return Some(browser_request(url));
     }
 
-    // No search fallback. Anything that is not a URL and not a hostname is a
-    // mistake, and quietly navigating somewhere unrelated hides it: that is how
-    // a wrong capture argument ended up loading a search engine instead of the
-    // local file it was given.
+    // No search fallback for strict CLI / file-path callers.
     None
+}
+
+/// Address bar input: URL, bare hostname, or else a Google search query.
+pub fn request_from_address_bar(input: &str) -> Option<Request> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(request) = request_from_input(trimmed) {
+        return Some(request);
+    }
+    let url = Url::parse_with_params("https://www.google.com/search", [("q", trimmed)]).ok()?;
+    Some(browser_request(url))
 }
 
 /// A dotted, space-free token is treated as a host rather than a query.
