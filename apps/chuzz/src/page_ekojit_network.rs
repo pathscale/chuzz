@@ -1,9 +1,10 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use blitz_script_ekojit::{EkojitDocument, PageSource};
 
-const SOURCE: &str = r#"(function (g, workerBase) {
+const SOURCE: &str = r#"(function (g) {
   'use strict';
+  var workerBase = typeof __chuzzWorkerBase === 'function' ? __chuzzWorkerBase() : null;
   function requestBase() {
     return workerBase === null ? (g.location && g.location.href || undefined) : workerBase;
   }
@@ -285,9 +286,11 @@ const SOURCE: &str = r#"(function (g, workerBase) {
       cursor += 2;
     }
   }
-  function makeResponse(reply) {
+  function makeResponse(reply, owned) {
     if (!reply || !reply.ok) throw new TypeError(reply && reply.error || 'Network request failed');
-    var data = bytesOf(reply.bytes), consumed = false, response = Object.create(Response.prototype);
+    var data = (owned && reply.bytes instanceof Uint8Array && reply.bytes.byteOffset === 0 && reply.bytes.byteLength === reply.bytes.buffer.byteLength)
+      ? reply.bytes : bytesOf(reply.bytes);
+    var consumed = false, response = Object.create(Response.prototype);
     response.ok = reply.status >= 200 && reply.status < 300;
     response.status = reply.status; response.statusText = reply.statusText || '';
     response.url = reply.responseURL || reply.url || ''; response.redirected = !!reply.redirected;
@@ -298,8 +301,8 @@ const SOURCE: &str = r#"(function (g, workerBase) {
       consumed = true; response.bodyUsed = true;
       return Promise.resolve().then(function () { return converter(data); });
     }
-    response.arrayBuffer = function () { return consume(function (source) { var copy = new Uint8Array(source.length); copy.set(source); return copy.buffer; }); };
-    response.bytes = function () { return consume(function (source) { var copy = new Uint8Array(source.length); copy.set(source); return copy; }); };
+    response.arrayBuffer = function () { return consume(function (source) { if (source.byteOffset === 0 && source.byteLength === source.buffer.byteLength) return source.buffer; var copy = new Uint8Array(source.length); copy.set(source); return copy.buffer; }); };
+    response.bytes = function () { return consume(function (source) { if (source.byteOffset === 0 && source.byteLength === source.buffer.byteLength) return source; var copy = new Uint8Array(source.length); copy.set(source); return copy; }); };
     response.text = function () { return consume(function (source) { return __chuzzDecodeUtf8(source); }); };
     response.json = function () { return response.text().then(function (text) { return JSON.parse(text); }); };
     response.blob = function () { return consume(function (source) { return new Blob([source], { type: response.headers.get('content-type') || '' }); }); };
@@ -307,7 +310,7 @@ const SOURCE: &str = r#"(function (g, workerBase) {
     response.clone = function () {
       if (consumed) throw new TypeError('body already used');
       var copy = new Uint8Array(data.length); copy.set(data);
-      return makeResponse({ ok: true, status: response.status, statusText: response.statusText, url: response.url, responseURL: response.url, redirected: response.redirected, headers: response.headers, bytes: copy });
+      return makeResponse({ ok: true, status: response.status, statusText: response.statusText, url: response.url, responseURL: response.url, redirected: response.redirected, headers: response.headers, bytes: copy }, true);
     };
     return response;
   }
@@ -347,7 +350,7 @@ const SOURCE: &str = r#"(function (g, workerBase) {
   function Request(input, init) { var record = requestRecord(input, init); this.url = record.url; this.method = record.method; this.headers = new Headers(record.headers); this.credentials = record.credentials; this.signal = init && init.signal !== undefined ? init.signal : (input && typeof input === 'object' ? input.signal : undefined); this._body = record.body; }
   function Response(body, init) {
     init = init || {}; var data = bytesOf(body), reply = { ok: true, status: init.status == null ? 200 : init.status, statusText: init.statusText || '', url: '', headers: init.headers || [], bytes: data };
-    return makeResponse(reply);
+    return makeResponse(reply, true);
   }
   Response.json = function (value, init) { init = init || {}; var headers = new Headers(init.headers); if (!headers.has('content-type')) headers.set('content-type', 'application/json'); return new Response(JSON.stringify(value), { status: init.status, statusText: init.statusText, headers: headers }); };
   Response.error = function () { var response = new Response(null, { status: 0 }); response.type = 'error'; response.ok = false; return response; };
@@ -412,7 +415,7 @@ const SOURCE: &str = r#"(function (g, workerBase) {
             if (settled) return;
             settled = true;
             cleanup();
-            try { resolve(makeResponse(reply)); } catch (error) { reject(error); }
+            try { resolve(makeResponse(reply, true)); } catch (error) { reject(error); }
           });
           idAssigned = true;
           if (aborted) releaseCallback();
@@ -495,16 +498,26 @@ const SOURCE: &str = r#"(function (g, workerBase) {
       if (!active()) return;
       dispatch({ type: 'progress', loaded: (reply.bytes || []).length, lengthComputable: false });
       if (!active()) return;
-      var responseBytes = bytesOf(reply.bytes), text = __chuzzDecodeUtf8(responseBytes);
-      self.responseText = text;
-      if (self.responseType === 'document') {
+      var responseBytes = (reply.bytes instanceof Uint8Array && reply.bytes.byteOffset === 0 && reply.bytes.byteLength === reply.bytes.buffer.byteLength)
+        ? reply.bytes : bytesOf(reply.bytes);
+      var responseType = self.responseType;
+      if (responseType === 'document') {
+        self.responseText = '';
         var error = new Error('XHR responseType document is unsupported'); error.name = 'NotSupportedError'; self.response = null;
         dispatch({ type: 'error', error: error });
         if (!active()) return;
-      } else if (self.responseType === 'json') { try { self.response = JSON.parse(text); } catch (_) { self.response = null; } }
-      else if (self.responseType === 'arraybuffer') self.response = responseBytes.buffer;
-      else if (self.responseType === 'blob') self.response = new Blob([responseBytes], { type: self._responseHeaders.get('content-type') || '' });
-      else self.response = text;
+      } else if (responseType === 'arraybuffer') {
+        self.responseText = '';
+        self.response = responseBytes.buffer;
+      } else if (responseType === 'blob') {
+        self.responseText = '';
+        self.response = new Blob([responseBytes], { type: self._responseHeaders.get('content-type') || '' });
+      } else {
+        var text = __chuzzDecodeUtf8(responseBytes);
+        self.responseText = text;
+        if (responseType === 'json') { try { self.response = JSON.parse(text); } catch (_) { self.response = null; } }
+        else self.response = text;
+      }
       if (!active()) return;
       self._sent = false; self.readyState = 4; dispatch({ type: 'readystatechange' });
       if (self._sequence !== sequence) return;
@@ -541,32 +554,31 @@ const SOURCE: &str = r#"(function (g, workerBase) {
     this.readyState = 0;
   };
   g.XMLHttpRequest = XMLHttpRequest;
-})"#;
+})(globalThis);"#;
 
 pub(crate) fn install(document: &mut EkojitDocument) -> Result<(), String> {
     document
-        .eval_source(bootstrap_source("null"))
+        .eval_source(bootstrap_source())
         .map(|_| ())
         .map_err(|error| format!("could not install Ekojit network bootstrap: {error}"))
 }
 
-pub(crate) async fn install_worker(
-    document: &mut EkojitDocument,
-    worker_url: &str,
-) -> Result<(), String> {
-    let base = serde_json::to_string(worker_url).map_err(|error| error.to_string())?;
+pub(crate) async fn install_worker(document: &mut EkojitDocument) -> Result<(), String> {
     document
-        .eval_source_async(bootstrap_source(&base))
+        .eval_source_async(bootstrap_source())
         .await
         .map(|_| ())
         .map_err(|error| format!("could not install Ekojit network bootstrap: {error}"))
 }
 
-fn bootstrap_source(base: &str) -> Arc<PageSource> {
-    Arc::new(PageSource {
-        text: Arc::from(format!("{SOURCE}(globalThis, {base});")),
-        url: Arc::from("chuzz:page-bootstrap/network"),
-    })
+fn bootstrap_source() -> Arc<PageSource> {
+    static SOURCE_CACHE: OnceLock<Arc<PageSource>> = OnceLock::new();
+    Arc::clone(SOURCE_CACHE.get_or_init(|| {
+        Arc::new(PageSource {
+            text: Arc::from(SOURCE),
+            url: Arc::from("chuzz:page-bootstrap/network"),
+        })
+    }))
 }
 
 #[cfg(test)]

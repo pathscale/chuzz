@@ -233,7 +233,7 @@ impl blitz_dom::HtmlParserProvider for FrameProvider {
             net,
             base,
             deadline: self.deadline,
-            wake: self.wake.clone(),
+            wake: self.wake.fork(),
             lifetime: blitz_dom::release::Teardown::new(),
             signal: config.abort_signal.clone().unwrap_or_default(),
             session_backing: None,

@@ -180,6 +180,10 @@ impl HostBuffer {
         self.bytes.as_deref().ok_or(HostBufferDetached)
     }
 
+    pub fn into_bytes(self) -> Result<Vec<u8>, HostBufferDetached> {
+        self.bytes.ok_or(HostBufferDetached)
+    }
+
     /// Validate a transfer before detaching this buffer.
     ///
     /// A rejected transfer leaves the buffer attached and unchanged.
@@ -359,6 +363,15 @@ pub fn poll_all_chuzz_hosts(
     host: &mut dyn ChuzzScriptHost,
     waker: Option<&std::task::Waker>,
 ) -> Result<bool, HostError> {
+    poll_all_chuzz_hosts_detailed(host, waker).map(|(changed, _)| changed)
+}
+
+/// Poll all native subsystems and report both overall progress and whether the
+/// webapi channel/frame/port/lock subsystem specifically had ready events.
+pub(crate) fn poll_all_chuzz_hosts_detailed(
+    host: &mut dyn ChuzzScriptHost,
+    waker: Option<&std::task::Waker>,
+) -> Result<(bool, bool), HostError> {
     let mut changed = false;
     let mut error = None;
     macro_rules! poll_host {
@@ -366,22 +379,26 @@ pub fn poll_all_chuzz_hosts(
             match crate::page_document::poll_phase(concat!("host.", stringify!($subsystem)), || {
                 $subsystem::poll(host, waker)
             }) {
-                Ok(did_change) => changed |= did_change,
+                Ok(did_change) => {
+                    changed |= did_change;
+                    did_change
+                }
                 Err(cause) => {
                     error.get_or_insert(cause);
+                    false
                 }
             }
         };
     }
     poll_host!(network);
     poll_host!(websocket);
-    poll_host!(webapi);
+    let webapi_changed = poll_host!(webapi);
     poll_host!(audio);
     poll_host!(media);
     poll_host!(video);
     poll_host!(webrtc);
     poll_host!(webgpu);
-    error.map_or(Ok(changed), Err)
+    error.map_or(Ok((changed, webapi_changed)), Err)
 }
 
 /// Convert structured native metadata without serializing or evaluating source.

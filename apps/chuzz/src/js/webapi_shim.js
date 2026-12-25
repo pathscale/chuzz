@@ -41,8 +41,24 @@
   }
 
   // Structured clone wire (v2)
+  var cloneViewTypes = {
+    Uint8Array: g.Uint8Array, Uint8ClampedArray: g.Uint8ClampedArray, Int8Array: g.Int8Array,
+    Uint16Array: g.Uint16Array, Int16Array: g.Int16Array, Uint32Array: g.Uint32Array,
+    Int32Array: g.Int32Array, Float32Array: g.Float32Array, Float64Array: g.Float64Array,
+    DataView: g.DataView
+  };
   function encode(root) {
-    var seen = [], nodes = [];
+    if (root === null) return '{"v":2,"top":{"t":"null"},"nodes":[]}';
+    var rootTy = typeof root;
+    if (rootTy === 'undefined') return '{"v":2,"top":{"t":"undef"},"nodes":[]}';
+    if (rootTy === 'boolean') return root ? '{"v":2,"top":{"t":"boolean","v":true},"nodes":[]}' : '{"v":2,"top":{"t":"boolean","v":false},"nodes":[]}';
+    if (rootTy === 'string') return '{"v":2,"top":{"t":"string","v":' + JSON.stringify(root) + '},"nodes":[]}';
+    if (rootTy === 'number') return '{"v":2,"top":{"t":"num","v":' + JSON.stringify(String(root)) + '},"nodes":[]}';
+    if (rootTy !== 'object') fail('DataCloneError', 'Value cannot be cloned');
+    var seenMap = typeof Map === 'function' ? new Map() : null;
+    var seen = seenMap ? null : [];
+    var seenCount = 0;
+    var nodes = [];
     function walk(v, depth) {
       if (depth > 64) fail('DataCloneError', 'Structured clone depth exceeded');
       if (v === null) return { t: 'null' };
@@ -51,21 +67,20 @@
       if (ty === 'boolean' || ty === 'string') return { t: ty, v: v };
       if (ty === 'number') return { t: 'num', v: String(v) };
       if (ty !== 'object') fail('DataCloneError', 'Value cannot be cloned');
-      var existing = seen.indexOf(v);
-      if (existing !== -1) return { t: 'ref', i: existing };
-      seen.push(v);
-      var index = seen.length - 1;
-      var tag = Object.prototype.toString.call(v);
+      var existing = seenMap ? seenMap.get(v) : seen.indexOf(v);
+      if (existing !== undefined && existing !== -1) return { t: 'ref', i: existing };
+      var index = seenCount++;
+      if (seenMap) seenMap.set(v, index); else seen.push(v);
       if (Array.isArray(v)) {
-        var items = [];
-        for (var k = 0; k < v.length; k++) items.push(walk(v[k], depth + 1));
-        nodes[index] = { t: 'array', len: v.length, items: items };
+        var len = v.length, items = new Array(len);
+        for (var k = 0; k < len; k++) items[k] = walk(v[k], depth + 1);
+        nodes[index] = { t: 'array', len: len, items: items };
         return { t: 'ref', i: index };
       }
+      var tag = Object.prototype.toString.call(v);
       if (tag === '[object ArrayBuffer]') {
-        var bytes = [];
-        var u = new Uint8Array(v);
-        for (var j = 0; j < u.length; j++) bytes.push(u[j]);
+        var u = new Uint8Array(v), uLen = u.length, bytes = new Array(uLen);
+        for (var j = 0; j < uLen; j++) bytes[j] = u[j];
         nodes[index] = { t: 'buffer', bytes: bytes };
         return { t: 'ref', i: index };
       }
@@ -78,8 +93,8 @@
         return { t: 'ref', i: index };
       }
       if (tag !== '[object Object]') fail('DataCloneError', 'Unsupported structured clone object: ' + tag);
-      var props = [];
-      Object.keys(v).forEach(function (key) { props.push([key, walk(v[key], depth + 1)]); });
+      var keys = Object.keys(v), props = new Array(keys.length);
+      for (var p = 0; p < keys.length; p++) props[p] = [keys[p], walk(v[keys[p]], depth + 1)];
       nodes[index] = { t: 'object', props: props };
       return { t: 'ref', i: index };
     }
@@ -90,24 +105,8 @@
   function decode(wire) {
     var graph = JSON.parse(wire);
     if (!graph || graph.v !== 2 || !Array.isArray(graph.nodes)) fail('DataCloneError', 'Invalid structured clone graph');
-    var values = new Array(graph.nodes.length);
-    var viewTypes = {
-      Uint8Array: g.Uint8Array, Uint8ClampedArray: g.Uint8ClampedArray, Int8Array: g.Int8Array,
-      Uint16Array: g.Uint16Array, Int16Array: g.Int16Array, Uint32Array: g.Uint32Array,
-      Int32Array: g.Int32Array, Float32Array: g.Float32Array, Float64Array: g.Float64Array,
-      DataView: g.DataView
-    };
-    graph.nodes.forEach(function (node, i) {
-      if (!node || typeof node !== 'object') fail('DataCloneError', 'Invalid clone node');
-      if (node.t === 'array') values[i] = new Array(node.len);
-      else if (node.t === 'object') values[i] = {};
-      else if (node.t === 'buffer') {
-        var b = new ArrayBuffer(node.bytes.length);
-        var u = new Uint8Array(b);
-        for (var j = 0; j < node.bytes.length; j++) u[j] = node.bytes[j];
-        values[i] = b;
-      } else if (node.t !== 'view') fail('DataCloneError', 'Unknown clone node');
-    });
+    var graphNodes = graph.nodes, nodeCount = graphNodes.length;
+    var values = nodeCount ? new Array(nodeCount) : null;
     function read(ref) {
       if (!ref || typeof ref !== 'object') fail('DataCloneError', 'Invalid clone reference');
       if (ref.t === 'ref') return values[ref.i];
@@ -117,22 +116,43 @@
       if (ref.t === 'num') return Number(ref.v);
       fail('DataCloneError', 'Invalid clone primitive');
     }
-    graph.nodes.forEach(function (node, i) {
-      if (node.t === 'array') {
-        for (var k = 0; k < node.items.length; k++) values[i][k] = read(node.items[k]);
-      } else if (node.t === 'object') {
-        for (var p = 0; p < node.props.length; p++) values[i][node.props[p][0]] = read(node.props[p][1]);
+    if (!nodeCount) return read(graph.top);
+    var hasView = false, hasContainer = false, i, node;
+    for (i = 0; i < nodeCount; i++) {
+      node = graphNodes[i];
+      if (!node || typeof node !== 'object') fail('DataCloneError', 'Invalid clone node');
+      if (node.t === 'array') { values[i] = new Array(node.len); hasContainer = true; }
+      else if (node.t === 'object') { values[i] = {}; hasContainer = true; }
+      else if (node.t === 'buffer') {
+        var b = new ArrayBuffer(node.bytes.length);
+        var u = new Uint8Array(b);
+        for (var j = 0; j < node.bytes.length; j++) u[j] = node.bytes[j];
+        values[i] = b;
+      } else if (node.t === 'view') { hasView = true; }
+      else fail('DataCloneError', 'Unknown clone node');
+    }
+    if (hasContainer) {
+      for (i = 0; i < nodeCount; i++) {
+        node = graphNodes[i];
+        if (node.t === 'array') {
+          for (var k = 0; k < node.items.length; k++) values[i][k] = read(node.items[k]);
+        } else if (node.t === 'object') {
+          for (var p = 0; p < node.props.length; p++) values[i][node.props[p][0]] = read(node.props[p][1]);
+        }
       }
-    });
-    graph.nodes.forEach(function (node, i) {
-      if (node.t !== 'view') return;
-      var C = viewTypes[node.name];
-      if (!C) fail('DataCloneError', 'Unsupported typed view: ' + node.name);
-      var buffer = read(node.buf);
-      if (Object.prototype.toString.call(buffer) !== '[object ArrayBuffer]') fail('DataCloneError', 'Invalid typed view buffer');
-      if (node.name === 'DataView') values[i] = new DataView(buffer, node.off, node.len);
-      else values[i] = new C(buffer, node.off, node.len / C.BYTES_PER_ELEMENT);
-    });
+    }
+    if (hasView) {
+      for (i = 0; i < nodeCount; i++) {
+        node = graphNodes[i];
+        if (node.t !== 'view') continue;
+        var C = cloneViewTypes[node.name];
+        if (!C) fail('DataCloneError', 'Unsupported typed view: ' + node.name);
+        var buffer = read(node.buf);
+        if (Object.prototype.toString.call(buffer) !== '[object ArrayBuffer]') fail('DataCloneError', 'Invalid typed view buffer');
+        if (node.name === 'DataView') values[i] = new DataView(buffer, node.off, node.len);
+        else values[i] = new C(buffer, node.off, node.len / C.BYTES_PER_ELEMENT);
+      }
+    }
     return read(graph.top);
   }
 

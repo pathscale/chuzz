@@ -86,24 +86,23 @@ pub(super) fn reply_json(reply: super::Reply) -> Json {
 }
 
 fn operation_from_arg(args: &[HostValue]) -> Result<super::Operation, HostError> {
-    let value = match args.first() {
+    match args.first() {
         Some(HostValue::String(_)) | Some(HostValue::Utf16(_)) => {
             let wire = crate::script_host::string_arg(args, 0)?;
             if wire.len() > LIMIT {
                 return Err(type_error("web API message exceeds the allocation limit"));
             }
-            serde_json::from_str(&wire).map_err(type_error)?
+            serde_json::from_str(&wire).map_err(type_error)
         }
-        Some(_) => {
-            let value = to_json(&args[0])?;
+        Some(arg) => {
+            let value = to_json(arg)?;
             if value.to_string().len() > LIMIT {
                 return Err(type_error("web API message exceeds the allocation limit"));
             }
-            value
+            serde_json::from_value(value).map_err(type_error)
         }
-        None => return Err(type_error("web API message is required")),
-    };
-    serde_json::from_value(value).map_err(type_error)
+        None => Err(type_error("web API message is required")),
+    }
 }
 
 /// Dispatch a native web API operation represented as its existing JSON command
@@ -267,8 +266,11 @@ pub fn install(
     config: &HostInstallContext,
 ) -> Result<(), HostError> {
     let native = super::new_realm(config.base.as_ref(), config.wake.clone(), config.frame);
-    super::frames::attach(&native);
+    // Register the realm in the readiness table before attaching its frame so
+    // any messages already queued for this browsing context mark it ready and
+    // wake the event loop.
     super::bind_platform(native.id, None, Some(&config.wake)).map_err(type_error)?;
+    super::frames::attach(&native);
     host.set_state(
         STATE_KEY,
         HostObject::new(Rc::new(Realm {

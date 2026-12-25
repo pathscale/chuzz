@@ -529,78 +529,100 @@ impl ChuzzPageRuntimeHost {
         self.poll_with_timers(waker, true)
     }
 
+    pub(crate) fn poll_detailed(
+        &mut self,
+        waker: Option<&Waker>,
+    ) -> Result<(bool, bool), HostError> {
+        self.poll_with_timers_detailed(waker, true)
+    }
+
     pub fn poll_with_timers(
         &mut self,
         waker: Option<&Waker>,
         run_timers: bool,
     ) -> Result<bool, HostError> {
+        self.poll_with_timers_detailed(waker, run_timers)
+            .map(|(changed, _)| changed)
+    }
+
+    fn poll_with_timers_detailed(
+        &mut self,
+        waker: Option<&Waker>,
+        run_timers: bool,
+    ) -> Result<(bool, bool), HostError> {
         self.ensure_live()?;
 
         let mut first_error = None;
         let mut changed = false;
-        match script_host::poll_all_chuzz_hosts(self, waker) {
-            Ok(did_change) => changed |= did_change,
+        let mut webapi_changed = false;
+        match script_host::poll_all_chuzz_hosts_detailed(self, waker) {
+            Ok((did_change, webapi)) => {
+                changed |= did_change;
+                webapi_changed = webapi;
+            }
             Err(error) => first_error = Some(error),
         }
 
-        let now = nagoya::now_ns();
-        if let Some(waker) = waker.filter(|_| run_timers) {
-            let mut context = Context::from_waker(waker);
-            for timer in self.timers.values_mut() {
-                if timer.firing || timer.wake_ready {
-                    continue;
-                }
-                if timer.wake.as_mut().poll(&mut context).is_ready() {
-                    timer.wake_ready = true;
-                }
-            }
-        }
-
-        let due: Vec<u64> = self
-            .timers
-            .iter()
-            .filter_map(|(id, timer)| {
-                (run_timers && !timer.firing && (timer.wake_ready || timer.deadline_ns <= now))
-                    .then_some(*id)
-            })
-            .collect();
-
-        for id in due {
-            let Some(timer) = self.timers.get_mut(&id) else {
-                continue;
-            };
-            timer.firing = true;
-            let callback = timer.callback.clone();
-
-            match crate::page_document::poll_phase("host.timer", || {
-                self.invoke_callback(callback, &[])
-            }) {
-                Ok(_) => changed = true,
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
-            }
-
-            if let Some(timer) = self.timers.get_mut(&id) {
-                if timer.repeat {
-                    timer.firing = false;
-                    timer.deadline_ns =
-                        nagoya::now_ns().saturating_add(duration_ns(timer.interval));
-                    timer.wake = Box::pin(nagoya::sleep_until(timer.deadline_ns));
-                    timer.wake_ready = false;
-                    if let Some(waker) = waker {
-                        let mut context = Context::from_waker(waker);
-                        timer.wake_ready = timer.wake.as_mut().poll(&mut context).is_ready();
+        if run_timers && !self.timers.is_empty() {
+            let now = nagoya::now_ns();
+            if let Some(waker) = waker {
+                let mut context = Context::from_waker(waker);
+                for timer in self.timers.values_mut() {
+                    if timer.firing || timer.wake_ready {
+                        continue;
                     }
-                } else {
-                    self.timers.remove(&id);
+                    if timer.wake.as_mut().poll(&mut context).is_ready() {
+                        timer.wake_ready = true;
+                    }
+                }
+            }
+
+            let due: Vec<u64> = self
+                .timers
+                .iter()
+                .filter_map(|(id, timer)| {
+                    (!timer.firing && (timer.wake_ready || timer.deadline_ns <= now))
+                        .then_some(*id)
+                })
+                .collect();
+
+            for id in due {
+                let Some(timer) = self.timers.get_mut(&id) else {
+                    continue;
+                };
+                timer.firing = true;
+                let callback = timer.callback.clone();
+
+                match crate::page_document::poll_phase("host.timer", || {
+                    self.invoke_callback(callback, &[])
+                }) {
+                    Ok(_) => changed = true,
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
+
+                if let Some(timer) = self.timers.get_mut(&id) {
+                    if timer.repeat {
+                        timer.firing = false;
+                        timer.deadline_ns =
+                            nagoya::now_ns().saturating_add(duration_ns(timer.interval));
+                        timer.wake = Box::pin(nagoya::sleep_until(timer.deadline_ns));
+                        timer.wake_ready = false;
+                        if let Some(waker) = waker {
+                            let mut context = Context::from_waker(waker);
+                            timer.wake_ready = timer.wake.as_mut().poll(&mut context).is_ready();
+                        }
+                    } else {
+                        self.timers.remove(&id);
+                    }
                 }
             }
         }
 
         let had_frames = !self.frames.is_empty();
         let mut sink_error = None;
-        if let Some(sink) = self.frame_sink.as_mut() {
+        if had_frames && let Some(sink) = self.frame_sink.as_mut() {
             let keys: Vec<_> = self.frames.keys().copied().collect();
             for key in keys {
                 let Some(frame) = self.frames.get(&key) else {
@@ -620,7 +642,7 @@ impl ChuzzPageRuntimeHost {
         if let Some(error) = first_error.or(sink_error) {
             Err(error)
         } else {
-            Ok(changed || had_frames)
+            Ok((changed || had_frames, webapi_changed))
         }
     }
 
