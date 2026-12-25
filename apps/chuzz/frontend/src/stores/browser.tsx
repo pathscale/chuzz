@@ -277,6 +277,7 @@ function createBrowserStore() {
     goBack: () => void api.goBack(state.activeTabId),
     goForward: () => void api.goForward(state.activeTabId),
     reload: () => void api.reload(state.activeTabId),
+    stop: () => void api.stop(state.activeTabId),
     setPanelCollapsed: (collapsed: boolean) => {
       // The panel is window-local UI. Apply it immediately, then persist the
       // same state through Rust. Waiting for the event round trip made the

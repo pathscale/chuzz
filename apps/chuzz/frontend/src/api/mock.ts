@@ -182,6 +182,13 @@ export function createMockApi(): BrowserApi {
       announce();
     },
 
+    stop: async (id) => {
+      tabs = tabs.map((tab) =>
+        tab.id === id && tab.status === "loading" ? { ...tab, status: "ready" } : tab,
+      );
+      announce();
+    },
+
     panelState: async () => panel,
 
     setPanelCollapsed: async (collapsed) => {

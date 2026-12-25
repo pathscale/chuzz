@@ -53,6 +53,7 @@ export interface BrowserApi {
   goBack(id: TabId): Promise<void>;
   goForward(id: TabId): Promise<void>;
   reload(id: TabId): Promise<void>;
+  stop(id: TabId): Promise<void>;
 
   panelState(): Promise<PanelState>;
   setPanelCollapsed(collapsed: boolean): Promise<void>;
