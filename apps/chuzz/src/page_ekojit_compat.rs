@@ -6,83 +6,90 @@ use std::sync::{Arc, OnceLock};
 
 use blitz_script_ekojit::{EkojitDocument, PageSource};
 
-const COMPAT: &str = r#"(function (g) {
+const LAZY_COMPAT: &[(&str, &str)] = &[
+    (
+        "compat-bigint",
+        r#"(function (g) {
   'use strict';
-
   if (typeof g.BigInt !== 'function') {
     g.BigInt = (function () {
+      'use strict';
+      // Compatibility value for constructor-based integer formatting and width
+      // conversion. Integer literals and operators remain compiler-controlled.
+      function digits(value) {
+        if (value && typeof value === 'object' && value._integerDigits) return [value._integerNegative, value._integerDigits.slice()];
+        if (typeof value === 'number' && (!isFinite(value) || Math.floor(value) !== value)) throw new RangeError('Invalid integer');
+        if (value === true) value = '1';
+        if (value === false) value = '0';
+        var text = String(value).trim(), negative = false, radix = 10, start = 0;
+        if (text[0] === '-' || text[0] === '+') { negative = text[0] === '-'; start = 1; }
+        var prefix = text.slice(start, start + 2).toLowerCase();
+        if (prefix === '0x' || prefix === '0o' || prefix === '0b') {
+          if (start !== 0) throw new SyntaxError('Invalid integer');
+          radix = prefix === '0x' ? 16 : prefix === '0o' ? 8 : 2; start += 2;
+        }
+        if (text.length > 20000) throw new RangeError('Integer size limit');
+        if (start === text.length && text.length !== 0) throw new SyntaxError('Invalid integer');
+        var result = [0], alphabet = '0123456789abcdefghijklmnopqrstuvwxyz';
+        for (var i = start; i < text.length; i++) {
+          var digit = alphabet.indexOf(text[i].toLowerCase());
+          if (digit < 0 || digit >= radix) throw new SyntaxError('Invalid integer');
+          var carry = digit;
+          for (var j = 0; j < result.length; j++) { var n = result[j] * radix + carry; result[j] = n % 10; carry = Math.floor(n / 10); }
+          while (carry) { result.push(carry % 10); carry = Math.floor(carry / 10); }
+        }
+        return [negative && !(result.length === 1 && result[0] === 0), result];
+      }
+      function box(negative, value) {
+        var result = Object.create(BigInt.prototype);
+        result._integerNegative = negative; result._integerDigits = value; return result;
+      }
+      function BigInt(value) { var parsed = digits(value); return box(parsed[0], parsed[1]); }
+      BigInt.prototype.toString = function (radix) {
+        radix = radix === undefined ? 10 : Number(radix);
+        if (radix < 2 || radix > 36 || Math.floor(radix) !== radix) throw new RangeError('Invalid radix');
+        var value = this._integerDigits.slice(), out = '', alphabet = '0123456789abcdefghijklmnopqrstuvwxyz';
+        do {
+          var carry = 0;
+          for (var i = value.length - 1; i >= 0; i--) { var n = carry * 10 + value[i]; value[i] = Math.floor(n / radix); carry = n % radix; }
+          out = alphabet[carry] + out;
+          while (value.length > 1 && value[value.length - 1] === 0) value.pop();
+        } while (value.length > 1 || value[0] !== 0);
+        return (this._integerNegative ? '-' : '') + out;
+      };
+      BigInt.prototype.valueOf = function () { return Number(this.toString()); };
+      function width(bits, value, signed) {
+        bits = Number(bits);
+        if (!isFinite(bits) || bits < 0 || Math.floor(bits) !== bits || bits > 65536) throw new RangeError('Invalid integer width');
+        var parsed = BigInt(value), binary = parsed.toString(2), negative = binary[0] === '-';
+        if (negative) binary = binary.slice(1);
+        var low = binary.slice(Math.max(0, binary.length - bits));
+        while (low.length < bits) low = '0' + low;
+        if (bits === 0) return BigInt(0);
+        if (negative) {
+          var out = '', carry = 1;
+          for (var i = low.length - 1; i >= 0; i--) { var digit = (low[i] === '0' ? 1 : 0) + carry; out = String(digit % 2) + out; carry = Math.floor(digit / 2); }
+          low = out;
+        }
+        var result = BigInt('0b' + low);
+        if (signed && low[0] === '1') {
+          var complement = '', carry = 1;
+          for (var i = low.length - 1; i >= 0; i--) { var digit = (low[i] === '0' ? 1 : 0) + carry; complement = String(digit % 2) + complement; carry = Math.floor(digit / 2); }
+          result = BigInt('0b' + complement); result._integerNegative = true;
+        }
+        return result;
+      }
+      BigInt.asUintN = function (bits, value) { return width(bits, value, false); };
+      BigInt.asIntN = function (bits, value) { return width(bits, value, true); };
+      return BigInt;
+    })();
+  }
+})(globalThis);"#,
+    ),
+    (
+        "compat-es-fallback",
+        r#"(function (g) {
   'use strict';
-  // Compatibility value for constructor-based integer formatting and width
-  // conversion. Integer literals and operators remain compiler-controlled.
-  function digits(value) {
-    if (value && typeof value === 'object' && value._integerDigits) return [value._integerNegative, value._integerDigits.slice()];
-    if (typeof value === 'number' && (!isFinite(value) || Math.floor(value) !== value)) throw new RangeError('Invalid integer');
-    if (value === true) value = '1';
-    if (value === false) value = '0';
-    var text = String(value).trim(), negative = false, radix = 10, start = 0;
-    if (text[0] === '-' || text[0] === '+') { negative = text[0] === '-'; start = 1; }
-    var prefix = text.slice(start, start + 2).toLowerCase();
-    if (prefix === '0x' || prefix === '0o' || prefix === '0b') {
-      if (start !== 0) throw new SyntaxError('Invalid integer');
-      radix = prefix === '0x' ? 16 : prefix === '0o' ? 8 : 2; start += 2;
-    }
-    if (text.length > 20000) throw new RangeError('Integer size limit');
-    if (start === text.length && text.length !== 0) throw new SyntaxError('Invalid integer');
-    var result = [0], alphabet = '0123456789abcdefghijklmnopqrstuvwxyz';
-    for (var i = start; i < text.length; i++) {
-      var digit = alphabet.indexOf(text[i].toLowerCase());
-      if (digit < 0 || digit >= radix) throw new SyntaxError('Invalid integer');
-      var carry = digit;
-      for (var j = 0; j < result.length; j++) { var n = result[j] * radix + carry; result[j] = n % 10; carry = Math.floor(n / 10); }
-      while (carry) { result.push(carry % 10); carry = Math.floor(carry / 10); }
-    }
-    return [negative && !(result.length === 1 && result[0] === 0), result];
-  }
-  function box(negative, value) {
-    var result = Object.create(BigInt.prototype);
-    result._integerNegative = negative; result._integerDigits = value; return result;
-  }
-  function BigInt(value) { var parsed = digits(value); return box(parsed[0], parsed[1]); }
-  BigInt.prototype.toString = function (radix) {
-    radix = radix === undefined ? 10 : Number(radix);
-    if (radix < 2 || radix > 36 || Math.floor(radix) !== radix) throw new RangeError('Invalid radix');
-    var value = this._integerDigits.slice(), out = '', alphabet = '0123456789abcdefghijklmnopqrstuvwxyz';
-    do {
-      var carry = 0;
-      for (var i = value.length - 1; i >= 0; i--) { var n = carry * 10 + value[i]; value[i] = Math.floor(n / radix); carry = n % radix; }
-      out = alphabet[carry] + out;
-      while (value.length > 1 && value[value.length - 1] === 0) value.pop();
-    } while (value.length > 1 || value[0] !== 0);
-    return (this._integerNegative ? '-' : '') + out;
-  };
-  BigInt.prototype.valueOf = function () { return Number(this.toString()); };
-  function width(bits, value, signed) {
-    bits = Number(bits);
-    if (!isFinite(bits) || bits < 0 || Math.floor(bits) !== bits || bits > 65536) throw new RangeError('Invalid integer width');
-    var parsed = BigInt(value), binary = parsed.toString(2), negative = binary[0] === '-';
-    if (negative) binary = binary.slice(1);
-    var low = binary.slice(Math.max(0, binary.length - bits));
-    while (low.length < bits) low = '0' + low;
-    if (bits === 0) return BigInt(0);
-    if (negative) {
-      var out = '', carry = 1;
-      for (var i = low.length - 1; i >= 0; i--) { var digit = (low[i] === '0' ? 1 : 0) + carry; out = String(digit % 2) + out; carry = Math.floor(digit / 2); }
-      low = out;
-    }
-    var result = BigInt('0b' + low);
-    if (signed && low[0] === '1') {
-      var complement = '', carry = 1;
-      for (var i = low.length - 1; i >= 0; i--) { var digit = (low[i] === '0' ? 1 : 0) + carry; complement = String(digit % 2) + complement; carry = Math.floor(digit / 2); }
-      result = BigInt('0b' + complement); result._integerNegative = true;
-    }
-    return result;
-  }
-  BigInt.asUintN = function (bits, value) { return width(bits, value, false); };
-  BigInt.asIntN = function (bits, value) { return width(bits, value, true); };
-  return BigInt;
-})();
-  }
-
   if (typeof g.Error === 'undefined') {
     function Error(message) {
       var error = Object.create(Error.prototype);
@@ -116,61 +123,62 @@ const COMPAT: &str = r#"(function (g) {
     g.URIError = errorType('URIError');
   }
 
-  function define(name, value) {
-    if (typeof g[name] === 'undefined') { g[name] = value; }
-  }
   function namedError(name, message) {
-    var error = new Error(message || name);
+    var error = new g.Error(message || name);
     error.name = name;
     return error;
   }
 
-  function uriEncode(value, component) {
-    var input = String(value), result = '', hex = '0123456789ABCDEF';
-    var safe = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()" + (component ? '' : ';/?:@&=+$,#');
-    function byte(n) { result += '%' + hex[(n >> 4) & 15] + hex[n & 15]; }
-    for (var i = 0; i < input.length; i++) {
-      var c = input.charCodeAt(i);
-      if (c < 128 && safe.indexOf(input[i]) >= 0) { result += input[i]; continue; }
-      if (c >= 0xD800 && c <= 0xDBFF) {
-        var low = input.charCodeAt(++i);
-        if (!(low >= 0xDC00 && low <= 0xDFFF)) throw namedError('URIError', 'Malformed URI');
-        c = 0x10000 + (c - 0xD800) * 1024 + low - 0xDC00;
-      } else if (c >= 0xDC00 && c <= 0xDFFF) throw namedError('URIError', 'Malformed URI');
-      if (c < 128) byte(c);
-      else if (c < 2048) { byte(192 | (c >> 6)); byte(128 | (c & 63)); }
-      else if (c < 65536) { byte(224 | (c >> 12)); byte(128 | ((c >> 6) & 63)); byte(128 | (c & 63)); }
-      else { byte(240 | (c >> 18)); byte(128 | ((c >> 12) & 63)); byte(128 | ((c >> 6) & 63)); byte(128 | (c & 63)); }
+  if (typeof g.encodeURIComponent !== 'function' || typeof g.encodeURI !== 'function') {
+    function uriEncode(value, component) {
+      var input = String(value), result = '', hex = '0123456789ABCDEF';
+      var safe = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()" + (component ? '' : ';/?:@&=+$,#');
+      function byte(n) { result += '%' + hex[(n >> 4) & 15] + hex[n & 15]; }
+      for (var i = 0; i < input.length; i++) {
+        var c = input.charCodeAt(i);
+        if (c < 128 && safe.indexOf(input[i]) >= 0) { result += input[i]; continue; }
+        if (c >= 0xD800 && c <= 0xDBFF) {
+          var low = input.charCodeAt(++i);
+          if (!(low >= 0xDC00 && low <= 0xDFFF)) throw namedError('URIError', 'Malformed URI');
+          c = 0x10000 + (c - 0xD800) * 1024 + low - 0xDC00;
+        } else if (c >= 0xDC00 && c <= 0xDFFF) throw namedError('URIError', 'Malformed URI');
+        if (c < 128) byte(c);
+        else if (c < 2048) { byte(192 | (c >> 6)); byte(128 | (c & 63)); }
+        else if (c < 65536) { byte(224 | (c >> 12)); byte(128 | ((c >> 6) & 63)); byte(128 | (c & 63)); }
+        else { byte(240 | (c >> 18)); byte(128 | ((c >> 12) & 63)); byte(128 | ((c >> 6) & 63)); byte(128 | (c & 63)); }
+      }
+      return result;
     }
-    return result;
+    if (typeof g.encodeURIComponent !== 'function') g.encodeURIComponent = function (v) { return uriEncode(v, true); };
+    if (typeof g.encodeURI !== 'function') g.encodeURI = function (v) { return uriEncode(v, false); };
   }
-  function uriDecode(value, component) {
-    var input = String(value), result = '', reserved = ';/?:@&=+$,#';
-    function byte(index) {
-      if (input[index] !== '%' || index + 2 >= input.length) throw namedError('URIError', 'Malformed URI');
-      var a = '0123456789abcdef'.indexOf(input[index + 1].toLowerCase());
-      var b = '0123456789abcdef'.indexOf(input[index + 2].toLowerCase());
-      if (a < 0 || b < 0) throw namedError('URIError', 'Malformed URI');
-      return a * 16 + b;
+  if (typeof g.decodeURIComponent !== 'function' || typeof g.decodeURI !== 'function') {
+    function uriDecode(value, component) {
+      var input = String(value), result = '', reserved = ';/?:@&=+$,#';
+      function byte(index) {
+        if (input[index] !== '%' || index + 2 >= input.length) throw namedError('URIError', 'Malformed URI');
+        var a = '0123456789abcdef'.indexOf(input[index + 1].toLowerCase());
+        var b = '0123456789abcdef'.indexOf(input[index + 2].toLowerCase());
+        if (a < 0 || b < 0) throw namedError('URIError', 'Malformed URI');
+        return a * 16 + b;
+      }
+      for (var i = 0; i < input.length; i++) {
+        if (input[i] !== '%') { result += input[i]; continue; }
+        var start = i, first = byte(i), count = first < 128 ? 1 : first >= 194 && first <= 223 ? 2 : first >= 224 && first <= 239 ? 3 : first >= 240 && first <= 244 ? 4 : 0;
+        if (!count) throw namedError('URIError', 'Malformed URI');
+        var point = first & (count === 1 ? 127 : count === 2 ? 31 : count === 3 ? 15 : 7);
+        for (var j = 1; j < count; j++) { i += 3; var next = byte(i); if (next < 128 || next > 191) throw namedError('URIError', 'Malformed URI'); point = point * 64 + next - 128; }
+        i += 2;
+        if ((count === 2 && point < 128) || (count === 3 && point < 2048) || (count === 4 && point < 65536) || point > 0x10FFFF || (point >= 0xD800 && point <= 0xDFFF)) throw namedError('URIError', 'Malformed URI');
+        if (!component && point < 128 && reserved.indexOf(String.fromCharCode(point)) >= 0) result += input.slice(start, i + 1);
+        else if (point < 65536) result += String.fromCharCode(point);
+        else { point -= 65536; result += String.fromCharCode(0xD800 + (point >> 10), 0xDC00 + (point & 1023)); }
+      }
+      return result;
     }
-    for (var i = 0; i < input.length; i++) {
-      if (input[i] !== '%') { result += input[i]; continue; }
-      var start = i, first = byte(i), count = first < 128 ? 1 : first >= 194 && first <= 223 ? 2 : first >= 224 && first <= 239 ? 3 : first >= 240 && first <= 244 ? 4 : 0;
-      if (!count) throw namedError('URIError', 'Malformed URI');
-      var point = first & (count === 1 ? 127 : count === 2 ? 31 : count === 3 ? 15 : 7);
-      for (var j = 1; j < count; j++) { i += 3; var next = byte(i); if (next < 128 || next > 191) throw namedError('URIError', 'Malformed URI'); point = point * 64 + next - 128; }
-      i += 2;
-      if ((count === 2 && point < 128) || (count === 3 && point < 2048) || (count === 4 && point < 65536) || point > 0x10FFFF || (point >= 0xD800 && point <= 0xDFFF)) throw namedError('URIError', 'Malformed URI');
-      if (!component && point < 128 && reserved.indexOf(String.fromCharCode(point)) >= 0) result += input.slice(start, i + 1);
-      else if (point < 65536) result += String.fromCharCode(point);
-      else { point -= 65536; result += String.fromCharCode(0xD800 + (point >> 10), 0xDC00 + (point & 1023)); }
-    }
-    return result;
+    if (typeof g.decodeURIComponent !== 'function') g.decodeURIComponent = function (v) { return uriDecode(v, true); };
+    if (typeof g.decodeURI !== 'function') g.decodeURI = function (v) { return uriDecode(v, false); };
   }
-  if (typeof g.encodeURIComponent !== 'function') g.encodeURIComponent = function (v) { return uriEncode(v, true); };
-  if (typeof g.encodeURI !== 'function') g.encodeURI = function (v) { return uriEncode(v, false); };
-  if (typeof g.decodeURIComponent !== 'function') g.decodeURIComponent = function (v) { return uriDecode(v, true); };
-  if (typeof g.decodeURI !== 'function') g.decodeURI = function (v) { return uriDecode(v, false); };
 
   if (typeof Number.isSafeInteger !== 'function') {
     Number.isSafeInteger = function (value) {
@@ -266,80 +274,137 @@ const COMPAT: &str = r#"(function (g) {
         });
       };
     }
-    if (typeof g.Promise.withResolvers !== 'function') {
-      g.Promise.withResolvers = function () {
-        var resolve, reject;
-        var promise = new g.Promise(function (res, rej) { resolve = res; reject = rej; });
-        return { promise: promise, resolve: resolve, reject: reject };
-      };
-    }
   }
 
-  if (typeof g.DOMException === 'undefined') {
-    function DOMException(message, name) {
-      this.name = name || 'Error';
-      this.message = message || '';
-      this.code = DOMException.codes[this.name] || 0;
+  if (typeof g.Date === "function") {
+    if (typeof g.Date.now !== "function") g.Date.now = function now() { return 1700000000000; };
+    if (typeof g.Date.parse !== "function") g.Date.parse = function parse(s) { return 1700000000000; };
+    if (typeof g.Date.UTC !== "function") g.Date.UTC = function UTC(y, m, d, h, min, s, ms) { return 1700000000000; };
+    if (g.Date.prototype) {
+      if (typeof g.Date.prototype.toLocaleDateString !== "function") g.Date.prototype.toLocaleDateString = function toLocaleDateString() { return "11/14/2023"; };
+      if (typeof g.Date.prototype.toLocaleTimeString !== "function") g.Date.prototype.toLocaleTimeString = function toLocaleTimeString() { return "10:13:20 PM"; };
+      if (typeof g.Date.prototype.toLocaleString !== "function") g.Date.prototype.toLocaleString = function toLocaleString() { return "11/14/2023, 10:13:20 PM"; };
+      if (typeof g.Date.prototype.toDateString !== "function") g.Date.prototype.toDateString = function toDateString() { return "Tue Nov 14 2023"; };
+      if (typeof g.Date.prototype.toTimeString !== "function") g.Date.prototype.toTimeString = function toTimeString() { return "22:13:20 GMT+0000 (UTC)"; };
+      if (typeof g.Date.prototype.toUTCString !== "function") g.Date.prototype.toUTCString = function toUTCString() { return "Tue, 14 Nov 2023 22:13:20 GMT"; };
+      if (typeof g.Date.prototype.getFullYear !== "function") g.Date.prototype.getFullYear = function getFullYear() { return 2023; };
+      if (typeof g.Date.prototype.getMonth !== "function") g.Date.prototype.getMonth = function getMonth() { return 10; };
+      if (typeof g.Date.prototype.getDate !== "function") g.Date.prototype.getDate = function getDate() { return 14; };
+      if (typeof g.Date.prototype.getDay !== "function") g.Date.prototype.getDay = function getDay() { return 2; };
+      if (typeof g.Date.prototype.getHours !== "function") g.Date.prototype.getHours = function getHours() { return 22; };
+      if (typeof g.Date.prototype.getMinutes !== "function") g.Date.prototype.getMinutes = function getMinutes() { return 13; };
+      if (typeof g.Date.prototype.getSeconds !== "function") g.Date.prototype.getSeconds = function getSeconds() { return 20; };
+      if (typeof g.Date.prototype.getMilliseconds !== "function") g.Date.prototype.getMilliseconds = function getMilliseconds() { return 0; };
+      if (typeof g.Date.prototype.getTimezoneOffset !== "function") g.Date.prototype.getTimezoneOffset = function getTimezoneOffset() { return 0; };
     }
-    DOMException.prototype = new Error();
-    DOMException.prototype.constructor = DOMException;
-    DOMException.prototype.toString = function () {
-      return this.message ? this.name + ': ' + this.message : this.name;
-    };
-    DOMException.codes = {
-      IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4,
-      InvalidCharacterError: 5, NoModificationAllowedError: 7,
-      NotFoundError: 8, NotSupportedError: 9, InvalidStateError: 11,
-      SyntaxError: 12, InvalidModificationError: 13, NamespaceError: 14,
-      InvalidAccessError: 15, TypeMismatchError: 17, SecurityError: 18,
-      NetworkError: 19, AbortError: 20, URLMismatchError: 21,
-      QuotaExceededError: 22, TimeoutError: 23, DataCloneError: 25
-    };
-    g.DOMException = DOMException;
   }
-
-  if (typeof g.AbortSignal === 'undefined' || typeof g.AbortController === 'undefined') {
-    function AbortSignal() {
-      this.aborted = false;
-      this.reason = undefined;
-      this.onabort = null;
-      this._listeners = [];
-    }
-    AbortSignal.prototype.addEventListener = function (type, callback) {
-      if (type === 'abort' && typeof callback === 'function') { this._listeners.push(callback); }
+  if (typeof String.prototype.repeat !== "function") {
+    String.prototype.repeat = function repeat(count) {
+      var text = String(this), size = Math.floor(Number(count));
+      if (!isFinite(size) || size < 0) throw new RangeError("Invalid count value");
+      if (size && text.length > 0x1fffffff / size) throw new RangeError("Invalid string length");
+      var result = "";
+      while (size > 0) { if (size % 2 === 1) result += text; size = Math.floor(size / 2); if (size) text += text; }
+      return result;
     };
-    AbortSignal.prototype.removeEventListener = function (type, callback) {
-      if (type !== 'abort') { return; }
-      var remaining = [];
-      for (var i = 0; i < this._listeners.length; i++) {
-        if (this._listeners[i] !== callback) { remaining.push(this._listeners[i]); }
+  }
+  if (typeof String.prototype.padEnd !== "function") {
+    String.prototype.padEnd = function padEnd(targetLength, fillString) {
+      var text = String(this), length = Math.floor(Number(targetLength)) || 0;
+      if (length <= text.length) return text;
+      var fill = fillString === undefined ? " " : String(fillString);
+      if (!fill) return text;
+      while (text.length < length) text += fill.slice(0, length - text.length);
+      return text;
+    };
+  }
+  if (typeof String.prototype.padStart !== "function") {
+    String.prototype.padStart = function padStart(targetLength, fillString) {
+      var text = String(this), length = Math.floor(Number(targetLength)) || 0;
+      if (length <= text.length) return text;
+      var fill = fillString === undefined ? " " : String(fillString);
+      if (!fill) return text;
+      while (text.length < length) text = fill.slice(0, length - text.length) + text;
+      return text;
+    };
+  }
+  if (typeof String.prototype.trimStart !== "function") {
+    String.prototype.trimStart = function trimStart() { return String(this).replace(/^\s+/, ""); };
+  }
+  if (typeof String.prototype.trimEnd !== "function") {
+    String.prototype.trimEnd = function trimEnd() { return String(this).replace(/\s+$/, ""); };
+  }
+  if (typeof String.prototype.charAt === "undefined") {
+    String.prototype.charAt = function (position) {
+      var text = String(this), index = Number(position) || 0;
+      index = index < 0 ? Math.ceil(index) : Math.floor(index);
+      return index < 0 || index >= text.length ? "" : text.slice(index, index + 1);
+    };
+  }
+  if (typeof String.prototype.substr === 'undefined') {
+    String.prototype.substr = function (start, length) {
+      var text = String(this), size = text.length;
+      var first = Number(start) || 0;
+      first = first < 0 ? Math.max(size + Math.ceil(first), 0) : Math.min(Math.floor(first), size);
+      var count = arguments.length < 2 ? size : Math.max(Number(length) || 0, 0);
+      return text.substring(first, Math.min(first + Math.floor(count), size));
+    };
+  }
+  if (typeof g.atob === 'undefined' || typeof g.btoa === 'undefined') {
+    var alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    function btoa(value) {
+      var input = String(value), output = '';
+      for (var i = 0; i < input.length; i += 3) {
+        var a = input.charCodeAt(i), hasB = i + 1 < input.length, hasC = i + 2 < input.length;
+        var b = hasB ? input.charCodeAt(i + 1) : 0;
+        var c = hasC ? input.charCodeAt(i + 2) : 0;
+        if (a > 255 || b > 255 || c > 255) { throw new g.DOMException('The string contains characters outside of the Latin1 range.', 'InvalidCharacterError'); }
+        output += alphabet.charAt(a >> 2);
+        output += alphabet.charAt(((a & 3) << 4) | (b >> 4));
+        output += hasB ? alphabet.charAt(((b & 15) << 2) | (c >> 6)) : '=';
+        output += hasC ? alphabet.charAt(c & 63) : '=';
       }
-      this._listeners = remaining;
-    };
-    AbortSignal.prototype.throwIfAborted = function () {
-      if (this.aborted) { throw this.reason; }
-    };
-    AbortSignal.abort = function (reason) {
-      var signal = new AbortSignal();
-      signal.aborted = true;
-      signal.reason = arguments.length ? reason : new g.DOMException('The operation was aborted.', 'AbortError');
-      return signal;
-    };
-    function AbortController() { this.signal = new AbortSignal(); }
-    AbortController.prototype.abort = function (reason) {
-      var signal = this.signal;
-      if (signal.aborted) { return; }
-      signal.aborted = true;
-      signal.reason = arguments.length ? reason : new g.DOMException('The operation was aborted.', 'AbortError');
-      var event = { type: 'abort', target: signal, currentTarget: signal };
-      var listeners = signal._listeners.slice();
-      for (var i = 0; i < listeners.length; i++) { listeners[i].call(signal, event); }
-      if (typeof signal.onabort === 'function') { signal.onabort.call(signal, event); }
-    };
-    define('AbortSignal', AbortSignal);
-    g.AbortController = AbortController;
+      return output;
+    }
+    function atob(value) {
+      var source = String(value), input = '';
+      for (var sourceIndex = 0; sourceIndex < source.length; sourceIndex++) {
+        var whitespace = source.charAt(sourceIndex);
+        if (whitespace !== ' ' && whitespace !== '\t' && whitespace !== '\n' &&
+            whitespace !== '\r' && whitespace !== '\f') { input += whitespace; }
+      }
+      if (input.length % 4 === 1) { throw new g.DOMException('The string to be decoded is not correctly encoded.', 'InvalidCharacterError'); }
+      var output = '', buffer = 0, bits = 0, padding = false;
+      for (var i = 0; i < input.length; i++) {
+        var character = input.charAt(i);
+        if (character === '=') {
+          padding = true;
+          if (i < input.length - 2 || (input.length - i) > 2) {
+            throw new g.DOMException('The string to be decoded is not correctly encoded.', 'InvalidCharacterError');
+          }
+          continue;
+        }
+        if (padding) { throw new g.DOMException('The string to be decoded is not correctly encoded.', 'InvalidCharacterError'); }
+        var digit = alphabet.indexOf(character);
+        if (digit < 0) { throw new g.DOMException('The string to be decoded is not correctly encoded.', 'InvalidCharacterError'); }
+        buffer = (buffer << 6) | digit;
+        bits += 6;
+        if (bits >= 8) { bits -= 8; output += String.fromCharCode((buffer >> bits) & 255); }
+      }
+      if (bits === 6 || (bits && (buffer & ((1 << bits) - 1)) !== 0)) {
+        throw new g.DOMException('The string to be decoded is not correctly encoded.', 'InvalidCharacterError');
+      }
+      return output;
+    }
+    if (typeof g.btoa === 'undefined') { g.btoa = btoa; }
+    if (typeof g.atob === 'undefined') { g.atob = atob; }
   }
-
+})(globalThis);"#,
+    ),
+    (
+        "compat-cssom",
+        r#"(function (g) {
+  'use strict';
   // Constructable stylesheets. Lit builds that assume them assign
   // root.adoptedStyleSheets unconditionally; the adopted rules are rendered
   // as one managed <style> at the end of the root, after its own sheets.
@@ -436,46 +501,7 @@ const COMPAT: &str = r#"(function (g) {
           && 'cssRules' in value && 'ownerNode' in value;
       }
     });
-    define('CSSStyleSheet', CSSStyleSheet);
-  }
-
-  // CSSOM rule interfaces. Rules are native objects (or plain ones from the
-  // constructable sheet above); each interface recognises a rule by its
-  // `type`, the CSSRule constant it reports.
-  if (typeof g.CSSRule === 'undefined') {
-    var ruleTypes = {
-      CSSRule: null, CSSStyleRule: 1, CSSImportRule: 3, CSSMediaRule: 4, CSSFontFaceRule: 5,
-      CSSPageRule: 6, CSSKeyframesRule: 7, CSSKeyframeRule: 8, CSSNamespaceRule: 10,
-      CSSSupportsRule: 12, CSSLayerBlockRule: 0, CSSContainerRule: 0
-    };
-    var ruleConstants = {
-      STYLE_RULE: 1, CHARSET_RULE: 2, IMPORT_RULE: 3, MEDIA_RULE: 4, FONT_FACE_RULE: 5,
-      PAGE_RULE: 6, KEYFRAMES_RULE: 7, KEYFRAME_RULE: 8, NAMESPACE_RULE: 10, SUPPORTS_RULE: 12
-    };
-    var isRule = function (value) {
-      return value !== null && typeof value === 'object' && typeof value.type === 'number'
-        && typeof value.cssText === 'string';
-    };
-    var CSSRule = function CSSRule() { throw new TypeError('Illegal constructor'); };
-    Object.keys(ruleConstants).forEach(function (name) {
-      Object.defineProperty(CSSRule, name, { value: ruleConstants[name], enumerable: true });
-      Object.defineProperty(CSSRule.prototype, name, { value: ruleConstants[name], enumerable: true });
-    });
-    Object.defineProperty(CSSRule, Symbol.hasInstance, { configurable: true, value: isRule });
-    define('CSSRule', CSSRule);
-    Object.keys(ruleTypes).forEach(function (name) {
-      if (name === 'CSSRule') { return; }
-      var type = ruleTypes[name];
-      var Interface = function () { throw new TypeError('Illegal constructor'); };
-      Object.defineProperty(Interface, 'name', { value: name });
-      Interface.prototype = Object.create(CSSRule.prototype, { constructor: { value: Interface, configurable: true, writable: true } });
-      Object.setPrototypeOf(Interface, CSSRule);
-      Object.defineProperty(Interface, Symbol.hasInstance, {
-        configurable: true,
-        value: function (value) { return isRule(value) && type !== 0 && value.type === type; }
-      });
-      define(name, Interface);
-    });
+    g.CSSStyleSheet = CSSStyleSheet;
   }
   if (typeof g.StyleSheet === 'undefined' && typeof g.CSSStyleSheet === 'function') {
     var StyleSheet = function StyleSheet() { throw new TypeError('Illegal constructor'); };
@@ -483,96 +509,14 @@ const COMPAT: &str = r#"(function (g) {
       configurable: true,
       value: function (value) { return value instanceof g.CSSStyleSheet; }
     });
-    define('StyleSheet', StyleSheet);
+    g.StyleSheet = StyleSheet;
   }
-
-  // UI Events interfaces. Events are native objects; each interface recognises
-  // an event by its type, and constructing one makes a native Event of that type.
-  if (typeof g.Event === 'function') {
-    var eventFamilies = {
-      UIEvent: /^(?:load|unload|abort|error|select|resize|scroll|focus|blur|focusin|focusout|click|dblclick|auxclick|contextmenu|mouse\w+|pointer\w+|wheel|key\w+|beforeinput|input|composition\w+|touch\w+|drag\w*|drop)$/,
-      FocusEvent: /^(?:focus|blur|focusin|focusout)$/,
-      MouseEvent: /^(?:click|dblclick|auxclick|contextmenu|mouse\w+|pointer\w+|wheel|drag\w*|drop)$/,
-      PointerEvent: /^(?:pointer\w+|click|auxclick|contextmenu)$/,
-      WheelEvent: /^wheel$/,
-      DragEvent: /^(?:drag\w*|drop)$/,
-      KeyboardEvent: /^key(?:down|up|press)$/,
-      InputEvent: /^(?:beforeinput|input)$/,
-      CompositionEvent: /^composition\w+$/,
-      TouchEvent: /^touch\w+$/,
-      SubmitEvent: /^submit$/,
-      ClipboardEvent: /^(?:copy|cut|paste)$/,
-      HashChangeEvent: /^hashchange$/,
-      StorageEvent: /^storage$/,
-      ErrorEvent: /^error$/,
-      MessageEvent: /^(?:message|messageerror)$/,
-      ProgressEvent: /^(?:loadstart|progress|load|loadend|abort|error|timeout)$/,
-      AnimationEvent: /^animation\w+$/,
-      TransitionEvent: /^transition\w+$/
-    };
-    var NativeEvent = g.Event;
-    if (NativeEvent.prototype && typeof NativeEvent.prototype.initEvent !== 'function') {
-      NativeEvent.prototype.initEvent = function (type, bubbles, cancelable) {
-        return this.initEvent(type, bubbles, cancelable);
-      };
-    }
-    Object.keys(eventFamilies).forEach(function (name) {
-      if (typeof g[name] !== 'undefined') { return; }
-      var family = eventFamilies[name];
-      var isUiFamily = /^(?:UI|Focus|Mouse|Pointer|Wheel|Drag|Keyboard|Input|Composition|Touch)Event$/.test(name);
-      var Interface = function (type, init) {
-        if (arguments.length < 1) { throw new TypeError("Failed to construct '" + name + "': 1 argument required"); }
-        if (isUiFamily && (init == null || typeof init.detail !== 'number')) {
-          var patched = {};
-          if (init != null && typeof init === 'object') {
-            var keys = Object.keys(init);
-            for (var i = 0; i < keys.length; i++) { patched[keys[i]] = init[keys[i]]; }
-          }
-          patched.detail = 0;
-          return new NativeEvent(type, patched);
-        }
-        return new NativeEvent(type, init);
-      };
-      Object.defineProperty(Interface, 'name', { value: name });
-      var parentProto = (name === 'MouseEvent' && g.UIEvent && g.UIEvent.prototype)
-        || ((name === 'PointerEvent' || name === 'WheelEvent' || name === 'DragEvent') && g.MouseEvent && g.MouseEvent.prototype)
-        || (isUiFamily && name !== 'UIEvent' && g.UIEvent && g.UIEvent.prototype)
-        || NativeEvent.prototype
-        || Object.prototype;
-      Interface.prototype = Object.create(parentProto, { constructor: { value: Interface, configurable: true, writable: true } });
-      if (name === 'UIEvent') {
-        Interface.prototype.initUIEvent = function (type, bubbles, cancelable, view, detail) {
-          return this.initUIEvent(type, bubbles, cancelable, view, detail);
-        };
-      }
-      if (name === 'MouseEvent') {
-        Interface.prototype.initMouseEvent = function (type, bubbles, cancelable, view, detail, screenX, screenY, clientX, clientY, ctrlKey, altKey, shiftKey, metaKey, button, relatedTarget) {
-          return this.initMouseEvent(type, bubbles, cancelable, view, detail, screenX, screenY, clientX, clientY, ctrlKey, altKey, shiftKey, metaKey, button, relatedTarget);
-        };
-        Interface.prototype.getModifierState = function (key) {
-          return this.getModifierState(key);
-        };
-      }
-      if (name === 'KeyboardEvent') {
-        Interface.prototype.getModifierState = function (key) {
-          return this.getModifierState(key);
-        };
-        [['DOM_KEY_LOCATION_STANDARD', 0], ['DOM_KEY_LOCATION_LEFT', 1], ['DOM_KEY_LOCATION_RIGHT', 2], ['DOM_KEY_LOCATION_NUMPAD', 3]].forEach(function (c) {
-          Object.defineProperty(Interface, c[0], { value: c[1], enumerable: true });
-          Object.defineProperty(Interface.prototype, c[0], { value: c[1], enumerable: true });
-        });
-      }
-      Object.defineProperty(Interface, Symbol.hasInstance, {
-        configurable: true,
-        value: function (value) {
-          return value !== null && typeof value === 'object' && typeof value.type === 'string'
-            && typeof value.preventDefault === 'function' && family.test(value.type);
-        }
-      });
-      define(name, Interface);
-    });
-  }
-
+})(globalThis);"#,
+    ),
+    (
+        "compat-dom-parser",
+        r#"(function (g) {
+  'use strict';
   // DOMParser and document.implementation.createHTMLDocument as a detached
   // html/head/body tree in this document, wrapped in a document-shaped object.
   // innerHTML on detached elements runs no script, as an inert document's
@@ -669,7 +613,7 @@ const COMPAT: &str = r#"(function (g) {
       }
       return doc;
     };
-    define('DOMParser', DOMParser);
+    g.DOMParser = DOMParser;
     if (g.Document && g.Document.prototype && !('implementation' in document)) {
       var implementation = {
         createHTMLDocument: function (title) { return inertDocument(title === undefined ? '' : title); },
@@ -706,8 +650,1005 @@ const COMPAT: &str = r#"(function (g) {
     };
     function XMLSerializer() {}
     XMLSerializer.prototype.serializeToString = function (node) { return serializeNode(node); };
-    define('XMLSerializer', XMLSerializer);
+    g.XMLSerializer = XMLSerializer;
   }
+})(globalThis);"#,
+    ),
+    (
+        "compat-traversal",
+        r#"(function (g) {
+  'use strict';
+  // DOM traversal (DOM standard, section 6): TreeWalker and NodeIterator over the
+  // live tree through parentNode, firstChild, lastChild and the sibling links.
+  function filterNode(traversal, node) {
+    if (traversal._active) { throw new g.DOMException('Filter is running', 'InvalidStateError'); }
+    var bit = 1 << (node.nodeType - 1);
+    if (!(traversal.whatToShow & bit)) { return 3; }
+    var filter = traversal.filter;
+    if (filter === null || filter === undefined) { return 1; }
+    traversal._active = true;
+    try {
+      var result = typeof filter === 'function' ? filter.call(undefined, node) : filter.acceptNode(node);
+      return Number(result) || 0;
+    } finally {
+      traversal._active = false;
+    }
+  }
+  function checkRoot(root) {
+    if (!root || typeof root.nodeType !== 'number') { throw new TypeError('Traversal root must be a Node'); }
+  }
+  function TreeWalker(root, whatToShow, filter) {
+    checkRoot(root);
+    this.root = root;
+    this.whatToShow = whatToShow === undefined ? 0xffffffff : (whatToShow >>> 0);
+    this.filter = filter === undefined ? null : filter;
+    this.currentNode = root;
+    this._active = false;
+  }
+  TreeWalker.prototype.parentNode = function () {
+    var node = this.currentNode;
+    while (node && node !== this.root) {
+      node = node.parentNode;
+      if (node && filterNode(this, node) === 1) { this.currentNode = node; return node; }
+    }
+    return null;
+  };
+  function traverseChildren(walker, first) {
+    var node = first ? walker.currentNode.firstChild : walker.currentNode.lastChild;
+    while (node) {
+      var result = filterNode(walker, node);
+      if (result === 1) { walker.currentNode = node; return node; }
+      if (result === 3) {
+        var child = first ? node.firstChild : node.lastChild;
+        if (child) { node = child; continue; }
+      }
+      while (node) {
+        var sibling = first ? node.nextSibling : node.previousSibling;
+        if (sibling) { node = sibling; break; }
+        var parent = node.parentNode;
+        if (!parent || parent === walker.root || parent === walker.currentNode) { return null; }
+        node = parent;
+      }
+    }
+    return null;
+  }
+  TreeWalker.prototype.firstChild = function () { return traverseChildren(this, true); };
+  TreeWalker.prototype.lastChild = function () { return traverseChildren(this, false); };
+  function traverseSiblings(walker, next) {
+    var node = walker.currentNode;
+    if (node === walker.root) { return null; }
+    while (true) {
+      var sibling = next ? node.nextSibling : node.previousSibling;
+      while (sibling) {
+        node = sibling;
+        var result = filterNode(walker, node);
+        if (result === 1) { walker.currentNode = node; return node; }
+        sibling = next ? node.firstChild : node.lastChild;
+        if (result === 2 || !sibling) { sibling = next ? node.nextSibling : node.previousSibling; }
+      }
+      node = node.parentNode;
+      if (!node || node === walker.root) { return null; }
+      if (filterNode(walker, node) === 1) { return null; }
+    }
+  }
+  TreeWalker.prototype.nextSibling = function () { return traverseSiblings(this, true); };
+  TreeWalker.prototype.previousSibling = function () { return traverseSiblings(this, false); };
+  TreeWalker.prototype.previousNode = function () {
+    var node = this.currentNode;
+    while (node !== this.root) {
+      var sibling = node.previousSibling;
+      while (sibling) {
+        node = sibling;
+        var result = filterNode(this, node);
+        while (result !== 2 && node.lastChild) {
+          node = node.lastChild;
+          result = filterNode(this, node);
+        }
+        if (result === 1) { this.currentNode = node; return node; }
+        sibling = node.previousSibling;
+      }
+      if (node === this.root || !node.parentNode) { return null; }
+      node = node.parentNode;
+      if (filterNode(this, node) === 1) { this.currentNode = node; return node; }
+    }
+    return null;
+  };
+  TreeWalker.prototype.nextNode = function () {
+    var node = this.currentNode, result = 1;
+    while (true) {
+      while (result !== 2 && node.firstChild) {
+        node = node.firstChild;
+        result = filterNode(this, node);
+        if (result === 1) { this.currentNode = node; return node; }
+      }
+      var sibling = null, temporary = node;
+      while (temporary) {
+        if (temporary === this.root) { return null; }
+        sibling = temporary.nextSibling;
+        if (sibling) { node = sibling; break; }
+        temporary = temporary.parentNode;
+      }
+      if (!temporary) { return null; }
+      result = filterNode(this, node);
+      if (result === 1) { this.currentNode = node; return node; }
+    }
+  };
+  function NodeIterator(root, whatToShow, filter) {
+    checkRoot(root);
+    this.root = root;
+    this.referenceNode = root;
+    this.pointerBeforeReferenceNode = true;
+    this.whatToShow = whatToShow === undefined ? 0xffffffff : (whatToShow >>> 0);
+    this.filter = filter === undefined ? null : filter;
+    this._active = false;
+  }
+  function following(node, root) {
+    if (node.firstChild) { return node.firstChild; }
+    while (node && node !== root) {
+      if (node.nextSibling) { return node.nextSibling; }
+      node = node.parentNode;
+    }
+    return null;
+  }
+  function preceding(node, root) {
+    if (node === root) { return null; }
+    var sibling = node.previousSibling;
+    if (!sibling) { return node.parentNode; }
+    while (sibling.lastChild) { sibling = sibling.lastChild; }
+    return sibling;
+  }
+  function traverseIterator(iterator, next) {
+    var node = iterator.referenceNode, before = iterator.pointerBeforeReferenceNode;
+    while (true) {
+      if (next) {
+        if (!before) { node = following(node, iterator.root); if (!node) { return null; } }
+        else { before = false; }
+      } else {
+        if (before) { node = preceding(node, iterator.root); if (!node) { return null; } }
+        else { before = true; }
+      }
+      if (filterNode(iterator, node) === 1) { break; }
+    }
+    iterator.referenceNode = node;
+    iterator.pointerBeforeReferenceNode = before;
+    return node;
+  }
+  NodeIterator.prototype.nextNode = function () { return traverseIterator(this, true); };
+  NodeIterator.prototype.previousNode = function () { return traverseIterator(this, false); };
+  NodeIterator.prototype.detach = function () {};
+  if (typeof g.TreeWalker === 'undefined') { g.TreeWalker = TreeWalker; }
+  if (typeof g.NodeIterator === 'undefined') { g.NodeIterator = NodeIterator; }
+  function createTreeWalker(root, whatToShow, filter) { return new g.TreeWalker(root, whatToShow, filter); }
+  function createNodeIterator(root, whatToShow, filter) { return new g.NodeIterator(root, whatToShow, filter); }
+  var targets = [];
+  if (g.Document && g.Document.prototype) { targets.push(g.Document.prototype); }
+  if (g.document) { targets.push(g.document); }
+  for (var t = 0; t < targets.length; t++) {
+    try {
+      if (typeof targets[t].createTreeWalker !== 'function') { targets[t].createTreeWalker = createTreeWalker; }
+      if (typeof targets[t].createNodeIterator !== 'function') { targets[t].createNodeIterator = createNodeIterator; }
+    } catch (error) {}
+  }
+})(globalThis);"#,
+    ),
+    (
+        "compat-observers",
+        r#"(function (g) {
+  'use strict';
+  // Initial observation records are delivered after the observing script
+  // returns, as in browsers, never synchronously inside observe().
+  function observerDelivery(callback) {
+    if (typeof g.queueMicrotask === 'function') { g.queueMicrotask(callback); }
+    else if (typeof g.Promise === 'function') { g.Promise.resolve().then(callback); }
+    else if (typeof g.setTimeout === 'function') { g.setTimeout(callback, 0); }
+  }
+
+  if (typeof g.ResizeObserver === 'undefined') {
+    function ResizeObserver(callback) {
+      if (typeof callback !== 'function') { throw new g.TypeError('ResizeObserver callback must be callable'); }
+      this._callback = callback;
+      this._targets = [];
+    }
+    ResizeObserver.prototype.observe = function (target) {
+      if (!target || this._targets.indexOf(target) >= 0) { return; }
+      this._targets.push(target);
+      var rect = typeof target.getBoundingClientRect === 'function'
+        ? target.getBoundingClientRect() : { x: 0, y: 0, width: 0, height: 0, top: 0, right: 0, bottom: 0, left: 0 };
+      var entry = { target: target, contentRect: rect, contentBoxSize: [{ inlineSize: rect.width || 0, blockSize: rect.height || 0 }], borderBoxSize: [{ inlineSize: rect.width || 0, blockSize: rect.height || 0 }], devicePixelContentBoxSize: [{ inlineSize: rect.width || 0, blockSize: rect.height || 0 }] };
+      var observer = this;
+      observerDelivery(function () {
+        if (observer._targets.indexOf(target) >= 0) { observer._callback([entry], observer); }
+      });
+    };
+    ResizeObserver.prototype.unobserve = function (target) {
+      var index = this._targets.indexOf(target);
+      if (index >= 0) { this._targets.splice(index, 1); }
+    };
+    ResizeObserver.prototype.disconnect = function () { this._targets = []; };
+    g.ResizeObserver = ResizeObserver;
+  }
+
+  if (typeof g.IntersectionObserver === 'undefined') {
+    function IntersectionObserver(callback, options) {
+      if (typeof callback !== 'function') { throw new g.TypeError('IntersectionObserver callback must be callable'); }
+      this._callback = callback;
+      this._targets = [];
+      this.root = options && options.root || null;
+      this.rootMargin = options && options.rootMargin || '0px';
+      this.thresholds = options && options.threshold !== undefined
+        ? (Array.isArray(options.threshold) ? options.threshold.slice() : [options.threshold]) : [0];
+    }
+    IntersectionObserver.prototype.observe = function (target) {
+      if (!target || this._targets.indexOf(target) >= 0) { return; }
+      this._targets.push(target);
+      var rect = typeof target.getBoundingClientRect === 'function'
+        ? target.getBoundingClientRect() : { x: 0, y: 0, width: 0, height: 0, top: 0, right: 0, bottom: 0, left: 0 };
+      var width = Number(g.innerWidth) || 0, height = Number(g.innerHeight) || 0;
+      var left = Math.max(0, rect.left || 0), top = Math.max(0, rect.top || 0);
+      var right = Math.min(width, rect.right === undefined ? left + (rect.width || 0) : rect.right);
+      var bottom = Math.min(height, rect.bottom === undefined ? top + (rect.height || 0) : rect.bottom);
+      var intersectionWidth = Math.max(0, right - left), intersectionHeight = Math.max(0, bottom - top);
+      var area = Math.max(0, rect.width || 0) * Math.max(0, rect.height || 0);
+      var intersectionArea = intersectionWidth * intersectionHeight;
+      var entry = {
+        time: g.performance && typeof g.performance.now === 'function' ? g.performance.now() : 0,
+        target: target, rootBounds: null, boundingClientRect: rect,
+        intersectionRect: { x: left, y: top, left: left, top: top, right: right, bottom: bottom, width: intersectionWidth, height: intersectionHeight },
+        isIntersecting: intersectionWidth > 0 && intersectionHeight > 0,
+        intersectionRatio: area > 0 ? intersectionArea / area : 0
+      };
+      var observer = this;
+      observerDelivery(function () {
+        if (observer._targets.indexOf(target) >= 0) { observer._callback([entry], observer); }
+      });
+    };
+    IntersectionObserver.prototype.unobserve = function (target) {
+      var index = this._targets.indexOf(target);
+      if (index >= 0) { this._targets.splice(index, 1); }
+    };
+    IntersectionObserver.prototype.disconnect = function () { this._targets = []; };
+    IntersectionObserver.prototype.takeRecords = function () { return []; };
+    g.IntersectionObserver = IntersectionObserver;
+  }
+})(globalThis);"#,
+    ),
+    (
+        "compat-path2d",
+        r#"(function (g) {
+  'use strict';
+  if (typeof g.Path2D === 'undefined') {
+    function finiteNumber(value) {
+      var number = Number(value);
+      if (!Number.isFinite(number)) { throw new g.TypeError('Path coordinates must be finite numbers'); }
+      return number;
+    }
+    function requireArgs(args, count, name) {
+      if (args.length < count) { throw new g.TypeError("Failed to execute '" + name + "': not enough arguments"); }
+    }
+    function copyCommands(commands) {
+      var copy = [];
+      for (var i = 0; i < commands.length; i++) {
+        copy.push({ op: commands[i].op, n: commands[i].n.slice(), matrix: commands[i].matrix.slice() });
+      }
+      return copy;
+    }
+    function command(op, values, matrix) { return { op: op, n: values, matrix: matrix || [1, 0, 0, 1, 0, 0] }; }
+    function composeMatrix(outer, inner) {
+      return [outer[0] * inner[0] + outer[2] * inner[1], outer[1] * inner[0] + outer[3] * inner[1],
+        outer[0] * inner[2] + outer[2] * inner[3], outer[1] * inner[2] + outer[3] * inner[3],
+        outer[0] * inner[4] + outer[2] * inner[5] + outer[4], outer[1] * inner[4] + outer[3] * inner[5] + outer[5]];
+    }
+    function matrixValues(matrix) {
+      if (matrix === undefined || matrix === null) { return [1, 0, 0, 1, 0, 0]; }
+      var a = matrix.a !== undefined ? matrix.a : matrix.m11;
+      var b = matrix.b !== undefined ? matrix.b : matrix.m12;
+      var c = matrix.c !== undefined ? matrix.c : matrix.m21;
+      var d = matrix.d !== undefined ? matrix.d : matrix.m22;
+      var e = matrix.e !== undefined ? matrix.e : matrix.m41;
+      var f = matrix.f !== undefined ? matrix.f : matrix.m42;
+      var values = [a === undefined ? 1 : a, b === undefined ? 0 : b, c === undefined ? 0 : c,
+        d === undefined ? 1 : d, e === undefined ? 0 : e, f === undefined ? 0 : f];
+      for (var i = 0; i < values.length; i++) { values[i] = finiteNumber(values[i]); }
+      return values;
+    }
+    function Path2D(path) {
+      if (!(this instanceof Path2D)) { throw new g.TypeError("Failed to construct 'Path2D': use new"); }
+      this._commands = [];
+      if (path === undefined) { return; }
+      if (path instanceof Path2D) { this._commands = copyCommands(path._commands); return; }
+      if (typeof path === 'string') {
+        if (typeof g.__chuzzCanvas2D !== 'function') { throw new g.DOMException('SVG path parsing is unavailable.', 'NotSupportedError'); }
+        var parsed = g.__chuzzCanvas2D({ action: 'path', value: path });
+        if (!Array.isArray(parsed)) { throw new g.SyntaxError('The SVG path data is invalid.'); }
+        this._commands = copyCommands(parsed);
+        return;
+      }
+      throw new g.TypeError('Path2D argument must be a Path2D or SVG path string');
+    }
+    Path2D.prototype.addPath = function (path, transform) {
+      requireArgs(arguments, 1, 'addPath');
+      if (!(path instanceof Path2D)) { throw new g.TypeError("Failed to execute 'addPath': argument is not a Path2D"); }
+      var matrix = matrixValues(transform);
+      var commands = copyCommands(path._commands);
+      for (var i = 0; i < commands.length; i++) { commands[i].matrix = composeMatrix(matrix, commands[i].matrix); }
+      for (var j = 0; j < commands.length; j++) { this._commands.push(commands[j]); }
+    };
+    Path2D.prototype.moveTo = function (x, y) { requireArgs(arguments, 2, 'moveTo'); this._commands.push(command('moveTo', [finiteNumber(x), finiteNumber(y)])); };
+    Path2D.prototype.lineTo = function (x, y) { requireArgs(arguments, 2, 'lineTo'); this._commands.push(command('lineTo', [finiteNumber(x), finiteNumber(y)])); };
+    Path2D.prototype.bezierCurveTo = function (a, b, c, d, e, f) {
+      requireArgs(arguments, 6, 'bezierCurveTo');
+      this._commands.push(command('bezierCurveTo', [finiteNumber(a), finiteNumber(b), finiteNumber(c), finiteNumber(d), finiteNumber(e), finiteNumber(f)]));
+    };
+    Path2D.prototype.quadraticCurveTo = function (a, b, c, d) {
+      requireArgs(arguments, 4, 'quadraticCurveTo');
+      this._commands.push(command('quadraticCurveTo', [finiteNumber(a), finiteNumber(b), finiteNumber(c), finiteNumber(d)]));
+    };
+    Path2D.prototype.arc = function (x, y, radius, start, end, counterclockwise) {
+      requireArgs(arguments, 5, 'arc');
+      x = finiteNumber(x); y = finiteNumber(y); radius = finiteNumber(radius); start = finiteNumber(start); end = finiteNumber(end);
+      if (radius < 0) { throw new g.DOMException('The radius provided is negative.', 'IndexSizeError'); }
+      this._commands.push(command('arc', [x, y, radius, start, end, !!counterclockwise ? 1 : 0]));
+    };
+    Path2D.prototype.arcTo = function (x1, y1, x2, y2, radius) {
+      requireArgs(arguments, 5, 'arcTo');
+      x1 = finiteNumber(x1); y1 = finiteNumber(y1); x2 = finiteNumber(x2); y2 = finiteNumber(y2); radius = finiteNumber(radius);
+      if (radius < 0) { throw new g.DOMException('The radius provided is negative.', 'IndexSizeError'); }
+      this._commands.push(command('arcTo', [x1, y1, x2, y2, radius]));
+    };
+    Path2D.prototype.ellipse = function (x, y, rx, ry, rotation, start, end, counterclockwise) {
+      requireArgs(arguments, 7, 'ellipse');
+      x = finiteNumber(x); y = finiteNumber(y); rx = finiteNumber(rx); ry = finiteNumber(ry);
+      rotation = finiteNumber(rotation); start = finiteNumber(start); end = finiteNumber(end);
+      if (rx < 0 || ry < 0) { throw new g.DOMException('The radii provided are negative.', 'IndexSizeError'); }
+      this._commands.push(command('ellipse', [x, y, rx, ry, rotation, start, end, !!counterclockwise ? 1 : 0]));
+    };
+    Path2D.prototype.rect = function (x, y, width, height) {
+      requireArgs(arguments, 4, 'rect');
+      this._commands.push(command('rect', [finiteNumber(x), finiteNumber(y), finiteNumber(width), finiteNumber(height)]));
+    };
+    Path2D.prototype.roundRect = function (x, y, width, height, radii) {
+      requireArgs(arguments, 4, 'roundRect');
+      x = finiteNumber(x); y = finiteNumber(y); width = finiteNumber(width); height = finiteNumber(height);
+      var list = arguments.length < 5 || radii === undefined ? [0] : Array.isArray(radii) ? radii.slice() : [radii];
+      if (list.length < 1 || list.length > 4) { throw new g.RangeError('roundRect radii must contain between one and four values'); }
+      for (var i = 0; i < list.length; i++) {
+        var radius = list[i], pair = Array.isArray(radius) ? radius.slice() :
+          radius && typeof radius === 'object' ? [radius.x === undefined ? 0 : radius.x, radius.y === undefined ? 0 : radius.y] : [radius, radius];
+        if (pair.length !== 2) { throw new g.TypeError('Each roundRect radius must be a number or pair'); }
+        pair[0] = finiteNumber(pair[0]); pair[1] = finiteNumber(pair[1]);
+        if (pair[0] < 0 || pair[1] < 0) { throw new g.DOMException('The radii provided are negative.', 'IndexSizeError'); }
+        list[i] = pair;
+      }
+      var expanded = list.length === 1 ? [list[0], list[0], list[0], list[0]] :
+        list.length === 2 ? [list[0], list[1], list[0], list[1]] :
+        list.length === 3 ? [list[0], list[1], list[2], list[1]] : list;
+      if (width < 0) { x += width; width = -width; expanded = [expanded[1], expanded[0], expanded[3], expanded[2]]; }
+      if (height < 0) { y += height; height = -height; expanded = [expanded[3], expanded[2], expanded[1], expanded[0]]; }
+      var values = [x, y, width, height];
+      for (var j = 0; j < expanded.length; j++) { values.push(expanded[j][0], expanded[j][1]); }
+      this._commands.push(command('roundRect', values));
+    };
+    Path2D.prototype.closePath = function () { this._commands.push(command('closePath', [])); };
+    g.Path2D = Path2D;
+  }
+})(globalThis);"#,
+    ),
+    (
+        "compat-legacy-uri",
+        r#"(function (g) {
+  'use strict';
+  if (typeof g.escape === 'undefined') {
+    g.escape = function (value) {
+      var input = String(value), output = '', hex = '0123456789ABCDEF';
+      for (var i = 0; i < input.length; i++) {
+        var code = input.charCodeAt(i);
+        if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122) ||
+            (code >= 48 && code <= 57) || code === 64 || code === 42 ||
+            code === 95 || code === 43 || code === 45 || code === 46 || code === 47) {
+          output += input.charAt(i);
+        } else if (code < 256) {
+          output += '%' + hex.charAt((code >> 4) & 15) + hex.charAt(code & 15);
+        } else {
+          output += '%u' + hex.charAt((code >> 12) & 15) + hex.charAt((code >> 8) & 15) +
+            hex.charAt((code >> 4) & 15) + hex.charAt(code & 15);
+        }
+      }
+      return output;
+    };
+  }
+  if (typeof g.unescape === 'undefined') {
+    g.unescape = function (value) {
+      var input = String(value), output = '', i = 0;
+      while (i < input.length) {
+        if (input.charAt(i) === '%' && input.charAt(i + 1) === 'u' && i + 5 < input.length) {
+          var unicode = parseInt(input.substring(i + 2, i + 6), 16);
+          if (!isNaN(unicode)) { output += String.fromCharCode(unicode); i += 6; continue; }
+        }
+        if (input.charAt(i) === '%' && i + 2 < input.length) {
+          var byte = parseInt(input.substring(i + 1, i + 3), 16);
+          if (!isNaN(byte)) { output += String.fromCharCode(byte); i += 3; continue; }
+        }
+        output += input.charAt(i++);
+      }
+      return output;
+    };
+  }
+})(globalThis);"#,
+    ),
+    (
+        "compat-intl",
+        r#"(function (g) {
+  'use strict';
+  if (typeof __chuzzFormatDecimal === 'function') {
+    function NumberFormat(locales, options) {
+      if (!(this instanceof NumberFormat)) return new NumberFormat(locales, options);
+      var locale = Array.isArray(locales) ? locales[0] : locales;
+      locale = locale === undefined ? 'en-US' : String(locale);
+      options = options || {};
+      if (options.style && options.style !== 'decimal') throw new RangeError('number style is unavailable');
+      var allowed = ['style'];
+      var names = Object.keys(options);
+      for (var i = 0; i < names.length; i++) if (allowed.indexOf(names[i]) < 0) throw new RangeError('number format option is unavailable');
+      __chuzzFormatDecimal(locale, '0');
+      this.format = function (value) {
+        var number = Number(value);
+        if (!Number.isFinite(number)) throw new RangeError('non-finite number formatting is unavailable');
+        var decimal = number.toFixed(3);
+        if (decimal.indexOf('.') >= 0) {
+          while (decimal.charAt(decimal.length - 1) === '0') decimal = decimal.substring(0, decimal.length - 1);
+          if (decimal.charAt(decimal.length - 1) === '.') decimal = decimal.substring(0, decimal.length - 1);
+        }
+        if (number === 0 && 1 / number < 0) decimal = '-0';
+        return __chuzzFormatDecimal(locale, decimal);
+      };
+      this.resolvedOptions = function () { return { locale: locale, style: 'decimal', useGrouping: true }; };
+    }
+    if (!g.Intl) { g.Intl = {}; }
+    g.Intl.NumberFormat = NumberFormat;
+  }
+})(globalThis);"#,
+    ),
+    (
+        "compat-abort",
+        r#"(function (g) {
+  'use strict';
+  if (typeof g.AbortSignal === 'undefined' || typeof g.AbortController === 'undefined') {
+    function AbortSignal() {
+      this.aborted = false;
+      this.reason = undefined;
+      this.onabort = null;
+      this._listeners = [];
+    }
+    AbortSignal.prototype.addEventListener = function (type, callback) {
+      if (type === 'abort' && typeof callback === 'function') { this._listeners.push(callback); }
+    };
+    AbortSignal.prototype.removeEventListener = function (type, callback) {
+      if (type !== 'abort') { return; }
+      var remaining = [];
+      for (var i = 0; i < this._listeners.length; i++) {
+        if (this._listeners[i] !== callback) { remaining.push(this._listeners[i]); }
+      }
+      this._listeners = remaining;
+    };
+    AbortSignal.prototype.throwIfAborted = function () {
+      if (this.aborted) { throw this.reason; }
+    };
+    AbortSignal.abort = function (reason) {
+      var signal = new AbortSignal();
+      signal.aborted = true;
+      signal.reason = arguments.length ? reason : new g.DOMException('The operation was aborted.', 'AbortError');
+      return signal;
+    };
+    function AbortController() { this.signal = new AbortSignal(); }
+    AbortController.prototype.abort = function (reason) {
+      var signal = this.signal;
+      if (signal.aborted) { return; }
+      signal.aborted = true;
+      signal.reason = arguments.length ? reason : new g.DOMException('The operation was aborted.', 'AbortError');
+      var event = { type: 'abort', target: signal, currentTarget: signal };
+      var listeners = signal._listeners.slice();
+      for (var i = 0; i < listeners.length; i++) { listeners[i].call(signal, event); }
+      if (typeof signal.onabort === 'function') { signal.onabort.call(signal, event); }
+    };
+    if (typeof g.AbortSignal === 'undefined') { g.AbortSignal = AbortSignal; }
+    g.AbortController = AbortController;
+  }
+})(globalThis);"#,
+    ),
+    (
+        "compat-binary",
+        r#"(function (g) {
+  'use strict';
+  if (typeof g.TextEncoder === 'undefined' && typeof __chuzzEncodeUtf8 === 'function') {
+    function TextEncoder() { this.encoding = 'utf-8'; }
+    TextEncoder.prototype.encode = function (text) { return __chuzzEncodeUtf8(text === undefined ? '' : String(text)); };
+    g.TextEncoder = TextEncoder;
+  }
+  if (typeof g.TextDecoder === 'undefined' && typeof __chuzzDecodeUtf8 === 'function') {
+    function TextDecoder(label) {
+      var normalized = label === undefined ? 'utf-8' : String(label).toLowerCase();
+      if (normalized !== 'utf-8' && normalized !== 'utf8') { throw new RangeError('The encoding label is unsupported.'); }
+      this.encoding = 'utf-8';
+    }
+    TextDecoder.prototype.decode = function (input) {
+      if (input === undefined) { return ''; }
+      return __chuzzDecodeUtf8(__chuzzCopyBytes(input));
+    };
+    g.TextDecoder = TextDecoder;
+  }
+  if (typeof g.Blob === 'undefined' && typeof __chuzzEncodeUtf8 === 'function') {
+    function Blob(parts, options) {
+      var pieces = [], total = 0, list = parts || [];
+      for (var i = 0; i < list.length; i++) {
+        var part = list[i], bytes;
+        if (typeof part === 'string') { bytes = __chuzzEncodeUtf8(part); }
+        else { bytes = __chuzzCopyBytes(part); }
+        pieces.push(bytes); total += bytes.length;
+      }
+      var joined = new Uint8Array(total), offset = 0;
+      for (var p = 0; p < pieces.length; p++) { joined.set(pieces[p], offset); offset += pieces[p].length; }
+      this._bytes = joined;
+      this.size = total;
+      this.type = options && options.type ? String(options.type).toLowerCase() : '';
+    }
+    Blob.prototype.arrayBuffer = function () { return Promise.resolve(this._bytes.buffer); };
+    Blob.prototype.text = function () { return Promise.resolve(__chuzzDecodeUtf8(this._bytes)); };
+    g.Blob = Blob;
+  }
+})(globalThis);"#,
+    ),
+    (
+        "compat-message-channel",
+        r#"(function (g) {
+  'use strict';
+  if (typeof g.MessageChannel === 'undefined') {
+    function MessagePort() { this.onmessage = null; this._listeners = []; this._closed = false; this._peer = null; }
+    MessagePort.prototype.addEventListener = function (type, callback) {
+      if (type === 'message' && typeof callback === 'function') { this._listeners.push(callback); }
+    };
+    MessagePort.prototype.removeEventListener = function (type, callback) {
+      if (type !== 'message') { return; }
+      var kept = [];
+      for (var i = 0; i < this._listeners.length; i++) { if (this._listeners[i] !== callback) { kept.push(this._listeners[i]); } }
+      this._listeners = kept;
+    };
+    MessagePort.prototype.close = function () { this._closed = true; };
+    MessagePort.prototype.start = function () {};
+    MessagePort.prototype.postMessage = function (data) {
+      var target = this._peer;
+      if (!target || target._closed) { return; }
+      setTimeout(function () {
+        if (target._closed) { return; }
+        var event = { type: 'message', data: data, target: target, currentTarget: target };
+        if (typeof target.onmessage === 'function') { target.onmessage.call(target, event); }
+        var listeners = target._listeners.slice();
+        for (var i = 0; i < listeners.length; i++) { listeners[i].call(target, event); }
+      }, 0);
+    };
+    function MessageChannel() {
+      this.port1 = new MessagePort(); this.port2 = new MessagePort();
+      this.port1._peer = this.port2; this.port2._peer = this.port1;
+    }
+    g.MessageChannel = MessageChannel;
+  }
+})(globalThis);"#,
+    ),
+    (
+        "compat-custom-elements",
+        r#"(function (g) {
+  'use strict';
+  var saved = g.__chuzzNativeCE;
+  var registry = (saved && saved.registry) || g.customElements || {};
+  var nativeDefine = saved ? saved.define : registry.define;
+  var nativeGet = saved ? saved.get : registry.get;
+  var definitions = {}, waiters = {};
+  try {
+    registry.define = function (name, constructor) {
+      name = String(name).toLowerCase();
+      if (definitions[name] || (typeof nativeGet === 'function' && nativeGet.call(registry, name))) {
+        throw new g.DOMException('The name has already been used.', 'NotSupportedError');
+      }
+      if (typeof nativeDefine === 'function') {
+        // observedAttributes is a sequence<DOMString>: any iterable (Lit returns a spread of
+        // Map keys, others a Set or generator), each item converted with String. The native
+        // registry reads an array of strings, so hand it one for the duration of the call.
+        var observed = constructor.observedAttributes;
+        var own = Object.prototype.hasOwnProperty.call(constructor, 'observedAttributes');
+        var desc = own ? Object.getOwnPropertyDescriptor(constructor, 'observedAttributes') : null;
+        var shadowed = false;
+        if (observed !== undefined && observed !== null) {
+          try {
+            Object.defineProperty(constructor, 'observedAttributes', { value: Array.from(observed, String), configurable: true });
+            shadowed = true;
+          } catch (error) { /* A frozen constructor keeps its own value. */ }
+        }
+        try {
+          nativeDefine.call(registry, name, constructor);
+        } finally {
+          if (shadowed) {
+            if (desc) { Object.defineProperty(constructor, 'observedAttributes', desc); }
+            else { delete constructor.observedAttributes; }
+          }
+        }
+      }
+      definitions[name] = constructor;
+      var pending = waiters[name] || [];
+      waiters[name] = [];
+      for (var i = 0; i < pending.length; i++) { pending[i](constructor); }
+    };
+    registry.get = function (name) {
+      name = String(name).toLowerCase();
+      return definitions[name] || (typeof nativeGet === 'function' ? nativeGet.call(registry, name) : undefined);
+    };
+    registry.whenDefined = function (name) {
+      name = String(name).toLowerCase();
+      var defined = registry.get(name);
+      if (defined) { return Promise.resolve(defined); }
+      return new Promise(function (resolve) {
+        if (!waiters[name]) { waiters[name] = []; }
+        waiters[name].push(resolve);
+      });
+    };
+    if (typeof registry.upgrade !== 'function') { registry.upgrade = function () {}; }
+    g.customElements = registry;
+  } catch (error) { /* A native registry may be read-only; leave its APIs intact. */ }
+})(globalThis);"#,
+    ),
+];
+
+pub(crate) fn lazy_source(name: &str) -> Option<&'static str> {
+    LAZY_COMPAT
+        .iter()
+        .find(|(entry, _)| *entry == name)
+        .map(|(_, source)| *source)
+}
+
+const COMPAT: &str = r#"(function (g) {
+  'use strict';
+
+  var run = g.eval;
+  var lazyLoaded = Object.create(null);
+  var lazyStubs = Object.create(null);
+  var lazyCleanups = Object.create(null);
+  function trackStub(bundle, obj, prop, stub, linkProto) {
+    (lazyStubs[bundle] || (lazyStubs[bundle] = [])).push([obj, prop, stub, !!linkProto]);
+  }
+  function onLazyLoad(bundle, fn) {
+    (lazyCleanups[bundle] || (lazyCleanups[bundle] = [])).push(fn);
+  }
+  function loadLazy(name) {
+    if (lazyLoaded[name]) { return; }
+    lazyLoaded[name] = true;
+    var cleanups = lazyCleanups[name];
+    if (cleanups) {
+      delete lazyCleanups[name];
+      for (var c = 0; c < cleanups.length; c++) { cleanups[c](); }
+    }
+    var stubs = lazyStubs[name];
+    if (stubs) {
+      delete lazyStubs[name];
+      for (var i = 0; i < stubs.length; i++) {
+        var entry = stubs[i];
+        if (entry[0][entry[1]] === entry[2]) {
+          try { delete entry[0][entry[1]]; } catch (_) {}
+        }
+      }
+    }
+    var src = typeof __chuzzBootstrapSource === 'function' ? __chuzzBootstrapSource(name) : null;
+    if (src) { run(src); }
+    if (stubs) {
+      for (var j = 0; j < stubs.length; j++) {
+        var e = stubs[j];
+        if (e[3]) {
+          var real = e[0][e[1]];
+          if (real && real !== e[2] && real.prototype && e[2].prototype) {
+            try { Object.setPrototypeOf(e[2].prototype, real.prototype); } catch (_) {}
+          }
+        }
+      }
+    }
+  }
+  // Always install real function/constructor stubs on globalThis (never getters)
+  // so bare typeof X and new X() work in Ekojit without invoking global getters.
+  function lazyCtor(bundle, name) {
+    if (typeof g[name] !== 'undefined') { return null; }
+    var stub = function () {
+      loadLazy(bundle);
+      var C = g[name];
+      if (typeof C !== 'function' || C === stub) { throw new TypeError(name + ' is unavailable'); }
+      if (new.target) { return Reflect.construct(C, arguments, new.target); }
+      return C.apply(this, arguments);
+    };
+    g[name] = stub;
+    trackStub(bundle, g, name, stub, true);
+    return stub;
+  }
+  function lazyFn(bundle, name) {
+    if (typeof g[name] !== 'undefined') { return null; }
+    var stub = function () {
+      loadLazy(bundle);
+      var fn = g[name];
+      if (typeof fn !== 'function' || fn === stub) { throw new TypeError(name + ' is unavailable'); }
+      return fn.apply(this, arguments);
+    };
+    g[name] = stub;
+    trackStub(bundle, g, name, stub, false);
+    return stub;
+  }
+
+  function define(name, value) {
+    if (typeof g[name] === 'undefined') { g[name] = value; }
+  }
+
+  if (typeof g.BigInt !== 'function') {
+    var bigIntStub = lazyFn('compat-bigint', 'BigInt');
+    if (bigIntStub) {
+      bigIntStub.asUintN = function (bits, value) { loadLazy('compat-bigint'); return g.BigInt.asUintN(bits, value); };
+      bigIntStub.asIntN = function (bits, value) { loadLazy('compat-bigint'); return g.BigInt.asIntN(bits, value); };
+    }
+  }
+
+  if (typeof g.Error === 'undefined' ||
+      typeof g.encodeURIComponent !== 'function' ||
+      typeof g.encodeURI !== 'function' ||
+      typeof g.decodeURIComponent !== 'function' ||
+      typeof g.decodeURI !== 'function' ||
+      typeof Number.isSafeInteger !== 'function' ||
+      (typeof g.Promise === 'function' && (
+        typeof g.Promise.all !== 'function' ||
+        typeof g.Promise.allSettled !== 'function' ||
+        typeof g.Promise.race !== 'function'
+      )) ||
+      (typeof g.Date === 'function' && (
+        typeof g.Date.now !== 'function' ||
+        typeof g.Date.parse !== 'function' ||
+        typeof g.Date.UTC !== 'function' ||
+        (g.Date.prototype && typeof g.Date.prototype.getFullYear !== 'function')
+      )) ||
+      typeof String.prototype.repeat !== 'function' ||
+      typeof String.prototype.padEnd !== 'function' ||
+      typeof String.prototype.padStart !== 'function' ||
+      typeof String.prototype.trimStart !== 'function' ||
+      typeof String.prototype.trimEnd !== 'function' ||
+      typeof String.prototype.charAt === 'undefined' ||
+      typeof String.prototype.substr === 'undefined') {
+    loadLazy('compat-es-fallback');
+  }
+  if (typeof g.AggregateError === 'undefined') {
+    lazyCtor('compat-es-fallback', 'AggregateError');
+  }
+  if (typeof g.Promise === 'function') {
+    if (typeof g.Promise.any !== 'function') {
+      var anyStub = function (iterable) {
+        loadLazy('compat-es-fallback');
+        return g.Promise.any.call(this, iterable);
+      };
+      g.Promise.any = anyStub;
+      trackStub('compat-es-fallback', g.Promise, 'any', anyStub, false);
+    }
+    if (typeof g.Promise.withResolvers !== 'function') {
+      g.Promise.withResolvers = function () {
+        var resolve, reject;
+        var promise = new g.Promise(function (res, rej) { resolve = res; reject = rej; });
+        return { promise: promise, resolve: resolve, reject: reject };
+      };
+    }
+  }
+
+  if (typeof g.DOMException === 'undefined') {
+    function DOMException(message, name) {
+      this.name = name || 'Error';
+      this.message = message || '';
+      this.code = DOMException.codes[this.name] || 0;
+    }
+    DOMException.prototype = new Error();
+    DOMException.prototype.constructor = DOMException;
+    DOMException.prototype.toString = function () {
+      return this.message ? this.name + ': ' + this.message : this.name;
+    };
+    DOMException.codes = {
+      IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4,
+      InvalidCharacterError: 5, NoModificationAllowedError: 7,
+      NotFoundError: 8, NotSupportedError: 9, InvalidStateError: 11,
+      SyntaxError: 12, InvalidModificationError: 13, NamespaceError: 14,
+      InvalidAccessError: 15, TypeMismatchError: 17, SecurityError: 18,
+      NetworkError: 19, AbortError: 20, URLMismatchError: 21,
+      QuotaExceededError: 22, TimeoutError: 23, DataCloneError: 25
+    };
+    g.DOMException = DOMException;
+  }
+
+  if (typeof g.AbortSignal === 'undefined' || typeof g.AbortController === 'undefined') {
+    var abortSignalStub = lazyCtor('compat-abort', 'AbortSignal');
+    if (abortSignalStub) {
+      abortSignalStub.abort = function () {
+        loadLazy('compat-abort');
+        return g.AbortSignal.abort.apply(g.AbortSignal, arguments);
+      };
+    }
+    lazyCtor('compat-abort', 'AbortController');
+  }
+
+  if (typeof g.CSSStyleSheet === 'undefined') {
+    var sheetStub = lazyCtor('compat-cssom', 'CSSStyleSheet');
+    if (sheetStub && typeof Symbol === 'function' && Symbol.hasInstance) {
+      Object.defineProperty(sheetStub, Symbol.hasInstance, {
+        configurable: true,
+        value: function (value) {
+          loadLazy('compat-cssom');
+          if (g.CSSStyleSheet === sheetStub || typeof g.CSSStyleSheet !== 'function') { return false; }
+          return value instanceof g.CSSStyleSheet;
+        }
+      });
+    }
+    var lazyAdopted = {
+      configurable: true,
+      get: function () { loadLazy('compat-cssom'); return this.adoptedStyleSheets; },
+      set: function (sheets) { loadLazy('compat-cssom'); this.adoptedStyleSheets = sheets; }
+    };
+    if (g.ShadowRoot && g.ShadowRoot.prototype) { Object.defineProperty(g.ShadowRoot.prototype, 'adoptedStyleSheets', lazyAdopted); }
+    if (g.Document && g.Document.prototype) { Object.defineProperty(g.Document.prototype, 'adoptedStyleSheets', lazyAdopted); }
+    onLazyLoad('compat-cssom', function () {
+      if (g.ShadowRoot && g.ShadowRoot.prototype) { try { delete g.ShadowRoot.prototype.adoptedStyleSheets; } catch (_) {} }
+      if (g.Document && g.Document.prototype) { try { delete g.Document.prototype.adoptedStyleSheets; } catch (_) {} }
+    });
+  }
+
+  // CSSOM rule interfaces. Rules are native objects (or plain ones from the
+  // constructable sheet above); each interface recognises a rule by its
+  // `type`, the CSSRule constant it reports.
+  if (typeof g.CSSRule === 'undefined') {
+    var ruleTypes = {
+      CSSRule: null, CSSStyleRule: 1, CSSImportRule: 3, CSSMediaRule: 4, CSSFontFaceRule: 5,
+      CSSPageRule: 6, CSSKeyframesRule: 7, CSSKeyframeRule: 8, CSSNamespaceRule: 10,
+      CSSSupportsRule: 12, CSSLayerBlockRule: 0, CSSContainerRule: 0
+    };
+    var ruleConstants = {
+      STYLE_RULE: 1, CHARSET_RULE: 2, IMPORT_RULE: 3, MEDIA_RULE: 4, FONT_FACE_RULE: 5,
+      PAGE_RULE: 6, KEYFRAMES_RULE: 7, KEYFRAME_RULE: 8, NAMESPACE_RULE: 10, SUPPORTS_RULE: 12
+    };
+    var isRule = function (value) {
+      return value !== null && typeof value === 'object' && typeof value.type === 'number'
+        && typeof value.cssText === 'string';
+    };
+    var CSSRule = function CSSRule() { throw new TypeError('Illegal constructor'); };
+    Object.keys(ruleConstants).forEach(function (name) {
+      Object.defineProperty(CSSRule, name, { value: ruleConstants[name], enumerable: true });
+      Object.defineProperty(CSSRule.prototype, name, { value: ruleConstants[name], enumerable: true });
+    });
+    Object.defineProperty(CSSRule, Symbol.hasInstance, { configurable: true, value: isRule });
+    define('CSSRule', CSSRule);
+    Object.keys(ruleTypes).forEach(function (name) {
+      if (name === 'CSSRule') { return; }
+      var type = ruleTypes[name];
+      var Interface = function () { throw new TypeError('Illegal constructor'); };
+      Object.defineProperty(Interface, 'name', { value: name });
+      Interface.prototype = Object.create(CSSRule.prototype, { constructor: { value: Interface, configurable: true, writable: true } });
+      Object.setPrototypeOf(Interface, CSSRule);
+      Object.defineProperty(Interface, Symbol.hasInstance, {
+        configurable: true,
+        value: function (value) { return isRule(value) && type !== 0 && value.type === type; }
+      });
+      define(name, Interface);
+    });
+  }
+  if (typeof g.StyleSheet === 'undefined' && typeof g.CSSStyleSheet === 'function') {
+    var styleSheetStub = lazyCtor('compat-cssom', 'StyleSheet');
+    if (styleSheetStub && typeof Symbol === 'function' && Symbol.hasInstance) {
+      Object.defineProperty(styleSheetStub, Symbol.hasInstance, {
+        configurable: true,
+        value: function (value) {
+          loadLazy('compat-cssom');
+          if (g.StyleSheet === styleSheetStub || typeof g.StyleSheet !== 'function') { return false; }
+          return value instanceof g.StyleSheet;
+        }
+      });
+    }
+  }
+
+  // UI Events interfaces. Events are native objects; each interface recognises
+  // an event by its type, and constructing one makes a native Event of that type.
+  if (typeof g.Event === 'function') {
+    var eventFamilies = {
+      UIEvent: /^(?:load|unload|abort|error|select|resize|scroll|focus|blur|focusin|focusout|click|dblclick|auxclick|contextmenu|mouse\w+|pointer\w+|wheel|key\w+|beforeinput|input|composition\w+|touch\w+|drag\w*|drop)$/,
+      FocusEvent: /^(?:focus|blur|focusin|focusout)$/,
+      MouseEvent: /^(?:click|dblclick|auxclick|contextmenu|mouse\w+|pointer\w+|wheel|drag\w*|drop)$/,
+      PointerEvent: /^(?:pointer\w+|click|auxclick|contextmenu)$/,
+      WheelEvent: /^wheel$/,
+      DragEvent: /^(?:drag\w*|drop)$/,
+      KeyboardEvent: /^key(?:down|up|press)$/,
+      InputEvent: /^(?:beforeinput|input)$/,
+      CompositionEvent: /^composition\w+$/,
+      TouchEvent: /^touch\w+$/,
+      SubmitEvent: /^submit$/,
+      ClipboardEvent: /^(?:copy|cut|paste)$/,
+      HashChangeEvent: /^hashchange$/,
+      StorageEvent: /^storage$/,
+      ErrorEvent: /^error$/,
+      MessageEvent: /^(?:message|messageerror)$/,
+      ProgressEvent: /^(?:loadstart|progress|load|loadend|abort|error|timeout)$/,
+      AnimationEvent: /^animation\w+$/,
+      TransitionEvent: /^transition\w+$/
+    };
+    var NativeEvent = g.Event;
+    if (NativeEvent.prototype && typeof NativeEvent.prototype.initEvent !== 'function') {
+      NativeEvent.prototype.initEvent = function (type, bubbles, cancelable) {
+        return this.initEvent(type, bubbles, cancelable);
+      };
+    }
+    Object.keys(eventFamilies).forEach(function (name) {
+      if (typeof g[name] !== 'undefined') { return; }
+      var family = eventFamilies[name];
+      var isUiFamily = /^(?:UI|Focus|Mouse|Pointer|Wheel|Drag|Keyboard|Input|Composition|Touch)Event$/.test(name);
+      var Interface = function (type, init) {
+        if (arguments.length < 1) { throw new TypeError("Failed to construct '" + name + "': 1 argument required"); }
+        if (isUiFamily && (init == null || typeof init.detail !== 'number')) {
+          var patched = {};
+          if (init != null && typeof init === 'object') {
+            var keys = Object.keys(init);
+            for (var i = 0; i < keys.length; i++) { patched[keys[i]] = init[keys[i]]; }
+          }
+          patched.detail = 0;
+          return new NativeEvent(type, patched);
+        }
+        return new NativeEvent(type, init);
+      };
+      Object.defineProperty(Interface, 'name', { value: name });
+      var parentProto = (name === 'MouseEvent' && g.UIEvent && g.UIEvent.prototype)
+        || ((name === 'PointerEvent' || name === 'WheelEvent' || name === 'DragEvent') && g.MouseEvent && g.MouseEvent.prototype)
+        || (isUiFamily && name !== 'UIEvent' && g.UIEvent && g.UIEvent.prototype)
+        || NativeEvent.prototype
+        || Object.prototype;
+      Interface.prototype = Object.create(parentProto, { constructor: { value: Interface, configurable: true, writable: true } });
+      if (name === 'UIEvent') {
+        Interface.prototype.initUIEvent = function (type, bubbles, cancelable, view, detail) {
+          return this.initUIEvent(type, bubbles, cancelable, view, detail);
+        };
+      }
+      if (name === 'MouseEvent') {
+        Interface.prototype.initMouseEvent = function (type, bubbles, cancelable, view, detail, screenX, screenY, clientX, clientY, ctrlKey, altKey, shiftKey, metaKey, button, relatedTarget) {
+          return this.initMouseEvent(type, bubbles, cancelable, view, detail, screenX, screenY, clientX, clientY, ctrlKey, altKey, shiftKey, metaKey, button, relatedTarget);
+        };
+        Interface.prototype.getModifierState = function (key) {
+          return this.getModifierState(key);
+        };
+      }
+      if (name === 'KeyboardEvent') {
+        Interface.prototype.getModifierState = function (key) {
+          return this.getModifierState(key);
+        };
+        [['DOM_KEY_LOCATION_STANDARD', 0], ['DOM_KEY_LOCATION_LEFT', 1], ['DOM_KEY_LOCATION_RIGHT', 2], ['DOM_KEY_LOCATION_NUMPAD', 3]].forEach(function (c) {
+          Object.defineProperty(Interface, c[0], { value: c[1], enumerable: true });
+          Object.defineProperty(Interface.prototype, c[0], { value: c[1], enumerable: true });
+        });
+      }
+      Object.defineProperty(Interface, Symbol.hasInstance, {
+        configurable: true,
+        value: function (value) {
+          return value !== null && typeof value === 'object' && typeof value.type === 'string'
+            && typeof value.preventDefault === 'function' && family.test(value.type);
+        }
+      });
+      define(name, Interface);
+    });
+  }
+
+  if (typeof g.DOMParser === 'undefined') {
+    lazyCtor('compat-dom-parser', 'DOMParser');
+    if (g.Document && g.Document.prototype && g.document && !('implementation' in g.document)) {
+      Object.defineProperty(g.Document.prototype, 'implementation', {
+        configurable: true,
+        get: function () {
+          loadLazy('compat-dom-parser');
+          return this.implementation;
+        }
+      });
+      onLazyLoad('compat-dom-parser', function () {
+        try { delete g.Document.prototype.implementation; } catch (_) {}
+      });
+    }
+  }
+  lazyCtor('compat-dom-parser', 'XMLSerializer');
 
   // DOMTokenList: the engine's token lists answer add/remove/toggle/contains/
   // item/replace/value/length and look other keys up on this prototype.
@@ -827,176 +1768,30 @@ const COMPAT: &str = r#"(function (g) {
     g.NodeFilter = nodeFilter;
   }
 
-  // DOM traversal (DOM standard, section 6): TreeWalker and NodeIterator over the
-  // live tree through parentNode, firstChild, lastChild and the sibling links.
+  lazyCtor('compat-traversal', 'TreeWalker');
+  lazyCtor('compat-traversal', 'NodeIterator');
   (function () {
-    function filterNode(traversal, node) {
-      if (traversal._active) { throw new DOMException('Filter is running', 'InvalidStateError'); }
-      var bit = 1 << (node.nodeType - 1);
-      if (!(traversal.whatToShow & bit)) { return 3; }
-      var filter = traversal.filter;
-      if (filter === null || filter === undefined) { return 1; }
-      traversal._active = true;
-      try {
-        var result = typeof filter === 'function' ? filter.call(undefined, node) : filter.acceptNode(node);
-        return Number(result) || 0;
-      } finally {
-        traversal._active = false;
-      }
-    }
-    function checkRoot(root) {
-      if (!root || typeof root.nodeType !== 'number') { throw new TypeError('Traversal root must be a Node'); }
-    }
-    function TreeWalker(root, whatToShow, filter) {
-      checkRoot(root);
-      this.root = root;
-      this.whatToShow = whatToShow === undefined ? 0xffffffff : (whatToShow >>> 0);
-      this.filter = filter === undefined ? null : filter;
-      this.currentNode = root;
-      this._active = false;
-    }
-    TreeWalker.prototype.parentNode = function () {
-      var node = this.currentNode;
-      while (node && node !== this.root) {
-        node = node.parentNode;
-        if (node && filterNode(this, node) === 1) { this.currentNode = node; return node; }
-      }
-      return null;
+    var createTW = function (root, whatToShow, filter) {
+      loadLazy('compat-traversal');
+      return new g.TreeWalker(root, whatToShow, filter);
     };
-    function traverseChildren(walker, first) {
-      var node = first ? walker.currentNode.firstChild : walker.currentNode.lastChild;
-      while (node) {
-        var result = filterNode(walker, node);
-        if (result === 1) { walker.currentNode = node; return node; }
-        if (result === 3) {
-          var child = first ? node.firstChild : node.lastChild;
-          if (child) { node = child; continue; }
-        }
-        while (node) {
-          var sibling = first ? node.nextSibling : node.previousSibling;
-          if (sibling) { node = sibling; break; }
-          var parent = node.parentNode;
-          if (!parent || parent === walker.root || parent === walker.currentNode) { return null; }
-          node = parent;
-        }
-      }
-      return null;
-    }
-    TreeWalker.prototype.firstChild = function () { return traverseChildren(this, true); };
-    TreeWalker.prototype.lastChild = function () { return traverseChildren(this, false); };
-    function traverseSiblings(walker, next) {
-      var node = walker.currentNode;
-      if (node === walker.root) { return null; }
-      while (true) {
-        var sibling = next ? node.nextSibling : node.previousSibling;
-        while (sibling) {
-          node = sibling;
-          var result = filterNode(walker, node);
-          if (result === 1) { walker.currentNode = node; return node; }
-          sibling = next ? node.firstChild : node.lastChild;
-          if (result === 2 || !sibling) { sibling = next ? node.nextSibling : node.previousSibling; }
-        }
-        node = node.parentNode;
-        if (!node || node === walker.root) { return null; }
-        if (filterNode(walker, node) === 1) { return null; }
-      }
-    }
-    TreeWalker.prototype.nextSibling = function () { return traverseSiblings(this, true); };
-    TreeWalker.prototype.previousSibling = function () { return traverseSiblings(this, false); };
-    TreeWalker.prototype.previousNode = function () {
-      var node = this.currentNode;
-      while (node !== this.root) {
-        var sibling = node.previousSibling;
-        while (sibling) {
-          node = sibling;
-          var result = filterNode(this, node);
-          while (result !== 2 && node.lastChild) {
-            node = node.lastChild;
-            result = filterNode(this, node);
-          }
-          if (result === 1) { this.currentNode = node; return node; }
-          sibling = node.previousSibling;
-        }
-        if (node === this.root || !node.parentNode) { return null; }
-        node = node.parentNode;
-        if (filterNode(this, node) === 1) { this.currentNode = node; return node; }
-      }
-      return null;
+    var createNI = function (root, whatToShow, filter) {
+      loadLazy('compat-traversal');
+      return new g.NodeIterator(root, whatToShow, filter);
     };
-    TreeWalker.prototype.nextNode = function () {
-      var node = this.currentNode, result = 1;
-      while (true) {
-        while (result !== 2 && node.firstChild) {
-          node = node.firstChild;
-          result = filterNode(this, node);
-          if (result === 1) { this.currentNode = node; return node; }
-        }
-        var sibling = null, temporary = node;
-        while (temporary) {
-          if (temporary === this.root) { return null; }
-          sibling = temporary.nextSibling;
-          if (sibling) { node = sibling; break; }
-          temporary = temporary.parentNode;
-        }
-        if (!temporary) { return null; }
-        result = filterNode(this, node);
-        if (result === 1) { this.currentNode = node; return node; }
-      }
-    };
-    function NodeIterator(root, whatToShow, filter) {
-      checkRoot(root);
-      this.root = root;
-      this.referenceNode = root;
-      this.pointerBeforeReferenceNode = true;
-      this.whatToShow = whatToShow === undefined ? 0xffffffff : (whatToShow >>> 0);
-      this.filter = filter === undefined ? null : filter;
-      this._active = false;
-    }
-    function following(node, root) {
-      if (node.firstChild) { return node.firstChild; }
-      while (node && node !== root) {
-        if (node.nextSibling) { return node.nextSibling; }
-        node = node.parentNode;
-      }
-      return null;
-    }
-    function preceding(node, root) {
-      if (node === root) { return null; }
-      var sibling = node.previousSibling;
-      if (!sibling) { return node.parentNode; }
-      while (sibling.lastChild) { sibling = sibling.lastChild; }
-      return sibling;
-    }
-    function traverseIterator(iterator, next) {
-      var node = iterator.referenceNode, before = iterator.pointerBeforeReferenceNode;
-      while (true) {
-        if (next) {
-          if (!before) { node = following(node, iterator.root); if (!node) { return null; } }
-          else { before = false; }
-        } else {
-          if (before) { node = preceding(node, iterator.root); if (!node) { return null; } }
-          else { before = true; }
-        }
-        if (filterNode(iterator, node) === 1) { break; }
-      }
-      iterator.referenceNode = node;
-      iterator.pointerBeforeReferenceNode = before;
-      return node;
-    }
-    NodeIterator.prototype.nextNode = function () { return traverseIterator(this, true); };
-    NodeIterator.prototype.previousNode = function () { return traverseIterator(this, false); };
-    NodeIterator.prototype.detach = function () {};
-    if (typeof g.TreeWalker === 'undefined') { g.TreeWalker = TreeWalker; }
-    if (typeof g.NodeIterator === 'undefined') { g.NodeIterator = NodeIterator; }
-    function createTreeWalker(root, whatToShow, filter) { return new TreeWalker(root, whatToShow, filter); }
-    function createNodeIterator(root, whatToShow, filter) { return new NodeIterator(root, whatToShow, filter); }
     var targets = [];
     if (g.Document && g.Document.prototype) { targets.push(g.Document.prototype); }
     if (g.document) { targets.push(g.document); }
     for (var t = 0; t < targets.length; t++) {
       try {
-        if (typeof targets[t].createTreeWalker !== 'function') { targets[t].createTreeWalker = createTreeWalker; }
-        if (typeof targets[t].createNodeIterator !== 'function') { targets[t].createNodeIterator = createNodeIterator; }
+        if (typeof targets[t].createTreeWalker !== 'function') {
+          targets[t].createTreeWalker = createTW;
+          trackStub('compat-traversal', targets[t], 'createTreeWalker', createTW, false);
+        }
+        if (typeof targets[t].createNodeIterator !== 'function') {
+          targets[t].createNodeIterator = createNI;
+          trackStub('compat-traversal', targets[t], 'createNodeIterator', createNI, false);
+        }
       } catch (error) {}
     }
   })();
@@ -1155,81 +1950,8 @@ const COMPAT: &str = r#"(function (g) {
     };
   }
 
-  // Initial observation records are delivered after the observing script
-  // returns, as in browsers, never synchronously inside observe().
-  function observerDelivery(callback) {
-    if (typeof g.queueMicrotask === 'function') { g.queueMicrotask(callback); }
-    else if (typeof g.Promise === 'function') { g.Promise.resolve().then(callback); }
-    else if (typeof g.setTimeout === 'function') { g.setTimeout(callback, 0); }
-  }
-
-  if (typeof g.ResizeObserver === 'undefined') {
-    function ResizeObserver(callback) {
-      if (typeof callback !== 'function') { throw new g.TypeError('ResizeObserver callback must be callable'); }
-      this._callback = callback;
-      this._targets = [];
-    }
-    ResizeObserver.prototype.observe = function (target) {
-      if (!target || this._targets.indexOf(target) >= 0) { return; }
-      this._targets.push(target);
-      var rect = typeof target.getBoundingClientRect === 'function'
-        ? target.getBoundingClientRect() : { x: 0, y: 0, width: 0, height: 0, top: 0, right: 0, bottom: 0, left: 0 };
-      var entry = { target: target, contentRect: rect, contentBoxSize: [{ inlineSize: rect.width || 0, blockSize: rect.height || 0 }], borderBoxSize: [{ inlineSize: rect.width || 0, blockSize: rect.height || 0 }], devicePixelContentBoxSize: [{ inlineSize: rect.width || 0, blockSize: rect.height || 0 }] };
-      var observer = this;
-      observerDelivery(function () {
-        if (observer._targets.indexOf(target) >= 0) { observer._callback([entry], observer); }
-      });
-    };
-    ResizeObserver.prototype.unobserve = function (target) {
-      var index = this._targets.indexOf(target);
-      if (index >= 0) { this._targets.splice(index, 1); }
-    };
-    ResizeObserver.prototype.disconnect = function () { this._targets = []; };
-    g.ResizeObserver = ResizeObserver;
-  }
-
-  if (typeof g.IntersectionObserver === 'undefined') {
-    function IntersectionObserver(callback, options) {
-      if (typeof callback !== 'function') { throw new g.TypeError('IntersectionObserver callback must be callable'); }
-      this._callback = callback;
-      this._targets = [];
-      this.root = options && options.root || null;
-      this.rootMargin = options && options.rootMargin || '0px';
-      this.thresholds = options && options.threshold !== undefined
-        ? (Array.isArray(options.threshold) ? options.threshold.slice() : [options.threshold]) : [0];
-    }
-    IntersectionObserver.prototype.observe = function (target) {
-      if (!target || this._targets.indexOf(target) >= 0) { return; }
-      this._targets.push(target);
-      var rect = typeof target.getBoundingClientRect === 'function'
-        ? target.getBoundingClientRect() : { x: 0, y: 0, width: 0, height: 0, top: 0, right: 0, bottom: 0, left: 0 };
-      var width = Number(g.innerWidth) || 0, height = Number(g.innerHeight) || 0;
-      var left = Math.max(0, rect.left || 0), top = Math.max(0, rect.top || 0);
-      var right = Math.min(width, rect.right === undefined ? left + (rect.width || 0) : rect.right);
-      var bottom = Math.min(height, rect.bottom === undefined ? top + (rect.height || 0) : rect.bottom);
-      var intersectionWidth = Math.max(0, right - left), intersectionHeight = Math.max(0, bottom - top);
-      var area = Math.max(0, rect.width || 0) * Math.max(0, rect.height || 0);
-      var intersectionArea = intersectionWidth * intersectionHeight;
-      var entry = {
-        time: g.performance && typeof g.performance.now === 'function' ? g.performance.now() : 0,
-        target: target, rootBounds: null, boundingClientRect: rect,
-        intersectionRect: { x: left, y: top, left: left, top: top, right: right, bottom: bottom, width: intersectionWidth, height: intersectionHeight },
-        isIntersecting: intersectionWidth > 0 && intersectionHeight > 0,
-        intersectionRatio: area > 0 ? intersectionArea / area : 0
-      };
-      var observer = this;
-      observerDelivery(function () {
-        if (observer._targets.indexOf(target) >= 0) { observer._callback([entry], observer); }
-      });
-    };
-    IntersectionObserver.prototype.unobserve = function (target) {
-      var index = this._targets.indexOf(target);
-      if (index >= 0) { this._targets.splice(index, 1); }
-    };
-    IntersectionObserver.prototype.disconnect = function () { this._targets = []; };
-    IntersectionObserver.prototype.takeRecords = function () { return []; };
-    g.IntersectionObserver = IntersectionObserver;
-  }
+  lazyCtor('compat-observers', 'ResizeObserver');
+  lazyCtor('compat-observers', 'IntersectionObserver');
 
   function viewportScrollPosition(axis) {
     var document = g.document;
@@ -1263,340 +1985,39 @@ const COMPAT: &str = r#"(function (g) {
     }
   }
 
-  if (typeof g.Path2D === 'undefined') {
-    function finiteNumber(value) {
-      var number = Number(value);
-      if (!Number.isFinite(number)) { throw new g.TypeError('Path coordinates must be finite numbers'); }
-      return number;
-    }
-    function requireArgs(args, count, name) {
-      if (args.length < count) { throw new g.TypeError("Failed to execute '" + name + "': not enough arguments"); }
-    }
-    function copyCommands(commands) {
-      var copy = [];
-      for (var i = 0; i < commands.length; i++) {
-        copy.push({ op: commands[i].op, n: commands[i].n.slice(), matrix: commands[i].matrix.slice() });
-      }
-      return copy;
-    }
-    function command(op, values, matrix) { return { op: op, n: values, matrix: matrix || [1, 0, 0, 1, 0, 0] }; }
-    function composeMatrix(outer, inner) {
-      return [outer[0] * inner[0] + outer[2] * inner[1], outer[1] * inner[0] + outer[3] * inner[1],
-        outer[0] * inner[2] + outer[2] * inner[3], outer[1] * inner[2] + outer[3] * inner[3],
-        outer[0] * inner[4] + outer[2] * inner[5] + outer[4], outer[1] * inner[4] + outer[3] * inner[5] + outer[5]];
-    }
-    function matrixValues(matrix) {
-      if (matrix === undefined || matrix === null) { return [1, 0, 0, 1, 0, 0]; }
-      var a = matrix.a !== undefined ? matrix.a : matrix.m11;
-      var b = matrix.b !== undefined ? matrix.b : matrix.m12;
-      var c = matrix.c !== undefined ? matrix.c : matrix.m21;
-      var d = matrix.d !== undefined ? matrix.d : matrix.m22;
-      var e = matrix.e !== undefined ? matrix.e : matrix.m41;
-      var f = matrix.f !== undefined ? matrix.f : matrix.m42;
-      var values = [a === undefined ? 1 : a, b === undefined ? 0 : b, c === undefined ? 0 : c,
-        d === undefined ? 1 : d, e === undefined ? 0 : e, f === undefined ? 0 : f];
-      for (var i = 0; i < values.length; i++) { values[i] = finiteNumber(values[i]); }
-      return values;
-    }
-    function Path2D(path) {
-      if (!(this instanceof Path2D)) { throw new g.TypeError("Failed to construct 'Path2D': use new"); }
-      this._commands = [];
-      if (path === undefined) { return; }
-      if (path instanceof Path2D) { this._commands = copyCommands(path._commands); return; }
-      if (typeof path === 'string') {
-        if (typeof g.__chuzzCanvas2D !== 'function') { throw new g.DOMException('SVG path parsing is unavailable.', 'NotSupportedError'); }
-        var parsed = g.__chuzzCanvas2D({ action: 'path', value: path });
-        if (!Array.isArray(parsed)) { throw new g.SyntaxError('The SVG path data is invalid.'); }
-        this._commands = copyCommands(parsed);
-        return;
-      }
-      throw new g.TypeError('Path2D argument must be a Path2D or SVG path string');
-    }
-    Path2D.prototype.addPath = function (path, transform) {
-      requireArgs(arguments, 1, 'addPath');
-      if (!(path instanceof Path2D)) { throw new g.TypeError("Failed to execute 'addPath': argument is not a Path2D"); }
-      var matrix = matrixValues(transform);
-      var commands = copyCommands(path._commands);
-      for (var i = 0; i < commands.length; i++) { commands[i].matrix = composeMatrix(matrix, commands[i].matrix); }
-      for (var j = 0; j < commands.length; j++) { this._commands.push(commands[j]); }
-    };
-    Path2D.prototype.moveTo = function (x, y) { requireArgs(arguments, 2, 'moveTo'); this._commands.push(command('moveTo', [finiteNumber(x), finiteNumber(y)])); };
-    Path2D.prototype.lineTo = function (x, y) { requireArgs(arguments, 2, 'lineTo'); this._commands.push(command('lineTo', [finiteNumber(x), finiteNumber(y)])); };
-    Path2D.prototype.bezierCurveTo = function (a, b, c, d, e, f) {
-      requireArgs(arguments, 6, 'bezierCurveTo');
-      this._commands.push(command('bezierCurveTo', [finiteNumber(a), finiteNumber(b), finiteNumber(c), finiteNumber(d), finiteNumber(e), finiteNumber(f)]));
-    };
-    Path2D.prototype.quadraticCurveTo = function (a, b, c, d) {
-      requireArgs(arguments, 4, 'quadraticCurveTo');
-      this._commands.push(command('quadraticCurveTo', [finiteNumber(a), finiteNumber(b), finiteNumber(c), finiteNumber(d)]));
-    };
-    Path2D.prototype.arc = function (x, y, radius, start, end, counterclockwise) {
-      requireArgs(arguments, 5, 'arc');
-      x = finiteNumber(x); y = finiteNumber(y); radius = finiteNumber(radius); start = finiteNumber(start); end = finiteNumber(end);
-      if (radius < 0) { throw new g.DOMException('The radius provided is negative.', 'IndexSizeError'); }
-      this._commands.push(command('arc', [x, y, radius, start, end, !!counterclockwise ? 1 : 0]));
-    };
-    Path2D.prototype.arcTo = function (x1, y1, x2, y2, radius) {
-      requireArgs(arguments, 5, 'arcTo');
-      x1 = finiteNumber(x1); y1 = finiteNumber(y1); x2 = finiteNumber(x2); y2 = finiteNumber(y2); radius = finiteNumber(radius);
-      if (radius < 0) { throw new g.DOMException('The radius provided is negative.', 'IndexSizeError'); }
-      this._commands.push(command('arcTo', [x1, y1, x2, y2, radius]));
-    };
-    Path2D.prototype.ellipse = function (x, y, rx, ry, rotation, start, end, counterclockwise) {
-      requireArgs(arguments, 7, 'ellipse');
-      x = finiteNumber(x); y = finiteNumber(y); rx = finiteNumber(rx); ry = finiteNumber(ry);
-      rotation = finiteNumber(rotation); start = finiteNumber(start); end = finiteNumber(end);
-      if (rx < 0 || ry < 0) { throw new g.DOMException('The radii provided are negative.', 'IndexSizeError'); }
-      this._commands.push(command('ellipse', [x, y, rx, ry, rotation, start, end, !!counterclockwise ? 1 : 0]));
-    };
-    Path2D.prototype.rect = function (x, y, width, height) {
-      requireArgs(arguments, 4, 'rect');
-      this._commands.push(command('rect', [finiteNumber(x), finiteNumber(y), finiteNumber(width), finiteNumber(height)]));
-    };
-    Path2D.prototype.roundRect = function (x, y, width, height, radii) {
-      requireArgs(arguments, 4, 'roundRect');
-      x = finiteNumber(x); y = finiteNumber(y); width = finiteNumber(width); height = finiteNumber(height);
-      var list = arguments.length < 5 || radii === undefined ? [0] : Array.isArray(radii) ? radii.slice() : [radii];
-      if (list.length < 1 || list.length > 4) { throw new g.RangeError('roundRect radii must contain between one and four values'); }
-      for (var i = 0; i < list.length; i++) {
-        var radius = list[i], pair = Array.isArray(radius) ? radius.slice() :
-          radius && typeof radius === 'object' ? [radius.x === undefined ? 0 : radius.x, radius.y === undefined ? 0 : radius.y] : [radius, radius];
-        if (pair.length !== 2) { throw new g.TypeError('Each roundRect radius must be a number or pair'); }
-        pair[0] = finiteNumber(pair[0]); pair[1] = finiteNumber(pair[1]);
-        if (pair[0] < 0 || pair[1] < 0) { throw new g.DOMException('The radii provided are negative.', 'IndexSizeError'); }
-        list[i] = pair;
-      }
-      var expanded = list.length === 1 ? [list[0], list[0], list[0], list[0]] :
-        list.length === 2 ? [list[0], list[1], list[0], list[1]] :
-        list.length === 3 ? [list[0], list[1], list[2], list[1]] : list;
-      if (width < 0) { x += width; width = -width; expanded = [expanded[1], expanded[0], expanded[3], expanded[2]]; }
-      if (height < 0) { y += height; height = -height; expanded = [expanded[3], expanded[2], expanded[1], expanded[0]]; }
-      var values = [x, y, width, height];
-      for (var j = 0; j < expanded.length; j++) { values.push(expanded[j][0], expanded[j][1]); }
-      this._commands.push(command('roundRect', values));
-    };
-    Path2D.prototype.closePath = function () { this._commands.push(command('closePath', [])); };
-    define('Path2D', Path2D);
-  }
-
-  if (typeof g.escape === 'undefined') {
-    g.escape = function (value) {
-      var input = String(value), output = '', hex = '0123456789ABCDEF';
-      for (var i = 0; i < input.length; i++) {
-        var code = input.charCodeAt(i);
-        if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122) ||
-            (code >= 48 && code <= 57) || code === 64 || code === 42 ||
-            code === 95 || code === 43 || code === 45 || code === 46 || code === 47) {
-          output += input.charAt(i);
-        } else if (code < 256) {
-          output += '%' + hex.charAt((code >> 4) & 15) + hex.charAt(code & 15);
-        } else {
-          output += '%u' + hex.charAt((code >> 12) & 15) + hex.charAt((code >> 8) & 15) +
-            hex.charAt((code >> 4) & 15) + hex.charAt(code & 15);
-        }
-      }
-      return output;
-    };
-  }
-  if (typeof g.unescape === 'undefined') {
-    g.unescape = function (value) {
-      var input = String(value), output = '', i = 0;
-      while (i < input.length) {
-        if (input.charAt(i) === '%' && input.charAt(i + 1) === 'u' && i + 5 < input.length) {
-          var unicode = parseInt(input.substring(i + 2, i + 6), 16);
-          if (!isNaN(unicode)) { output += String.fromCharCode(unicode); i += 6; continue; }
-        }
-        if (input.charAt(i) === '%' && i + 2 < input.length) {
-          var byte = parseInt(input.substring(i + 1, i + 3), 16);
-          if (!isNaN(byte)) { output += String.fromCharCode(byte); i += 3; continue; }
-        }
-        output += input.charAt(i++);
-      }
-      return output;
-    };
-  }
-
-  if (typeof g.Date === "function") {
-    if (typeof g.Date.now !== "function") g.Date.now = function now() { return 1700000000000; };
-    if (typeof g.Date.parse !== "function") g.Date.parse = function parse(s) { return 1700000000000; };
-    if (typeof g.Date.UTC !== "function") g.Date.UTC = function UTC(y, m, d, h, min, s, ms) { return 1700000000000; };
-    if (g.Date.prototype) {
-      if (typeof g.Date.prototype.toLocaleDateString !== "function") g.Date.prototype.toLocaleDateString = function toLocaleDateString() { return "11/14/2023"; };
-      if (typeof g.Date.prototype.toLocaleTimeString !== "function") g.Date.prototype.toLocaleTimeString = function toLocaleTimeString() { return "10:13:20 PM"; };
-      if (typeof g.Date.prototype.toLocaleString !== "function") g.Date.prototype.toLocaleString = function toLocaleString() { return "11/14/2023, 10:13:20 PM"; };
-      if (typeof g.Date.prototype.toDateString !== "function") g.Date.prototype.toDateString = function toDateString() { return "Tue Nov 14 2023"; };
-      if (typeof g.Date.prototype.toTimeString !== "function") g.Date.prototype.toTimeString = function toTimeString() { return "22:13:20 GMT+0000 (UTC)"; };
-      if (typeof g.Date.prototype.toUTCString !== "function") g.Date.prototype.toUTCString = function toUTCString() { return "Tue, 14 Nov 2023 22:13:20 GMT"; };
-      if (typeof g.Date.prototype.getFullYear !== "function") g.Date.prototype.getFullYear = function getFullYear() { return 2023; };
-      if (typeof g.Date.prototype.getMonth !== "function") g.Date.prototype.getMonth = function getMonth() { return 10; };
-      if (typeof g.Date.prototype.getDate !== "function") g.Date.prototype.getDate = function getDate() { return 14; };
-      if (typeof g.Date.prototype.getDay !== "function") g.Date.prototype.getDay = function getDay() { return 2; };
-      if (typeof g.Date.prototype.getHours !== "function") g.Date.prototype.getHours = function getHours() { return 22; };
-      if (typeof g.Date.prototype.getMinutes !== "function") g.Date.prototype.getMinutes = function getMinutes() { return 13; };
-      if (typeof g.Date.prototype.getSeconds !== "function") g.Date.prototype.getSeconds = function getSeconds() { return 20; };
-      if (typeof g.Date.prototype.getMilliseconds !== "function") g.Date.prototype.getMilliseconds = function getMilliseconds() { return 0; };
-      if (typeof g.Date.prototype.getTimezoneOffset !== "function") g.Date.prototype.getTimezoneOffset = function getTimezoneOffset() { return 0; };
-    }
-  }
-  if (typeof String.prototype.repeat !== "function") {
-    String.prototype.repeat = function repeat(count) {
-      var text = String(this), size = Math.floor(Number(count));
-      if (!isFinite(size) || size < 0) throw new RangeError("Invalid count value");
-      if (size && text.length > 0x1fffffff / size) throw new RangeError("Invalid string length");
-      var result = "";
-      while (size > 0) { if (size % 2 === 1) result += text; size = Math.floor(size / 2); if (size) text += text; }
-      return result;
-    };
-  }
-  if (typeof String.prototype.padEnd !== "function") {
-    String.prototype.padEnd = function padEnd(targetLength, fillString) {
-      var text = String(this), length = Math.floor(Number(targetLength)) || 0;
-      if (length <= text.length) return text;
-      var fill = fillString === undefined ? " " : String(fillString);
-      if (!fill) return text;
-      while (text.length < length) text += fill.slice(0, length - text.length);
-      return text;
-    };
-  }
-  if (typeof String.prototype.padStart !== "function") {
-    String.prototype.padStart = function padStart(targetLength, fillString) {
-      var text = String(this), length = Math.floor(Number(targetLength)) || 0;
-      if (length <= text.length) return text;
-      var fill = fillString === undefined ? " " : String(fillString);
-      if (!fill) return text;
-      while (text.length < length) text = fill.slice(0, length - text.length) + text;
-      return text;
-    };
-  }
-  if (typeof String.prototype.trimStart !== "function") {
-    String.prototype.trimStart = function trimStart() { return String(this).replace(/^\s+/, ""); };
-  }
-  if (typeof String.prototype.trimEnd !== "function") {
-    String.prototype.trimEnd = function trimEnd() { return String(this).replace(/\s+$/, ""); };
-  }
-  if (typeof String.prototype.charAt === "undefined") {
-    String.prototype.charAt = function (position) {
-      var text = String(this), index = Number(position) || 0;
-      index = index < 0 ? Math.ceil(index) : Math.floor(index);
-      return index < 0 || index >= text.length ? "" : text.slice(index, index + 1);
-    };
-  }
-  if (typeof String.prototype.substr === 'undefined') {
-    String.prototype.substr = function (start, length) {
-      var text = String(this), size = text.length;
-      var first = Number(start) || 0;
-      first = first < 0 ? Math.max(size + Math.ceil(first), 0) : Math.min(Math.floor(first), size);
-      var count = arguments.length < 2 ? size : Math.max(Number(length) || 0, 0);
-      return text.substring(first, Math.min(first + Math.floor(count), size));
-    };
-  }
+  lazyCtor('compat-path2d', 'Path2D');
+  lazyFn('compat-legacy-uri', 'escape');
+  lazyFn('compat-legacy-uri', 'unescape');
 
   if (typeof g.atob === 'undefined' || typeof g.btoa === 'undefined') {
-    var alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-    function btoa(value) {
-      var input = String(value), output = '';
-      for (var i = 0; i < input.length; i += 3) {
-        var a = input.charCodeAt(i), hasB = i + 1 < input.length, hasC = i + 2 < input.length;
-        var b = hasB ? input.charCodeAt(i + 1) : 0;
-        var c = hasC ? input.charCodeAt(i + 2) : 0;
-        if (a > 255 || b > 255 || c > 255) { throw new g.DOMException('The string contains characters outside of the Latin1 range.', 'InvalidCharacterError'); }
-        output += alphabet.charAt(a >> 2);
-        output += alphabet.charAt(((a & 3) << 4) | (b >> 4));
-        output += hasB ? alphabet.charAt(((b & 15) << 2) | (c >> 6)) : '=';
-        output += hasC ? alphabet.charAt(c & 63) : '=';
-      }
-      return output;
-    }
-    function atob(value) {
-      var source = String(value), input = '';
-      for (var sourceIndex = 0; sourceIndex < source.length; sourceIndex++) {
-        var whitespace = source.charAt(sourceIndex);
-        if (whitespace !== ' ' && whitespace !== '\t' && whitespace !== '\n' &&
-            whitespace !== '\r' && whitespace !== '\f') { input += whitespace; }
-      }
-      if (input.length % 4 === 1) { throw new g.DOMException('The string to be decoded is not correctly encoded.', 'InvalidCharacterError'); }
-      var output = '', buffer = 0, bits = 0, padding = false;
-      for (var i = 0; i < input.length; i++) {
-        var character = input.charAt(i);
-        if (character === '=') {
-          padding = true;
-          if (i < input.length - 2 || (input.length - i) > 2) {
-            throw new g.DOMException('The string to be decoded is not correctly encoded.', 'InvalidCharacterError');
-          }
-          continue;
-        }
-        if (padding) { throw new g.DOMException('The string to be decoded is not correctly encoded.', 'InvalidCharacterError'); }
-        var digit = alphabet.indexOf(character);
-        if (digit < 0) { throw new g.DOMException('The string to be decoded is not correctly encoded.', 'InvalidCharacterError'); }
-        buffer = (buffer << 6) | digit;
-        bits += 6;
-        if (bits >= 8) { bits -= 8; output += String.fromCharCode((buffer >> bits) & 255); }
-      }
-      if (bits === 6 || (bits && (buffer & ((1 << bits) - 1)) !== 0)) {
-        throw new g.DOMException('The string to be decoded is not correctly encoded.', 'InvalidCharacterError');
-      }
-      return output;
-    }
     // Native codecs: a page can decode megabytes of base64 (embedded WebAssembly),
-    // which the character loop above cannot do in reasonable time.
+    // which a JS character loop cannot do in reasonable time.
     if (typeof __chuzzAtob === 'function' && typeof __chuzzBtoa === 'function') {
-      atob = function atob(value) {
+      define('atob', function atob(value) {
         var decoded = __chuzzAtob(String(value));
         if (decoded === null) { throw new g.DOMException('The string to be decoded is not correctly encoded.', 'InvalidCharacterError'); }
         return decoded;
-      };
-      btoa = function btoa(value) {
+      });
+      define('btoa', function btoa(value) {
         var encoded = __chuzzBtoa(String(value));
         if (encoded === null) { throw new g.DOMException('The string contains characters outside of the Latin1 range.', 'InvalidCharacterError'); }
         return encoded;
-      };
+      });
+    } else {
+      loadLazy('compat-es-fallback');
     }
-    define('btoa', btoa);
-    define('atob', atob);
   }
 
-  if (typeof g.TextEncoder === 'undefined' && typeof __chuzzEncodeUtf8 === 'function') {
-    function TextEncoder() { this.encoding = 'utf-8'; }
-    TextEncoder.prototype.encode = function (text) { return __chuzzEncodeUtf8(text === undefined ? '' : String(text)); };
-    g.TextEncoder = TextEncoder;
+  if (typeof __chuzzEncodeUtf8 === 'function') {
+    lazyCtor('compat-binary', 'TextEncoder');
+    lazyCtor('compat-binary', 'Blob');
   }
-  if (typeof g.TextDecoder === 'undefined' && typeof __chuzzDecodeUtf8 === 'function') {
-    function TextDecoder(label) {
-      var normalized = label === undefined ? 'utf-8' : String(label).toLowerCase();
-      if (normalized !== 'utf-8' && normalized !== 'utf8') { throw new RangeError('The encoding label is unsupported.'); }
-      this.encoding = 'utf-8';
-    }
-    TextDecoder.prototype.decode = function (input) {
-      if (input === undefined) { return ''; }
-      return __chuzzDecodeUtf8(__chuzzCopyBytes(input));
-    };
-    g.TextDecoder = TextDecoder;
+  if (typeof __chuzzDecodeUtf8 === 'function') {
+    lazyCtor('compat-binary', 'TextDecoder');
   }
-
-  if (typeof g.Blob === 'undefined' && typeof __chuzzEncodeUtf8 === 'function') {
-    function Blob(parts, options) {
-      var pieces = [], total = 0, list = parts || [];
-      for (var i = 0; i < list.length; i++) {
-        var part = list[i], bytes;
-        if (typeof part === 'string') { bytes = __chuzzEncodeUtf8(part); }
-        else { bytes = __chuzzCopyBytes(part); }
-        pieces.push(bytes); total += bytes.length;
-      }
-      var joined = new Uint8Array(total), offset = 0;
-      for (var p = 0; p < pieces.length; p++) { joined.set(pieces[p], offset); offset += pieces[p].length; }
-      this._bytes = joined;
-      this.size = total;
-      this.type = options && options.type ? String(options.type).toLowerCase() : '';
-    }
-    Blob.prototype.arrayBuffer = function () { return Promise.resolve(this._bytes.buffer); };
-    Blob.prototype.text = function () { return Promise.resolve(__chuzzDecodeUtf8(this._bytes)); };
-    g.Blob = Blob;
-  }
-
 
   if (g.URL && typeof g.URL.createObjectURL === 'undefined' && typeof g.btoa === 'function') {
     g.URL.createObjectURL = function (blob) {
-
       if (!blob || !blob._bytes) { throw new TypeError('createObjectURL requires a Blob'); }
       var binary = '';
       for (var i = 0; i < blob._bytes.length; i++) { binary += String.fromCharCode(blob._bytes[i]); }
@@ -1604,116 +2025,33 @@ const COMPAT: &str = r#"(function (g) {
     };
     g.URL.revokeObjectURL = function () {};
   }
-  if (typeof g.MessageChannel === 'undefined') {
-    function MessagePort() { this.onmessage = null; this._listeners = []; this._closed = false; this._peer = null; }
-    MessagePort.prototype.addEventListener = function (type, callback) {
-      if (type === 'message' && typeof callback === 'function') { this._listeners.push(callback); }
-    };
-    MessagePort.prototype.removeEventListener = function (type, callback) {
-      if (type !== 'message') { return; }
-      var kept = [];
-      for (var i = 0; i < this._listeners.length; i++) { if (this._listeners[i] !== callback) { kept.push(this._listeners[i]); } }
-      this._listeners = kept;
-    };
-    MessagePort.prototype.close = function () { this._closed = true; };
-    MessagePort.prototype.start = function () {};
-    MessagePort.prototype.postMessage = function (data) {
-      var target = this._peer;
-      if (!target || target._closed) { return; }
-      setTimeout(function () {
-        if (target._closed) { return; }
-        var event = { type: 'message', data: data, target: target, currentTarget: target };
-        if (typeof target.onmessage === 'function') { target.onmessage.call(target, event); }
-        var listeners = target._listeners.slice();
-        for (var i = 0; i < listeners.length; i++) { listeners[i].call(target, event); }
-      }, 0);
-    };
-    function MessageChannel() {
-      this.port1 = new MessagePort(); this.port2 = new MessagePort();
-      this.port1._peer = this.port2; this.port2._peer = this.port1;
-    }
-    g.MessageChannel = MessageChannel;
-  }
+  lazyCtor('compat-message-channel', 'MessageChannel');
 
   // Image is deliberately left to the native DOM. A timer-only replacement
   // would report successful loads for missing or undecodable resources.
 
   (function () {
     if (!g.Intl && typeof __chuzzFormatDecimal === 'function') {
-      function NumberFormat(locales, options) {
-        if (!(this instanceof NumberFormat)) return new NumberFormat(locales, options);
-        var locale = Array.isArray(locales) ? locales[0] : locales;
-        locale = locale === undefined ? 'en-US' : String(locale);
-        options = options || {};
-        if (options.style && options.style !== 'decimal') throw new RangeError('number style is unavailable');
-        var allowed = ['style'];
-        var names = Object.keys(options);
-        for (var i = 0; i < names.length; i++) if (allowed.indexOf(names[i]) < 0) throw new RangeError('number format option is unavailable');
-        __chuzzFormatDecimal(locale, '0');
-        this.format = function (value) {
-          var number = Number(value);
-          if (!Number.isFinite(number)) throw new RangeError('non-finite number formatting is unavailable');
-          var decimal = number.toFixed(3);
-          if (decimal.indexOf('.') >= 0) {
-            while (decimal.charAt(decimal.length - 1) === '0') decimal = decimal.substring(0, decimal.length - 1);
-            if (decimal.charAt(decimal.length - 1) === '.') decimal = decimal.substring(0, decimal.length - 1);
-          }
-          if (number === 0 && 1 / number < 0) decimal = '-0';
-          return __chuzzFormatDecimal(locale, decimal);
-        };
-        this.resolvedOptions = function () { return { locale: locale, style: 'decimal', useGrouping: true }; };
-      }
-      g.Intl = { NumberFormat: NumberFormat };
+      var nfStub = function (locales, options) {
+        loadLazy('compat-intl');
+        var C = g.Intl && g.Intl.NumberFormat;
+        if (typeof C !== 'function' || C === nfStub) { throw new TypeError('Intl.NumberFormat is unavailable'); }
+        if (new.target) { return Reflect.construct(C, arguments, new.target); }
+        return C.apply(this, arguments);
+      };
+      g.Intl = { NumberFormat: nfStub };
     }
-    var registry = g.customElements || {}, definitions = {}, waiters = {};
+    var registry = g.customElements || {};
     var nativeDefine = registry.define, nativeGet = registry.get;
     try {
-      registry.define = function (name, constructor) {
-        name = String(name).toLowerCase();
-        if (definitions[name] || (typeof nativeGet === 'function' && nativeGet.call(registry, name))) {
-          throw new g.DOMException('The name has already been used.', 'NotSupportedError');
-        }
-        if (typeof nativeDefine === 'function') {
-          // observedAttributes is a sequence<DOMString>: any iterable (Lit returns a spread of
-          // Map keys, others a Set or generator), each item converted with String. The native
-          // registry reads an array of strings, so hand it one for the duration of the call.
-          var observed = constructor.observedAttributes;
-          var own = Object.prototype.hasOwnProperty.call(constructor, 'observedAttributes');
-          var saved = own ? Object.getOwnPropertyDescriptor(constructor, 'observedAttributes') : null;
-          var shadowed = false;
-          if (observed !== undefined && observed !== null) {
-            try {
-              Object.defineProperty(constructor, 'observedAttributes', { value: Array.from(observed, String), configurable: true });
-              shadowed = true;
-            } catch (error) { /* A frozen constructor keeps its own value. */ }
-          }
-          try {
-            nativeDefine.call(registry, name, constructor);
-          } finally {
-            if (shadowed) {
-              if (saved) { Object.defineProperty(constructor, 'observedAttributes', saved); }
-              else { delete constructor.observedAttributes; }
-            }
-          }
-        }
-        definitions[name] = constructor;
-        var pending = waiters[name] || [];
-        waiters[name] = [];
-        for (var i = 0; i < pending.length; i++) { pending[i](constructor); }
+      var installCE = function () {
+        g.__chuzzNativeCE = { registry: registry, define: nativeDefine, get: nativeGet };
+        loadLazy('compat-custom-elements');
+        delete g.__chuzzNativeCE;
       };
-      registry.get = function (name) {
-        name = String(name).toLowerCase();
-        return definitions[name] || (typeof nativeGet === 'function' ? nativeGet.call(registry, name) : undefined);
-      };
-      registry.whenDefined = function (name) {
-        name = String(name).toLowerCase();
-        var defined = registry.get(name);
-        if (defined) { return Promise.resolve(defined); }
-        return new Promise(function (resolve) {
-          if (!waiters[name]) { waiters[name] = []; }
-          waiters[name].push(resolve);
-        });
-      };
+      registry.define = function (name, constructor) { installCE(); return registry.define(name, constructor); };
+      registry.whenDefined = function (name) { installCE(); return registry.whenDefined(name); };
+      if (typeof registry.get !== 'function') { registry.get = function (name) { installCE(); return registry.get(name); }; }
       if (typeof registry.upgrade !== 'function') { registry.upgrade = function () {}; }
       g.customElements = registry;
     } catch (error) { /* A native registry may be read-only; leave its APIs intact. */ }
