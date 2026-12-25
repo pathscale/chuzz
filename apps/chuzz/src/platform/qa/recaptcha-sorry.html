@@ -21,6 +21,10 @@
        the anchor iframe, the path a person's click takes. -->
   <span id="qa-checkbox-target" role="button" aria-label="QA reCAPTCHA checkbox"
     style="position:absolute;left:13px;top:23px;width:28px;height:28px;pointer-events:none"></span>
+  <span id="qa-tile-target" role="button" aria-label="QA reCAPTCHA tile 0"
+    style="position:fixed;left:0;top:0;width:1px;height:1px;pointer-events:none"></span>
+  <span id="qa-verify-target" role="button" aria-label="QA reCAPTCHA verify button"
+    style="position:fixed;left:0;top:0;width:1px;height:1px;pointer-events:none"></span>
   <output id="result">READY: RECAPTCHA WAITING</output>
   <script>
     window['__google_recaptcha_client'] = true;
@@ -48,6 +52,25 @@
         var holder = frame && frame.parentElement && frame.parentElement.parentElement;
         return !!(holder && holder.style.visibility === 'visible' && holder.style.opacity === '1');
       }
+      function positionChallengeMarkers() {
+        var frame = document.querySelector('iframe[src*="bframe"]');
+        if (!frame) return;
+        var rect = frame.getBoundingClientRect();
+        var tile = document.getElementById('qa-tile-target');
+        var verify = document.getElementById('qa-verify-target');
+        if (tile) {
+          tile.style.left = (rect.left + 5) + 'px';
+          tile.style.top = (rect.top + 125) + 'px';
+          tile.style.width = '130px';
+          tile.style.height = '130px';
+        }
+        if (verify) {
+          verify.style.left = (rect.left + 272) + 'px';
+          verify.style.top = (rect.top + 528) + 'px';
+          verify.style.width = '120px';
+          verify.style.height = '42px';
+        }
+      }
       function report(text) {
         if (result.textContent !== text) result.textContent = text;
       }
@@ -66,6 +89,7 @@
             return;
           }
           if (reload && state.worker > 0 && popupVisible()) {
+            positionChallengeMarkers();
             if (!popupReadyAt) popupReadyAt = Date.now();
             if (Date.now() - popupReadyAt >= 250) {
               report('READY: RECAPTCHA CHALLENGE PASS');
