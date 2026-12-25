@@ -1615,7 +1615,7 @@ where
 /// JSON handlers for the chrome's existing command names.
 ///
 /// Register these on the izumo builder using the same Arc passed to manage.
-pub fn commands(browser: Arc<Browser>) -> [(&'static str, izumo::CommandHandler); 21] {
+pub fn commands(browser: Arc<Browser>) -> [(&'static str, izumo::CommandHandler); 22] {
     [
         (
             "list_tabs",
@@ -1691,6 +1691,13 @@ pub fn commands(browser: Arc<Browser>) -> [(&'static str, izumo::CommandHandler)
             "reload",
             command_handler(&browser, |browser, args: TabArgs| {
                 reload(browser, args.id);
+                Ok(())
+            }),
+        ),
+        (
+            "stop",
+            command_handler(&browser, |browser, args: TabArgs| {
+                stop(browser, args.id);
                 Ok(())
             }),
         ),
@@ -1969,6 +1976,32 @@ pub fn reload(browser: Arc<Browser>, id: u64) {
         let _ = browser.request_wake(id);
     } else {
         browser.schedule_current(id, true);
+    }
+}
+
+pub fn stop(browser: Arc<Browser>, id: u64) {
+    let changed = {
+        let mut state = browser.0.state.lock().unwrap();
+        state
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == id)
+            .is_some_and(|tab| {
+                let was_loading = tab.loading || tab.pending_navigation.is_some();
+                if !was_loading {
+                    return false;
+                }
+                tab.generation = tab
+                    .generation
+                    .checked_add(1)
+                    .expect("document generation exhausted");
+                tab.pending_navigation = None;
+                tab.loading = false;
+                true
+            })
+    };
+    if changed {
+        browser.emit_state();
     }
 }
 
