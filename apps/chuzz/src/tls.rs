@@ -18,21 +18,8 @@ pub(crate) fn prepare() -> Result<(), String> {
 }
 
 fn build_config() -> Result<Arc<ClientConfig>, String> {
-    let native = rustls_native_certs::load_native_certs();
-    let mut roots = RootCertStore::empty();
-    let (accepted, rejected) = roots.add_parsable_certificates(native.certs);
-    if accepted == 0 {
-        return Err(format!(
-            "no usable native TLS trust anchors: {} loading errors, {rejected} rejected certificates",
-            native.errors.len(),
-        ));
-    }
-    if !native.errors.is_empty() || rejected != 0 {
-        eprintln!(
-            "TLS trust store: {} loading errors, {rejected} rejected certificates",
-            native.errors.len(),
-        );
-    }
+    #[cfg_attr(not(feature = "sandbox2-witness"), allow(unused_mut))]
+    let mut roots = blitz_net::native_root_store()?;
     #[cfg(feature = "sandbox2-witness")]
     if let Some(path) = std::env::var_os("SANDBOX2_TLS_CA_FILE") {
         use rustls::pki_types::{CertificateDer, pem::PemObject};
