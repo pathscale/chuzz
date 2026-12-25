@@ -157,20 +157,28 @@ pub(super) fn start_worker(
     let published = DebugDescriptor {
         protocol_version: protocol::DEBUG_PROTOCOL_VERSION,
         pid: std::process::id(),
-        instance_id: instance,
+        instance_id: instance.clone(),
         address: published_address,
         renderer: "blitz".to_owned(),
         renderer_revision: env!("CARGO_PKG_VERSION").to_owned(),
     };
+    let bytes = serde_json::to_vec(&published).map_err(|error| error.to_string())?;
+    let temp = directory.join(format!(".{instance}.json.tmp"));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     options.mode(0o600);
-    let mut file = options
-        .open(&descriptor)
-        .map_err(|error| error.to_string())?;
-    serde_json::to_writer(&mut file, &published).map_err(|error| error.to_string())?;
-    file.sync_all().map_err(|error| error.to_string())?;
+    let mut file = options.open(&temp).map_err(|error| error.to_string())?;
+    if let Err(error) = file.write_all(&bytes) {
+        drop(file);
+        let _ = fs::remove_file(&temp);
+        return Err(error.to_string());
+    }
+    drop(file);
+    if let Err(error) = fs::rename(&temp, &descriptor) {
+        let _ = fs::remove_file(&temp);
+        return Err(error.to_string());
+    }
     WAKER
         .set(sender.document_waker())
         .map_err(|_| "document wake initialized twice")?;
@@ -487,34 +495,44 @@ impl Drop for OperationGuard {
     }
 }
 
-pub(super) fn operation(operation: Operation) -> OperationGuard {
-    let duration = match operation {
-        Operation::Load => std::env::var("CHUZZ_ACTIVATION_SECS")
+fn cached_activation_secs() -> Option<u64> {
+    static VALUE: OnceLock<Option<u64>> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("CHUZZ_ACTIVATION_SECS")
             .ok()
             .and_then(|secs| secs.parse::<u64>().ok())
-            .map_or(Duration::from_secs(60), |secs| {
-                Duration::from_secs(secs.max(60) * 2)
-            }),
+    })
+}
+
+fn cached_request_secs() -> Option<u64> {
+    static VALUE: OnceLock<Option<u64>> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("CHUZZ_REQUEST_SECS")
+            .ok()
+            .and_then(|secs| secs.parse::<u64>().ok())
+    })
+}
+
+pub(super) fn operation(operation: Operation) -> OperationGuard {
+    let duration = match operation {
+        Operation::Load => cached_activation_secs().map_or(Duration::from_secs(60), |secs| {
+            Duration::from_secs(secs.max(60) * 2)
+        }),
         // Process-kill backstop only: it must never fire before the engine's own script budget
         // (60 s, or CHUZZ_ACTIVATION_SECS, which terminates guest script gracefully). So it is
         // twice that budget: 120 s by default, like a load.
-        Operation::Poll(..) | Operation::Resolve | Operation::Action => {
-            std::env::var("CHUZZ_ACTIVATION_SECS")
-                .ok()
-                .and_then(|secs| secs.parse::<u64>().ok())
-                .map_or(Duration::from_secs(120), |secs| {
-                    Duration::from_secs(secs.max(60) * 2)
-                })
-        }
+        Operation::Poll(..) | Operation::Resolve | Operation::Action => cached_activation_secs()
+            .map_or(Duration::from_secs(120), |secs| {
+                Duration::from_secs(secs.max(60) * 2)
+            }),
         Operation::Storage => Duration::from_secs(2),
         // Diagnostics/agent requests run inside the page's script lane; a page
         // that is busy or blocked inside a synchronous shim call keeps the
         // request waiting. Allow an explicit override while debugging an
         // interaction instead of killing the process at ten seconds.
-        Operation::Request => std::env::var("CHUZZ_REQUEST_SECS")
-            .ok()
-            .and_then(|secs| secs.parse::<u64>().ok())
-            .map_or(Duration::from_secs(10), Duration::from_secs),
+        Operation::Request => {
+            cached_request_secs().map_or(Duration::from_secs(10), Duration::from_secs)
+        }
     };
     let poll_trace = match operation {
         Operation::Poll(_, id) if id != 0 => Some(PollTrace {
