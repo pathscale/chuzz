@@ -329,6 +329,7 @@
   /* Content row */
 
   .main-content {
+    position: relative;
     display: flex;
     flex-direction: row;
     flex-grow: 1;
@@ -405,6 +406,19 @@
 
   /* The hairline is drawn rather than being the element, so the hit target can
      be as wide as a control while the seam stays a line. */
+  .panel-handle.panel-handle-collapsed {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    right: 0;
+    width: 16px;
+    z-index: 10;
+  }
+
+  .panel-handle.panel-handle-collapsed::before {
+    display: none;
+  }
+
   .panel-handle::before {
     content: "";
     position: absolute;
