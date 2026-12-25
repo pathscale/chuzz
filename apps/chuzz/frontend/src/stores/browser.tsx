@@ -227,7 +227,16 @@ function createBrowserStore() {
           const target = event.target;
           if (target instanceof HTMLInputElement && target.id === "chuzz-address-bar") {
             if (typeof event.preventDefault === "function") event.preventDefault();
-            void navigate(target.value);
+            void navigate(target.value).then((accepted) => {
+              if (!accepted) return;
+              if (typeof target.blur === "function") target.blur();
+              const page =
+                document.querySelector(`[data-tab-id="${state.activeTabId}"]`) ??
+                document.getElementById("chuzz-app");
+              if (page instanceof HTMLElement && typeof page.focus === "function") {
+                page.focus();
+              }
+            });
             return;
           }
         }
