@@ -134,10 +134,10 @@
   }
 
   .tab[data-selected="true"] {
-    background: var(--color-az-tab);
-    border-color: var(--color-az-hairline);
+    background: color-mix(in oklab, var(--color-az-title) 11%, var(--color-az-tab));
+    border-color: color-mix(in oklab, var(--color-az-title) 14%, transparent);
     color: var(--color-az-title);
-    font-weight: 600;
+    font-weight: 500;
   }
 
   /*
@@ -258,15 +258,34 @@
      inside this row and its own 16px rule has no more specificity than this
      one. Without the exclusion it grew to 26px, outgrew the tab it sits in, and
      put the × back under the title this change is meant to clear. */
-  .title-bar .button.button--width-square:not(.tab-close) {
+  .title-bar .button.chrome-icon-btn,
+  .navigation-bar .button.chrome-icon-btn {
     aspect-ratio: auto;
-    width: 22px;
-    min-width: 22px;
-    height: 22px;
-    min-height: 22px;
+    width: 28px;
+    min-width: 28px;
+    height: 28px;
+    min-height: 28px;
     padding: 0;
-    font-size: 14px;
-    line-height: 1;
+    border: 0;
+    border-radius: 9999px;
+    background: transparent;
+    color: var(--color-az-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    cursor: pointer;
+  }
+
+  .title-bar .button.chrome-icon-btn:hover,
+  .navigation-bar .button.chrome-icon-btn:hover {
+    background: var(--color-az-hover);
+    color: var(--color-az-title);
+  }
+
+  .navigation-bar .button.chrome-icon-btn:disabled {
+    opacity: 0.35;
+    cursor: default;
   }
 
   /* Toolbar */
@@ -274,9 +293,17 @@
   .navigation-bar {
     display: flex;
     align-items: center;
-    padding: 0 14px 10px 14px;
+    padding: 4px 12px 8px 10px;
+    border-bottom: 1px solid var(--color-az-hairline);
     flex-shrink: 0;
-    gap: 4px;
+    gap: 8px;
+  }
+
+  .nav-controls {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
   }
 
   .navigation-bar .input-root {
@@ -288,7 +315,7 @@
     height: 32px;
     min-height: 32px;
     padding: 0 14px;
-    border-radius: var(--radius-field);
+    border-radius: 16px;
     border: 1px solid var(--color-az-hairline);
     background: var(--color-az-inset);
     color: var(--color-az-body);

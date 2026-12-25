@@ -28,8 +28,8 @@ function Shell(): JSX.Element {
   return (
     <AppShell id="chuzz-app" tabindex={0}>
       <div id="chuzz-browser-chrome" style={{ display: "contents" }}>
-        <BrowserHeader onOpenSettings={() => setSettingsOpen(true)} />
-        <Toolbar />
+        <BrowserHeader />
+        <Toolbar onOpenSettings={() => setSettingsOpen(true)} />
       </div>
       <MainContent>
         <PageArea />
