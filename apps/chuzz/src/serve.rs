@@ -104,8 +104,13 @@ fn trace(message: &str) {
 /// answer. It is what found the outcome poll that went blind to the rest of the
 /// document, and it is deliberately millisecond-stamped so its lines can be
 /// read against a driver's own timings.
+fn trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("CHUZZ_TRACE").is_some())
+}
+
 pub(crate) fn verbose(message: &str) {
-    if std::env::var_os("CHUZZ_TRACE").is_none() {
+    if !trace_enabled() {
         return;
     }
     let at = std::time::SystemTime::now()
@@ -2087,7 +2092,7 @@ fn serve_page(
         // resume any work that remains after this checkpoint.
         let settle_started = std::time::Instant::now();
         settle_immediate(&mut document, &animation_clock, settle_deadline);
-        if std::env::var_os("CHUZZ_TRACE").is_some() {
+        if trace_enabled() {
             verbose(&format!(
                 "initial document settle took {}ms",
                 settle_started.elapsed().as_millis()
@@ -2152,7 +2157,7 @@ fn serve_page(
     let mut origin = document.inner().url().origin().ascii_serialization();
     trace("document ready");
     profile::instant(Kind::Load, "document ready");
-    if std::env::var_os("CHUZZ_TRACE").is_some() {
+    if trace_enabled() {
         match document.diagnostic_batch(0, 0, 64) {
             Ok(batch) => {
                 for entry in batch.errors.entries {
