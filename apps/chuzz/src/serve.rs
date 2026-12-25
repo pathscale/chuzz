@@ -1221,6 +1221,39 @@ impl RequestBudget {
 /// route change) is a slow page, not a dead one: reporting it as
 /// `pageUnresponsive` made the supervisor tear the session down. Hangs are
 /// still caught by the control request and Poll deadlines.
+/// Check whether the document or any descendant iframe has pending script jobs
+/// or already-due timers.
+fn any_pending_jobs(document: &mut PageDocument) -> bool {
+    if document.has_pending_jobs() {
+        return true;
+    }
+    let ids = document.inner().sub_document_node_ids();
+    for id in ids {
+        if let Some(csub) = document.inner_mut().subdoc_mut(id)
+            && let Some(cpage) = (csub as &mut dyn std::any::Any).downcast_mut::<PageDocument>()
+            && any_pending_jobs(cpage)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Earliest timer deadline across the document and all descendant iframes.
+fn earliest_timer_deadline_ns(document: &mut PageDocument) -> Option<u64> {
+    let mut earliest = document.next_timer_deadline_ns();
+    let ids = document.inner().sub_document_node_ids();
+    for id in ids {
+        if let Some(csub) = document.inner_mut().subdoc_mut(id)
+            && let Some(cpage) = (csub as &mut dyn std::any::Any).downcast_mut::<PageDocument>()
+            && let Some(sub) = earliest_timer_deadline_ns(cpage)
+        {
+            earliest = Some(earliest.map_or(sub, |current| current.min(sub)));
+        }
+    }
+    earliest
+}
+
 fn settle_immediate(
     document: &mut PageDocument,
     clock: &std::time::Instant,
@@ -1253,7 +1286,7 @@ fn settle_immediate(
         iterations = iterations.saturating_add(1);
         // A yielded promise slice is progress, not a failure to settle:
         // resolve the partial DOM and answer this request before the next one.
-        if document.has_pending_jobs() {
+        if any_pending_jobs(document) {
             break;
         }
         if started.elapsed() >= deadline {
@@ -1873,8 +1906,10 @@ fn serve_page(
     let settle_deadline =
         std::time::Duration::from_millis(u64::from(dimension("QA_HOST_SETTLE_MS", 100)?.min(1000)));
 
-    // Keep the process worker pool and socket reactor alive for the whole run.
+    // Keep the process worker pool alive for the whole run. On unix,
+    // `supervisor::start_worker` already started and cached the shared reactor.
     let _runtime = nagoya::runtime::background();
+    #[cfg(not(unix))]
     let _reactor = nagoya::reactor::Reactor::start()
         .map_err(|error| format!("could not start the network reactor: {error}"))?;
 
@@ -1910,7 +1945,7 @@ fn serve_page(
         Target::Page(url) => url.clone(),
     };
 
-    let cookies = if policy.bot_child {
+    let cookies = if policy.bot_child || !matches!(url.scheme(), "http" | "https") {
         Arc::new(crate::cookie_store::BrowserCookieStore::default())
     } else {
         let _storage = supervisor::operation(supervisor::Operation::Storage);
@@ -1970,6 +2005,7 @@ fn serve_page(
             prelude.push_str(&script);
         }
         let mut policy_error = None;
+        let mut viewport_and_nav_installed = false;
         let mut document = if let Some(html) = crate::internal_pages::html_for(&url) {
             Box::new(PageDocument::from_html(
                 Arc::<str>::from(html),
@@ -1992,9 +2028,12 @@ fn serve_page(
                 ),
             );
             match loaded {
-                Ok(loaded) => loaded.into_page_document().ok_or(
-                    "this build cannot run scripts, so it cannot host a page worth inspecting",
-                )?,
+                Ok(loaded) => {
+                    viewport_and_nav_installed = true;
+                    loaded.into_page_document().ok_or(
+                        "this build cannot run scripts, so it cannot host a page worth inspecting",
+                    )?
+                }
                 Err(error) => {
                     if !policy.bot_child
                         && let Some(blitz_traits::platform::FetchError::TlsPolicy(reason)) =
@@ -2035,16 +2074,15 @@ fn serve_page(
         if policy.bot_child && document.inner().tree().iter().count() > BOT_CHILD_MAX_PAGE_NODES {
             return Err("the page exceeded the bot browser node limit".to_owned());
         }
-        document
-            .inner_mut()
-            .set_viewport(Viewport::new(width, height, 1.0, ColorScheme::Dark));
-        document.inner_mut().set_paint_damage_tracking(true);
-        document
-            .inner_mut()
-            .set_navigation_provider(Arc::clone(&navigation) as _);
-        document
-            .inner_mut()
-            .set_shell_provider(Arc::clone(&clipboard) as _);
+        {
+            let mut inner = document.inner_mut();
+            if !viewport_and_nav_installed {
+                inner.set_viewport(Viewport::new(width, height, 1.0, ColorScheme::Dark));
+                inner.set_navigation_provider(Arc::clone(&navigation) as _);
+            }
+            inner.set_paint_damage_tracking(true);
+            inner.set_shell_provider(Arc::clone(&clipboard) as _);
+        }
         // Settle the live document before publishing it. Later host ticks
         // resume any work that remains after this checkpoint.
         let settle_started = std::time::Instant::now();
@@ -2133,9 +2171,11 @@ fn serve_page(
     // Debugging aid for real sites: CHUZZ_DEBUG_EVAL names a script file that
     // runs once in the page after load. It can schedule its own timers and
     // report through console; nothing runs unless the variable is set.
+    let mut debug_eval_ran = false;
     if let Some(path) = std::env::var_os("CHUZZ_DEBUG_EVAL") {
         match std::fs::read_to_string(&path) {
             Ok(script) => {
+                debug_eval_ran = true;
                 if let Err(error) = document.eval(&script) {
                     trace(&format!("CHUZZ_DEBUG_EVAL failed: {error}"));
                 }
@@ -2146,7 +2186,10 @@ fn serve_page(
 
     supervisor::ready(document.inner().url());
     let render_events = supervisor::events();
-    if tick_document(&mut document, &animation_clock) {
+    // `load` already settled and resolved the initial document. Only run an
+    // extra startup tick if `CHUZZ_DEBUG_EVAL` mutated the page; pending jobs
+    // and due timers are picked up immediately by the main loop below.
+    if !debug_eval_ran || tick_document(&mut document, &animation_clock) {
         let _ = render_events.set_now(DebugEvent::PaintCommitted { revision: 0 });
     }
 
@@ -2166,15 +2209,14 @@ fn serve_page(
             trace("the page exceeded the bot browser node limit");
             break;
         }
-        // Sleep only until the page has something to do. A fixed tick made
-        // every `setTimeout(0)` continuation wait for the next frame (~20 ms
-        // measured), so code that yields every few milliseconds sat idle most
-        // of the time.
-        let wait = if document.has_pending_jobs() {
+        // Sleep only until the page or any iframe has something to do. A fixed
+        // tick made every `setTimeout(0)` continuation wait for the next frame
+        // (~20 ms measured), so code that yields every few milliseconds sat
+        // idle most of the time.
+        let wait = if any_pending_jobs(&mut document) {
             Some(std::time::Duration::ZERO)
         } else {
-            let timer = document
-                .next_timer_deadline_ns()
+            let timer = earliest_timer_deadline_ns(&mut document)
                 .map(|due| std::time::Duration::from_nanos(due.saturating_sub(nagoya::now_ns())));
             // A CSS transition or animation boundary is a wake-up too: pages wait on
             // transitionend (Google sign-in arms each step on it), and nothing else
@@ -2577,7 +2619,7 @@ fn serve_page(
                     // Run queued jobs until the page has none left, bounded so a
                     // page that reschedules forever still gets an answer.
                     let deadline = std::time::Instant::now() + IDLE_WAIT_LIMIT;
-                    while document.has_pending_jobs() && std::time::Instant::now() < deadline {
+                    while any_pending_jobs(&mut document) && std::time::Instant::now() < deadline {
                         painted |= tick_document(&mut document, &animation_clock);
                     }
                     last_tick = std::time::Instant::now();
