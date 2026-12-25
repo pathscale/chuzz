@@ -9,4 +9,4 @@ repository.workspace = true
 publish = true
 
 [dependencies]
-chuzz-site = { path = "../chuzz-site", version = "^0.1.53" }
+chuzz-site = { path = "../chuzz-site", version = "^0.1.54" }
