@@ -21,7 +21,7 @@ const PNG_9X9: &[u8] = &[
 ];
 
 const RELOAD_ANSWER: &[u8] = b")]}'\n[\"rresp\",\"03AFcWeA-c-tileselect\",null,120,[\"pmeta\",[\"/m/0k4j\",null,1,3,3]],\"tileselect\"]";
-const USERVERIFY_ANSWER: &[u8] = b")]}'\n[\"uvresp\",\"03AFcWeA-fixture-token\",null,120]";
+const USERVERIFY_ANSWER: &[u8] = b")]}'\n[\"uvresp\",\"03AFcWeA-fixture-token\",1,120]";
 
 struct Release {
     bundle: Vec<u8>,

@@ -1495,7 +1495,7 @@ fn settle_response(
 /// means the second won, exactly as it would in a browser, and a queue would
 /// replay a page the user never waited for.
 struct RequestedNavigation {
-    destination: Mutex<Option<Url>>,
+    destination: Mutex<Option<blitz_traits::net::Request>>,
     refused: Mutex<bool>,
     policy: HeadlessPolicy,
 }
@@ -1509,7 +1509,7 @@ impl RequestedNavigation {
         }
     }
 
-    fn take(&self) -> Option<Url> {
+    fn take(&self) -> Option<blitz_traits::net::Request> {
         self.destination
             .lock()
             .ok()
@@ -1568,7 +1568,7 @@ impl blitz_traits::navigation::NavigationProvider for RequestedNavigation {
             return;
         }
         if let Ok(mut slot) = self.destination.lock() {
-            *slot = Some(options.url);
+            *slot = Some(options.into_request());
         }
     }
 }
@@ -1734,12 +1734,12 @@ fn leave_document(
 }
 
 fn follow_navigation(
-    destination: Url,
+    destination: blitz_traits::net::Request,
     document: &mut PageDocument,
     origin: &mut String,
     policy: &HeadlessPolicy,
     load: &impl Fn(
-        Url,
+        blitz_traits::net::Request,
         Option<&StoredState>,
         blitz_traits::net::Initiator,
     ) -> Result<Box<PageDocument>, String>,
@@ -1748,12 +1748,12 @@ fn follow_navigation(
 ) -> Result<(), String> {
     let _profile = profile::scope(Kind::Load, "rust.headless.navigation");
     let _navigation = supervisor::operation(supervisor::Operation::Load);
-    policy.validate_url(&destination)?;
+    policy.validate_url(&destination.url)?;
     let carried = leave_document(document, origin, policy)?;
     let current = document.inner().net_provider.resource_initiator();
     let initiator = navigation_initiator(
         policy,
-        destination.clone(),
+        destination.url.clone(),
         if policy.bot_child || !browser_initiated {
             Some(current)
         } else {
@@ -1938,7 +1938,7 @@ fn serve_page(
     let animation_clock = std::time::Instant::now();
 
     let tls_status = std::cell::RefCell::new(None::<(Url, Option<blitz_net::TlsPolicyError>)>);
-    let load = |url: Url,
+    let load = |request: blitz_traits::net::Request,
                 carried: Option<&StoredState>,
                 initiator: blitz_traits::net::Initiator|
      -> Result<Box<PageDocument>, String> {
@@ -1946,6 +1946,7 @@ fn serve_page(
         // evaluation, script execution and the initial viewport settle.
         let _profile = profile::scope(Kind::Load, "rust.headless.load");
         let _load = supervisor::operation(supervisor::Operation::Load);
+        let url = request.url.clone();
         policy.validate_url(&url)?;
         let initiator = if policy.bot_child {
             navigation_initiator(&policy, url.clone(), Some(initiator))
@@ -1982,7 +1983,7 @@ fn serve_page(
             let loaded = profile::block_on(
                 "rust.wait.document_load",
                 crate::document_loader::load_for_headless_control(
-                    blitz_traits::net::Request::get(url.clone()).initiator(initiator.clone()),
+                    request.initiator(initiator.clone()),
                     Arc::clone(&net_provider),
                     &prelude,
                     Some(Viewport::new(width, height, 1.0, ColorScheme::Dark)),
@@ -2079,7 +2080,7 @@ fn serve_page(
     };
     let failed_url = display_url(&url, policy.bot_child);
     let initial = navigation_initiator(&policy, url.clone(), None);
-    let mut document = *match load(url, seed.as_ref(), initial) {
+    let mut document = *match load(blitz_traits::net::Request::get(url), seed.as_ref(), initial) {
         Ok(document) => document,
         // A page that cannot load is still a page, as in any browser: show why
         // and keep the inspection socket up, so the caller can read the reason,
@@ -2415,7 +2416,7 @@ fn serve_page(
                         let resolved = document.inner().url().join(&url);
                         match resolved {
                             Ok(destination) => match follow_navigation(
-                                destination,
+                                blitz_traits::net::Request::get(destination),
                                 &mut document,
                                 &mut origin,
                                 &policy,
@@ -2692,7 +2693,7 @@ fn serve_page(
         {
             trace(&format!(
                 "following a link to {}",
-                display_url(&destination, policy.bot_child)
+                display_url(&destination.url, policy.bot_child)
             ));
             match follow_navigation(
                 destination,
