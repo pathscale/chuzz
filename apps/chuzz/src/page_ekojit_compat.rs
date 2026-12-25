@@ -2,7 +2,7 @@
 //!
 //! Native DOM, networking and byte conversion remain owned by the page host.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use blitz_script_ekojit::{EkojitDocument, PageSource};
 
@@ -1942,25 +1942,44 @@ const CRYPTO: &str = r#"(function (g) {
   }
 })(globalThis);"#;
 
+fn cached_source(
+    slot: &OnceLock<Arc<PageSource>>,
+    url: &'static str,
+    text: &'static str,
+) -> Arc<PageSource> {
+    Arc::clone(slot.get_or_init(|| {
+        Arc::new(PageSource {
+            text: Arc::from(text),
+            url: Arc::from(url),
+        })
+    }))
+}
+
 /// Install browser compatibility APIs in the document's own JavaScript realm.
 pub fn install(document: &mut EkojitDocument) -> Result<(), String> {
+    static CRYPTO_SRC: OnceLock<Arc<PageSource>> = OnceLock::new();
+    static COMPAT_SRC: OnceLock<Arc<PageSource>> = OnceLock::new();
+    static SCHEDULING_SRC: OnceLock<Arc<PageSource>> = OnceLock::new();
     document
-        .eval_source(Arc::new(PageSource {
-            text: Arc::from(CRYPTO),
-            url: Arc::from("chuzz:page-compat/crypto-session"),
-        }))
+        .eval_source(cached_source(
+            &CRYPTO_SRC,
+            "chuzz:page-compat/crypto-session",
+            CRYPTO,
+        ))
         .map_err(|error| format!("could not install Ekojit crypto and session APIs: {error}"))?;
     document
-        .eval_source(Arc::new(PageSource {
-            text: Arc::from(COMPAT),
-            url: Arc::from("chuzz:page-compat/browser"),
-        }))
+        .eval_source(cached_source(
+            &COMPAT_SRC,
+            "chuzz:page-compat/browser",
+            COMPAT,
+        ))
         .map_err(|error| format!("could not install Ekojit browser compatibility APIs: {error}"))?;
     document
-        .eval_source(Arc::new(PageSource {
-            text: Arc::from(SCHEDULING),
-            url: Arc::from("chuzz:page-compat/scheduling"),
-        }))
+        .eval_source(cached_source(
+            &SCHEDULING_SRC,
+            "chuzz:page-compat/scheduling",
+            SCHEDULING,
+        ))
         .map_err(|error| format!("could not install Ekojit scheduling APIs: {error}"))?;
     Ok(())
 }

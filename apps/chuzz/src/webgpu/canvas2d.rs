@@ -2,7 +2,7 @@
 //! ArrayBuffers. Native premultiplied tiles stay in Rust; straight RGBA is lazy.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyrender::{Paint, PaintScene};
 use anyrender_vello_cpu::{ImageCache, VelloCpuScenePainter};
@@ -110,16 +110,36 @@ fn color(value: &str) -> Result<Color> {
 }
 
 #[derive(Clone)]
-struct Fonts(Arc<Mutex<parley::FontContext>>);
+struct Fonts(Arc<OnceLock<Mutex<parley::FontContext>>>);
+
+impl Fonts {
+    fn lazy() -> Self {
+        Self(Arc::new(OnceLock::new()))
+    }
+
+    fn get(&self) -> &Mutex<parley::FontContext> {
+        self.0.get_or_init(|| Mutex::new(default_fonts()))
+    }
+}
 
 fn default_fonts() -> parley::FontContext {
-    parley::FontContext {
-        collection: Collection::new(CollectionOptions {
-            shared: true,
-            system_fonts: cfg!(feature = "system-fonts"),
-        }),
-        source_cache: SourceCache::new_shared(),
-    }
+    static TEMPLATE: OnceLock<Mutex<parley::FontContext>> = OnceLock::new();
+    let template = TEMPLATE.get_or_init(|| {
+        Mutex::new(parley::FontContext {
+            collection: Collection::new(CollectionOptions {
+                shared: false,
+                system_fonts: cfg!(feature = "system-fonts"),
+            }),
+            source_cache: SourceCache::new_shared(),
+        })
+    });
+    let mut ctx = match template.lock() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    };
+    ctx.collection.make_shared();
+    ctx.source_cache.make_shared();
+    ctx
 }
 
 pub(super) fn from_html(
@@ -1130,7 +1150,7 @@ impl Canvas {
             "fillText" | "strokeText" => {
                 numbers(&command.n, 3)?;
                 stroke = command.op == "strokeText";
-                let shaped = text::shape(&command.text, state, &fonts.0)?;
+                let shaped = text::shape(&command.text, state, fonts.get())?;
                 let scale = if command.n[2] > 0.0 && shaped.width > command.n[2] {
                     command.n[2] / shaped.width
                 } else {
@@ -1284,7 +1304,7 @@ pub(super) fn native_host(bridge: Bridge) -> Host {
         sources: Arc::new(Mutex::new(HashMap::new())),
         image_cache,
         transferred: Arc::new(Mutex::new(0)),
-        fonts: Fonts(Arc::new(Mutex::new(default_fonts()))),
+        fonts: Fonts::lazy(),
         bridge,
     }
 }
@@ -1510,7 +1530,7 @@ fn execute(host: &Host, request: &mut Request, inputs: &[Arc<Vec<u8>>]) -> Resul
         }
         "measure" => {
             let state = request.state.as_ref().ok_or("measureText requires state")?;
-            let shaped = text::shape(&request.text, state, &host.fonts.0)?;
+            let shaped = text::shape(&request.text, state, host.fonts.get())?;
             let metrics = shaped.metrics(state)?;
             serde_json::to_string(&metrics)
                 .map(CanvasReply::Text)

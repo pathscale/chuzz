@@ -380,6 +380,9 @@ fn install_native_canvas_handles(document: &mut EkojitDocument) -> Result<(), St
       kind = String(kind).toLowerCase();
       if (this.__chuzzContextKind && this.__chuzzContextKind !== kind) { return null; }
       var context = null;
+      if (kind === 'webgpu' && typeof g.__chuzzEnsureWebGpu === 'function') {
+        g.__chuzzEnsureWebGpu();
+      }
       if (kind === '2d' && typeof g.__chuzzCreateCanvasContext === 'function') {
         context = g.__chuzzCreateCanvasContext(this, kind, options);
       } else {
@@ -484,11 +487,15 @@ fn install_native_canvas_handles(document: &mut EkojitDocument) -> Result<(), St
   }
   doc.__chuzzCanvasHandlesInstalled = true;
 })(globalThis);"#;
-    document
-        .eval_source(Arc::new(PageSource {
+    static SOURCE_CACHE: std::sync::OnceLock<Arc<PageSource>> = std::sync::OnceLock::new();
+    let source = Arc::clone(SOURCE_CACHE.get_or_init(|| {
+        Arc::new(PageSource {
             text: Arc::from(SOURCE),
             url: Arc::from("chuzz:page-bootstrap/webgpu-canvas-handles"),
-        }))
+        })
+    }));
+    document
+        .eval_source(source)
         .map(|_| ())
         .map_err(|error| format!("could not install native canvas handles: {error}"))
 }

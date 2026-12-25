@@ -1,7 +1,3 @@
-use std::sync::Arc;
-
-use blitz_script_ekojit::{EkojitDocument, PageSource};
-
 pub(super) const SOURCE: &str = r#"(function (g) {
   'use strict';
   var bridge = g.__chuzzCanvas2DBridge;
@@ -195,13 +191,3 @@ pub(super) const SOURCE: &str = r#"(function (g) {
   g.__chuzzCanvasResize=function(canvas){var id=Number(canvas.__chuzzCanvasHandle),c=contexts.get(id),w=Number(canvas.width),h=Number(canvas.height);if(!Number.isSafeInteger(id)||id<=0||!Number.isSafeInteger(w)||!Number.isSafeInteger(h)||w<0||h<0||w>MAX_SIDE||h>MAX_SIDE||w*h*4>MAX_BYTES)throw new RangeError('canvas dimensions exceed native limits');if(c){resets.get(id)();}};
   g.__chuzzCanvasDataURL=function(canvas,type){if(canvas.__chuzzContextKind&&canvas.__chuzzContextKind!=='2d')return 'data:,';return (canvas.__chuzz2dContext||create(canvas)).toDataURL(type);};
 })(globalThis);"#;
-
-pub(super) fn install(document: &mut EkojitDocument) -> Result<(), String> {
-    document
-        .eval_source(Arc::new(PageSource {
-            text: Arc::from(SOURCE),
-            url: Arc::from("chuzz:page-bootstrap/canvas2d"),
-        }))
-        .map(|_| ())
-        .map_err(|error| format!("could not install native Canvas 2D: {error}"))
-}

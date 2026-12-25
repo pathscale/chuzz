@@ -569,11 +569,15 @@ const SOURCE: &str = r#"(function (g) {
 })(globalThis);"#;
 
 pub(super) fn install(document: &mut EkojitDocument) -> Result<(), String> {
-    document
-        .eval_source(Arc::new(PageSource {
+    static SOURCE_CACHE: std::sync::OnceLock<Arc<PageSource>> = std::sync::OnceLock::new();
+    let source = Arc::clone(SOURCE_CACHE.get_or_init(|| {
+        Arc::new(PageSource {
             text: Arc::from(SOURCE),
             url: Arc::from("chuzz:webapi-channels"),
-        }))
+        })
+    }));
+    document
+        .eval_source(source)
         .map(|_| ())
         .map_err(|error| format!("Ekojit guest channel installation failed: {error}"))
 }
