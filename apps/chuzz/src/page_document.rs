@@ -293,6 +293,16 @@ impl PageEngine {
             Self::Default => "Blitz",
         }
     }
+    pub(crate) fn from_env() -> Self {
+        #[cfg(feature = "v8")]
+        if std::env::var("CHUZZ_PAGE_ENGINE")
+            .ok()
+            .is_some_and(|v| v.eq_ignore_ascii_case("v8"))
+        {
+            return Self::V8;
+        }
+        Self::Default
+    }
 }
 
 impl PageDocument {
@@ -312,7 +322,7 @@ impl PageDocument {
         document_config: DocumentConfig,
         host_config: HostInstallContext,
     ) -> Result<Self, String> {
-        Self::from_html_for_engine(html, document_config, host_config, PageEngine::Default)
+        Self::from_html_for_engine(html, document_config, host_config, PageEngine::from_env())
     }
 
     pub(crate) fn from_html_for_engine(
@@ -337,6 +347,9 @@ impl PageDocument {
         document_config.abort_signal = Some(host_config.signal.clone());
         if document_config.net_provider.is_none() {
             document_config.net_provider = Some(Arc::clone(&host_config.net) as _);
+        }
+        if document_config.font_ctx.is_none() {
+            document_config.defer_system_fonts = true;
         }
         let frame = *host_config
             .frame

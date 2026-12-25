@@ -185,6 +185,7 @@ pub fn install(
             }
             realm.register_intrinsic("__chuzzRuntimeDiagnostics", 0, runtime_diagnostics)?;
             realm.register_intrinsic("__chuzzBrowserEnvironment", 0, browser_environment)?;
+            realm.register_intrinsic("__chuzzBootstrapSource", 1, bootstrap_source)?;
             install_network_codecs(realm)?;
             for binding in bindings {
                 realm.register_intrinsic(binding.name, binding.arity, intrinsic_trampoline)?;
@@ -224,6 +225,7 @@ pub(super) async fn install_worker_network(
             realm.register_intrinsic("__chuzzMonotonicNow", 0, monotonic_now)?;
             realm.register_intrinsic("__chuzzTimeOrigin", 0, time_origin)?;
             realm.register_intrinsic("__chuzzBrowserEnvironment", 0, browser_environment)?;
+            realm.register_intrinsic("__chuzzBootstrapSource", 1, bootstrap_source)?;
             realm.register_intrinsic("__chuzzWorkerBase", 0, worker_base_url)?;
             install_network_codecs(realm)?;
             for binding in bindings {
@@ -334,6 +336,21 @@ fn base64_encode(
         });
     }
     Ok(EkojitValue::Utf16(output))
+}
+
+fn bootstrap_source(
+    _realm: &mut RealmHost<'_>,
+    args: &[EkojitValue],
+) -> Result<EkojitValue, NativeFailure> {
+    let name = match args.first() {
+        Some(EkojitValue::Utf16(units)) => String::from_utf16_lossy(units),
+        _ => return Ok(EkojitValue::Null),
+    };
+    let source = crate::page_ekojit_bootstrap::lazy_source(&name);
+    Ok(match source {
+        Some(text) => EkojitValue::Utf16(text.encode_utf16().collect()),
+        None => EkojitValue::Null,
+    })
 }
 
 fn worker_base_url(

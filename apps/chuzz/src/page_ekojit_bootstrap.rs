@@ -4,14 +4,14 @@
 //! functions are retained by the document host and are delivered during its
 //! normal poll. No second realm or synthetic host object is created here.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use blitz_script_ekojit::{EkojitDocument, PageSource};
 
 #[path = "page_ekojit_canvas2d.rs"]
 mod canvas2d;
 
-const BOOTSTRAPS: &[(&str, &str)] = &[
+const LAZY_BOOTSTRAPS: &[(&str, &str)] = &[
     (
         "environment",
         r#"(function (g) {
@@ -1226,17 +1226,138 @@ const BOOTSTRAPS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Install each bounded subsystem activation on the same document realm.
-pub fn install(document: &mut EkojitDocument) -> Result<(), String> {
-    for (name, source) in BOOTSTRAPS {
-        document
-            .eval_source(Arc::new(PageSource {
-                text: Arc::from(*source),
-                url: Arc::from(format!("chuzz:page-bootstrap/{name}")),
-            }))
-            .map_err(|error| format!("could not install Ekojit {name} bootstrap: {error}"))?;
+const LAZY_STUBS: &str = r#"(function (g) {
+  'use strict';
+  var run = g.eval;
+  function installLazy(names, entries) {
+    var loaded = false;
+    function load() {
+      if (loaded) return;
+      loaded = true;
+      for (var i = 0; i < entries.length; i++) {
+        var e = entries[i];
+        if (e[0]) { try { delete e[0][e[1]]; } catch (_) {} }
+      }
+      for (var n = 0; n < names.length; n++) {
+        var src = __chuzzBootstrapSource(names[n]);
+        if (src) run(src);
+      }
     }
-    canvas2d::install(document)?;
+    for (var i = 0; i < entries.length; i++) {
+      (function (obj, prop) {
+        if (!obj || (prop in obj)) return;
+        Object.defineProperty(obj, prop, {
+          configurable: true,
+          enumerable: prop.indexOf('__chuzz') !== 0,
+          get: function () { load(); return obj[prop]; },
+          set: function (v) {
+            Object.defineProperty(obj, prop, { configurable: true, enumerable: prop.indexOf('__chuzz') !== 0, writable: true, value: v });
+          }
+        });
+      })(entries[i][0], entries[i][1]);
+    }
+    return load;
+  }
+  function installLazyCtor(names, prop, entries) {
+    var load = installLazy(names, entries || []);
+    if (prop in g) return load;
+    var stub = function () {
+      load();
+      var C = g[prop];
+      if (!C || C === stub) throw new TypeError(prop + ' is unavailable');
+      if (new.target) return Reflect.construct(C, arguments, new.target);
+      return C.apply(this, arguments);
+    };
+    g[prop] = stub;
+    return load;
+  }
+  if (typeof __chuzzWsConnect === 'function' && typeof __chuzzWsSubscribe === 'function') {
+    installLazyCtor(['websocket'], 'WebSocket', [[g, 'WebSocket']]);
+  }
+  if (typeof __chuzzMediaControl === 'function') {
+    var loadMedia = installLazy(['media'], [[g.navigator, 'mediaDevices']]);
+    ['MediaStream', 'MediaStreamTrack'].forEach(function (name) {
+      if (name in g) return;
+      var stub = function () {
+        loadMedia();
+        var C = g[name];
+        if (!C || C === stub) throw new TypeError(name + ' is unavailable');
+        if (new.target) return Reflect.construct(C, arguments, new.target);
+        return C.apply(this, arguments);
+      };
+      g[name] = stub;
+    });
+  }
+  if (typeof __chuzzGpuSend === 'function' && typeof __chuzzGpuSubscribe === 'function') {
+    g.GPUBufferUsage = g.GPUBufferUsage || { MAP_READ:1, MAP_WRITE:2, COPY_SRC:4, COPY_DST:8, INDEX:16, VERTEX:32, UNIFORM:64, STORAGE:128, INDIRECT:256, QUERY_RESOLVE:512 };
+    g.GPUTextureUsage = g.GPUTextureUsage || { COPY_SRC:1, COPY_DST:2, TEXTURE_BINDING:4, STORAGE_BINDING:8, RENDER_ATTACHMENT:16 };
+    g.GPUShaderStage = g.GPUShaderStage || { VERTEX:1, FRAGMENT:2, COMPUTE:4 };
+    g.GPUMapMode = g.GPUMapMode || { READ:1, WRITE:2 };
+    g.GPUColorWrite = g.GPUColorWrite || { RED:1, GREEN:2, BLUE:4, ALPHA:8, ALL:15 };
+    g.GPUTextureAspect = g.GPUTextureAspect || { ALL:'all', STENCIL_ONLY:'stencil-only', DEPTH_ONLY:'depth-only' };
+    var loadGpu = installLazy(['webgpu', 'canvas2d'], [
+      [g.navigator, 'gpu'],
+      [g, '__chuzzCanvas2DBridge']
+    ]);
+    ['createImageBitmap', 'GPUError', 'GPUValidationError', 'GPUOutOfMemoryError', 'GPUInternalError'].forEach(function (name) {
+      if (name in g) return;
+      var stub = function () {
+        loadGpu();
+        var C = g[name];
+        if (!C || C === stub) throw new TypeError(name + ' is unavailable');
+        if (new.target) return Reflect.construct(C, arguments, new.target);
+        return C.apply(this, arguments);
+      };
+      g[name] = stub;
+    });
+    g.__chuzzEnsureWebGpu = loadGpu;
+    var createCtxStub = function (canvas, kind, options) {
+      loadGpu();
+      if (g.__chuzzCreateCanvasContext === createCtxStub) return null;
+      return g.__chuzzCreateCanvasContext(canvas, kind, options);
+    };
+    g.__chuzzCreateCanvasContext = createCtxStub;
+    g.__chuzzCanvasResize = function () {};
+    var dataUrlStub = function (canvas, type) {
+      loadGpu();
+      if (g.__chuzzCanvasDataURL === dataUrlStub) throw new TypeError('native canvas export is unavailable');
+      return g.__chuzzCanvasDataURL(canvas, type);
+    };
+    g.__chuzzCanvasDataURL = dataUrlStub;
+  }
+})(globalThis);"#;
+
+pub(crate) fn lazy_source(name: &str) -> Option<&'static str> {
+    if name == "canvas2d" {
+        return Some(canvas2d::SOURCE);
+    }
+    LAZY_BOOTSTRAPS
+        .iter()
+        .find(|(entry, _)| *entry == name)
+        .map(|(_, source)| *source)
+}
+
+fn eager_source() -> Arc<PageSource> {
+    static SOURCE_CACHE: OnceLock<Arc<PageSource>> = OnceLock::new();
+    Arc::clone(SOURCE_CACHE.get_or_init(|| {
+        let env_src = LAZY_BOOTSTRAPS
+            .iter()
+            .find(|(entry, _)| *entry == "environment")
+            .map(|(_, source)| *source)
+            .expect("environment bootstrap");
+        Arc::new(PageSource {
+            text: Arc::from(format!("{env_src}\n{LAZY_STUBS}")),
+            url: Arc::from("chuzz:page-bootstrap/environment"),
+        })
+    }))
+}
+
+/// Install the eager environment + network bootstraps and lazy stubs for heavy subsystems.
+pub fn install(document: &mut EkojitDocument) -> Result<(), String> {
+    document
+        .eval_source(eager_source())
+        .map(|_| ())
+        .map_err(|error| format!("could not install Ekojit bootstrap: {error}"))?;
     crate::page_ekojit_network::install(document)?;
     Ok(())
 }
