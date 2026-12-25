@@ -184,7 +184,6 @@ fn response_value(reply: Result<super::NetReply, super::NetworkError>) -> HostVa
                         .collect(),
                 ),
             ),
-            ("body".to_owned(), string_value(reply.body)),
             (
                 "bytes".to_owned(),
                 HostValue::Buffer(HostBuffer::new(reply.bytes)),

@@ -58,6 +58,21 @@ impl PageWake {
         })))
     }
 
+    /// Create an independent wake handle for a child document (e.g. an iframe),
+    /// inheriting the current waker and shell without sharing retirement state.
+    pub fn fork(&self) -> Self {
+        let (waker, shell) = {
+            let state = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+            (state.waker.clone(), state.shell.clone())
+        };
+        Self(Arc::new(Mutex::new(WakeState {
+            waker,
+            shell,
+            retired: false,
+            resources: VecDeque::new(),
+        })))
+    }
+
     pub fn retire(&self) {
         let mut state = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
         state.retired = true;

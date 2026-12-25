@@ -1894,13 +1894,13 @@ const CRYPTO: &str = r#"(function (g) {
       if (view.byteLength > 65536) {
         throw new DOMException('The requested byte length exceeds 65,536', 'QuotaExceededError');
       }
-      new Uint8Array(view.buffer, view.byteOffset, view.byteLength).set(__chuzzCopyBytes(__chuzzRandomBytes(view.byteLength)));
+      new Uint8Array(view.buffer, view.byteOffset, view.byteLength).set(__chuzzRandomBytes(view.byteLength));
       return view;
     };
   }
   if (typeof g.crypto.randomUUID === 'undefined' && typeof __chuzzRandomBytes === 'function') {
     g.crypto.randomUUID = function () {
-      var bytes = __chuzzCopyBytes(__chuzzRandomBytes(16));
+      var bytes = __chuzzRandomBytes(16);
       bytes[6] = (bytes[6] & 15) | 64;
       bytes[8] = (bytes[8] & 63) | 128;
       var hex = [], digits = '0123456789abcdef';
@@ -1918,7 +1918,7 @@ const CRYPTO: &str = r#"(function (g) {
       var bytes = data instanceof ArrayBuffer ? new Uint8Array(data) :
         ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : null;
       if (!bytes) { return Promise.reject(new TypeError('digest input must be a BufferSource')); }
-      try { var result = __chuzzCopyBytes(__chuzzDigest(String(name), bytes)); return Promise.resolve(result.buffer); }
+      try { var result = __chuzzDigest(String(name), bytes); return Promise.resolve(result.buffer); }
       catch (error) { return Promise.reject(error); }
     };
   }

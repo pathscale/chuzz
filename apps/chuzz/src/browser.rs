@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::internal_pages::{error_html, source_html};
-use blitz_dom::{Document as _, DocumentConfig, FontContext, NodeId};
+use blitz_dom::{Document as _, DocumentConfig, NodeId};
 use blitz_html::HtmlProvider;
 use blitz_traits::navigation::{NavigationOptions, NavigationProvider};
 use blitz_traits::net::{Request, Url};
@@ -1076,7 +1076,7 @@ impl Browser {
                 })),
                 shell_provider: Some(shell_provider.clone()),
                 html_parser_provider: Some(Arc::new(HtmlProvider)),
-                font_ctx: Some(FontContext::default()),
+                defer_system_fonts: true,
                 ..Default::default()
             };
             // Preserve the outcome established during loading.

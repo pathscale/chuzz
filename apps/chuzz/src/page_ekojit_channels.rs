@@ -5,17 +5,46 @@ use blitz_script_ekojit::{EkojitDocument, PageSource};
 const SOURCE: &str = r#"(function (g) {
   'use strict';
   var broadcasts = Object.create(null), ports = Object.create(null), locks = Object.create(null);
+  var broadcastCount = 0, startedPortCount = 0, lockCount = 0;
   var nextLock = 1;
+  var CLONE_LIMIT = 16 * 1024 * 1024;
+  var OP_BROADCAST_READ = '{"op":"broadcast-read"}';
+  var OP_FRAME_READ = '{"op":"frame-read"}';
+  var OP_PORT_READ = '{"op":"port-read"}';
+  var VIEW_TYPES = [[Uint8Array,'Uint8Array'],[Uint8ClampedArray,'Uint8ClampedArray'],[Int8Array,'Int8Array'],[Uint16Array,'Uint16Array'],[Int16Array,'Int16Array'],[Uint32Array,'Uint32Array'],[Int32Array,'Int32Array'],[Float32Array,'Float32Array'],[Float64Array,'Float64Array'],[DataView,'DataView']];
+  var VIEW_CTORS = { Uint8Array: Uint8Array, Uint8ClampedArray: Uint8ClampedArray, Int8Array: Int8Array, Uint16Array: Uint16Array, Int16Array: Int16Array, Uint32Array: Uint32Array, Int32Array: Int32Array, Float32Array: Float32Array, Float64Array: Float64Array, DataView: DataView };
   function call(op) {
-    var result = JSON.parse(__chuzzPlatformCall(JSON.stringify(op)));
-    return result;
+    return JSON.parse(__chuzzPlatformCall(JSON.stringify(op)));
+  }
+  function callVoid(op) {
+    __chuzzPlatformCall(JSON.stringify(op));
+  }
+  function callReadList(rawOp) {
+    var raw = __chuzzPlatformCall(rawOp);
+    return raw === '[]' ? null : JSON.parse(raw);
   }
   function fail(name, message) { var error = new Error(message); error.name = name; throw error; }
   function encode(root) {
-    var refs = [], nodes = [], budget = 0;
+    if (root === null) return '{"v":1,"top":["null"],"nodes":[]}';
+    var rootType = typeof root;
+    if (rootType === 'undefined') return '{"v":1,"top":["undefined"],"nodes":[]}';
+    if (rootType === 'boolean') return root ? '{"v":1,"top":["boolean",true],"nodes":[]}' : '{"v":1,"top":["boolean",false],"nodes":[]}';
+    if (rootType === 'string') {
+      if (root.length > CLONE_LIMIT) fail('DataCloneError', 'Structured clone limit exceeded');
+      var strWire = '{"v":1,"top":["string",' + JSON.stringify(root) + '],"nodes":[]}';
+      if (strWire.length > CLONE_LIMIT) fail('DataCloneError', 'Structured clone limit exceeded');
+      return strWire;
+    }
+    if (rootType === 'number') {
+      return Number.isFinite(root)
+        ? '{"v":1,"top":["number",' + String(root) + '],"nodes":[]}'
+        : '{"v":1,"top":["number-special",' + JSON.stringify(String(root)) + '],"nodes":[]}';
+    }
+    if (rootType !== 'object') fail('DataCloneError', 'Value cannot be cloned');
+    var refMap = new Map(), nodes = [], refCount = 0, budget = 0;
     function visit(value) {
       budget += 1;
-      if (budget > 16 * 1024 * 1024) fail('DataCloneError', 'Structured clone limit exceeded');
+      if (budget > CLONE_LIMIT) fail('DataCloneError', 'Structured clone limit exceeded');
       if (value === null) return ['null'];
       var type = typeof value;
       if (type === 'undefined') return ['undefined'];
@@ -23,96 +52,141 @@ const SOURCE: &str = r#"(function (g) {
       if (type === 'string') return ['string', value];
       if (type === 'number') return Number.isFinite(value) ? ['number', value] : ['number-special', String(value)];
       if (type !== 'object') fail('DataCloneError', 'Value cannot be cloned');
-      var index = refs.indexOf(value);
-      if (index !== -1) return ['ref', index];
-      if (refs.length >= 100000) fail('DataCloneError', 'Structured clone node limit exceeded');
-      index = refs.length; refs.push(value); nodes.push(null);
+      var index = refMap.get(value);
+      if (index !== undefined) return ['ref', index];
+      if (refCount >= 100000) fail('DataCloneError', 'Structured clone node limit exceeded');
+      index = refCount++; refMap.set(value, index); nodes.push(null);
       var node;
       if (Array.isArray(value)) {
-        node = ['array', value.length, []];
+        var entries = [];
+        node = ['array', value.length, entries];
         for (var i = 0; i < value.length; i++) {
-          if (Object.prototype.hasOwnProperty.call(value, i)) node[2].push([i, visit(value[i])]);
+          if (Object.prototype.hasOwnProperty.call(value, i)) entries.push([i, visit(value[i])]);
         }
       } else if (value instanceof Map) {
-        node = ['map', []]; value.forEach(function (v, k) { node[1].push([visit(k), visit(v)]); });
+        var mapEntries = [];
+        node = ['map', mapEntries];
+        value.forEach(function (v, k) { mapEntries.push([visit(k), visit(v)]); });
       } else if (value instanceof Set) {
-        node = ['set', []]; value.forEach(function (v) { node[1].push(visit(v)); });
+        var setEntries = [];
+        node = ['set', setEntries];
+        value.forEach(function (v) { setEntries.push(visit(v)); });
       } else if (value instanceof ArrayBuffer) {
-        node = ['buffer', Array.from(new Uint8Array(value))];
+        var bytes = new Uint8Array(value), byteLen = bytes.length, out = new Array(byteLen);
+        for (var b = 0; b < byteLen; b++) out[b] = bytes[b];
+        node = ['buffer', out];
       } else if (ArrayBuffer.isView(value)) {
-        var viewTypes = [[Uint8Array,'Uint8Array'],[Uint8ClampedArray,'Uint8ClampedArray'],[Int8Array,'Int8Array'],[Uint16Array,'Uint16Array'],[Int16Array,'Int16Array'],[Uint32Array,'Uint32Array'],[Int32Array,'Int32Array'],[Float32Array,'Float32Array'],[Float64Array,'Float64Array'],[DataView,'DataView']];
         var viewName = null;
-        for (var brand = 0; brand < viewTypes.length; brand++) {
-          if (value instanceof viewTypes[brand][0]) { viewName = viewTypes[brand][1]; break; }
+        for (var brand = 0; brand < VIEW_TYPES.length; brand++) {
+          if (value instanceof VIEW_TYPES[brand][0]) { viewName = VIEW_TYPES[brand][1]; break; }
         }
         if (viewName === null) fail('DataCloneError', 'Unsupported typed view');
         node = ['view', viewName, visit(value.buffer), value.byteOffset, value.byteLength];
       } else {
         var proto = Object.getPrototypeOf(value);
         if (proto !== Object.prototype && proto !== null) fail('DataCloneError', 'Unsupported structured clone object');
-        node = ['object', []];
-        Object.keys(value).forEach(function (key) {
+        var objEntries = [];
+        node = ['object', objEntries];
+        var keys = Object.keys(value);
+        for (var k = 0; k < keys.length; k++) {
+          var key = keys[k];
           budget += key.length;
-          if (budget > 16 * 1024 * 1024) fail('DataCloneError', 'Structured clone limit exceeded');
-          node[1].push([key, visit(value[key])]);
-        });
+          if (budget > CLONE_LIMIT) fail('DataCloneError', 'Structured clone limit exceeded');
+          objEntries.push([key, visit(value[key])]);
+        }
       }
       nodes[index] = node; return ['ref', index];
     }
     var top = visit(root), wire = JSON.stringify({ v: 1, top: top, nodes: nodes });
-    if (wire.length > 16 * 1024 * 1024) fail('DataCloneError', 'Structured clone limit exceeded');
+    if (wire.length > CLONE_LIMIT) fail('DataCloneError', 'Structured clone limit exceeded');
     return wire;
   }
   function decode(wire) {
     var graph = JSON.parse(wire);
     if (!graph || graph.v !== 1 || !Array.isArray(graph.nodes) || graph.nodes.length > 100000) fail('DataCloneError', 'Invalid structured clone graph');
-    var values = new Array(graph.nodes.length);
-    graph.nodes.forEach(function (node, i) {
-      if (!Array.isArray(node)) fail('DataCloneError', 'Invalid structured clone node');
-      if (node[0] === 'array') {
-        if (!Number.isSafeInteger(node[1]) || node[1] < 0 || node[1] > 10000000 || !Array.isArray(node[2])) fail('DataCloneError', 'Invalid sparse array node');
-        values[i] = new Array(node[1]);
-      } else if (node[0] === 'object') values[i] = {};
-      else if (node[0] === 'map') values[i] = new Map();
-      else if (node[0] === 'set') values[i] = new Set();
-      else if (node[0] === 'buffer') {
-        if (!Array.isArray(node[1]) || node[1].length > 16777216) fail('DataCloneError', 'Invalid buffer node');
-        values[i] = new Uint8Array(node[1]).buffer;
-      } else if (node[0] !== 'view') fail('DataCloneError', 'Unknown structured clone node');
-    });
-    var constructors = { Uint8Array: Uint8Array, Uint8ClampedArray: Uint8ClampedArray, Int8Array: Int8Array, Uint16Array: Uint16Array, Int16Array: Int16Array, Uint32Array: Uint32Array, Int32Array: Int32Array, Float32Array: Float32Array, Float64Array: Float64Array, DataView: DataView };
-    graph.nodes.forEach(function (node, i) {
-      if (node[0] !== 'view') return;
-      var C = constructors[node[1]], ref = node[2];
-      if (!C || !Array.isArray(ref) || ref[0] !== 'ref' || !Number.isInteger(ref[1]) || ref[1] < 0 || ref[1] >= values.length || !(values[ref[1]] instanceof ArrayBuffer)) fail('DataCloneError', 'Invalid typed view buffer');
-      var buffer = values[ref[1]], offset = node[3], length = node[4];
-      if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 0 || offset + length > buffer.byteLength) fail('DataCloneError', 'Invalid typed view bounds');
-      try { values[i] = C === DataView ? new DataView(buffer, offset, length) : new C(buffer, offset, length / C.BYTES_PER_ELEMENT); }
-      catch (_) { fail('DataCloneError', 'Invalid typed view alignment'); }
-    });
+    var graphNodes = graph.nodes, nodeCount = graphNodes.length;
+    var values = nodeCount ? new Array(nodeCount) : null;
     function read(ref) {
       if (!Array.isArray(ref)) fail('DataCloneError', 'Invalid structured clone reference');
-      if (ref[0] === 'ref') { if (!Number.isInteger(ref[1]) || !values[ref[1]]) fail('DataCloneError', 'Invalid structured clone reference'); return values[ref[1]]; }
-      if (ref[0] === 'null') return null;
-      if (ref[0] === 'undefined') return undefined;
-      if (ref[0] === 'boolean' || ref[0] === 'string' || ref[0] === 'number') return ref[1];
-      if (ref[0] === 'number-special') return ref[1] === 'NaN' ? NaN : ref[1] === 'Infinity' ? Infinity : -Infinity;
+      var tag = ref[0];
+      if (tag === 'ref') { if (!values || !Number.isInteger(ref[1]) || !values[ref[1]]) fail('DataCloneError', 'Invalid structured clone reference'); return values[ref[1]]; }
+      if (tag === 'null') return null;
+      if (tag === 'undefined') return undefined;
+      if (tag === 'boolean' || tag === 'string' || tag === 'number') return ref[1];
+      if (tag === 'number-special') return ref[1] === 'NaN' ? NaN : ref[1] === 'Infinity' ? Infinity : -Infinity;
       fail('DataCloneError', 'Invalid structured clone primitive');
     }
-    graph.nodes.forEach(function (node, i) {
-      var target = values[i];
-      if (node[0] === 'array') {
-        var seen = Object.create(null);
-        node[2].forEach(function (pair) {
-          if (!Array.isArray(pair) || !Number.isSafeInteger(pair[0]) || pair[0] < 0 || pair[0] >= node[1] || seen[pair[0]]) fail('DataCloneError', 'Invalid sparse array entry');
-          seen[pair[0]] = true;
-          Object.defineProperty(target, pair[0], { value: read(pair[1]), enumerable: true, writable: true, configurable: true });
-        });
+    if (!nodeCount) return read(graph.top);
+    var hasView = false, hasContainer = false, i, node, kind;
+    for (i = 0; i < nodeCount; i++) {
+      node = graphNodes[i];
+      if (!Array.isArray(node)) fail('DataCloneError', 'Invalid structured clone node');
+      kind = node[0];
+      if (kind === 'array') {
+        if (!Number.isSafeInteger(node[1]) || node[1] < 0 || node[1] > 10000000 || !Array.isArray(node[2])) fail('DataCloneError', 'Invalid sparse array node');
+        values[i] = new Array(node[1]);
+        hasContainer = true;
+      } else if (kind === 'object') {
+        values[i] = {};
+        hasContainer = true;
+      } else if (kind === 'map') {
+        values[i] = new Map();
+        hasContainer = true;
+      } else if (kind === 'set') {
+        values[i] = new Set();
+        hasContainer = true;
+      } else if (kind === 'buffer') {
+        if (!Array.isArray(node[1]) || node[1].length > 16777216) fail('DataCloneError', 'Invalid buffer node');
+        values[i] = new Uint8Array(node[1]).buffer;
+      } else if (kind === 'view') {
+        hasView = true;
+      } else {
+        fail('DataCloneError', 'Unknown structured clone node');
       }
-      else if (node[0] === 'object') node[1].forEach(function (pair) { Object.defineProperty(target, pair[0], { value: read(pair[1]), enumerable: true, writable: true, configurable: true }); });
-      else if (node[0] === 'map') node[1].forEach(function (pair) { target.set(read(pair[0]), read(pair[1])); });
-      else if (node[0] === 'set') node[1].forEach(function (v) { target.add(read(v)); });
-    });
+    }
+    if (hasView) {
+      for (i = 0; i < nodeCount; i++) {
+        node = graphNodes[i];
+        if (node[0] !== 'view') continue;
+        var C = VIEW_CTORS[node[1]], ref = node[2];
+        if (!C || !Array.isArray(ref) || ref[0] !== 'ref' || !Number.isInteger(ref[1]) || ref[1] < 0 || ref[1] >= nodeCount || !(values[ref[1]] instanceof ArrayBuffer)) fail('DataCloneError', 'Invalid typed view buffer');
+        var buffer = values[ref[1]], offset = node[3], length = node[4];
+        if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 0 || offset + length > buffer.byteLength) fail('DataCloneError', 'Invalid typed view bounds');
+        try { values[i] = C === DataView ? new DataView(buffer, offset, length) : new C(buffer, offset, length / C.BYTES_PER_ELEMENT); }
+        catch (_) { fail('DataCloneError', 'Invalid typed view alignment'); }
+      }
+    }
+    if (hasContainer) {
+      for (i = 0; i < nodeCount; i++) {
+        node = graphNodes[i];
+        kind = node[0];
+        var target = values[i], pairs, j, pair;
+        if (kind === 'array') {
+          var seen = Object.create(null);
+          pairs = node[2];
+          for (j = 0; j < pairs.length; j++) {
+            pair = pairs[j];
+            if (!Array.isArray(pair) || !Number.isSafeInteger(pair[0]) || pair[0] < 0 || pair[0] >= node[1] || seen[pair[0]]) fail('DataCloneError', 'Invalid sparse array entry');
+            seen[pair[0]] = true;
+            target[pair[0]] = read(pair[1]);
+          }
+        } else if (kind === 'object') {
+          pairs = node[1];
+          for (j = 0; j < pairs.length; j++) {
+            pair = pairs[j];
+            var prop = pair[0], val = read(pair[1]);
+            if (prop === '__proto__') Object.defineProperty(target, prop, { value: val, enumerable: true, writable: true, configurable: true });
+            else target[prop] = val;
+          }
+        } else if (kind === 'map') {
+          pairs = node[1];
+          for (j = 0; j < pairs.length; j++) { pair = pairs[j]; target.set(read(pair[0]), read(pair[1])); }
+        } else if (kind === 'set') {
+          pairs = node[1];
+          for (j = 0; j < pairs.length; j++) target.add(read(pairs[j]));
+        }
+      }
+    }
     return read(graph.top);
   }
   // A MessagePort event's origin is empty; a BroadcastChannel event carries the
@@ -120,13 +194,20 @@ const SOURCE: &str = r#"(function (g) {
   function pageOrigin() { try { return g.location && g.location.origin || 'null'; } catch (_) { return 'null'; } }
   function eventFor(target, data) { return { type: 'message', data: data, target: target, currentTarget: target, origin: target instanceof MessagePort ? '' : pageOrigin(), ports: [] }; }
   function dispatch(target, event) {
-    var list = (target._listeners.message || []).slice(), firstError = null;
-    list.forEach(function (fn) {
-      try { if (typeof fn === 'function') fn.call(target, event); else if (fn && typeof fn.handleEvent === 'function') fn.handleEvent(event); }
+    var rawList = target._listeners.message, firstError = null;
+    if (rawList && rawList.length) {
+      var list = rawList.slice();
+      for (var i = 0; i < list.length; i++) {
+        var fn = list[i];
+        try { if (typeof fn === 'function') fn.call(target, event); else if (fn && typeof fn.handleEvent === 'function') fn.handleEvent(event); }
+        catch (error) { if (!firstError) firstError = error; }
+      }
+    }
+    var onmsg = target.onmessage;
+    if (typeof onmsg === 'function') {
+      try { onmsg.call(target, event); }
       catch (error) { if (!firstError) firstError = error; }
-    });
-    try { if (typeof target.onmessage === 'function') target.onmessage.call(target, event); }
-    catch (error) { if (!firstError) firstError = error; }
+    }
     if (firstError) {
       if (g.console && typeof g.console.error === 'function') {
         try { g.console.error('Uncaught (in channel listener) ' + String(firstError && firstError.stack || firstError)); } catch (_) {}
@@ -139,14 +220,14 @@ const SOURCE: &str = r#"(function (g) {
   function BroadcastChannel(name) {
     if (!new.target) fail('TypeError', "Failed to construct 'BroadcastChannel': use new");
     this.name = String(name); this.onmessage = null; this._listeners = Object.create(null); this._closed = false;
-    this._id = Number(call({ op: 'broadcast-open', name: this.name })); broadcasts[this._id] = this;
+    this._id = Number(call({ op: 'broadcast-open', name: this.name })); broadcasts[this._id] = this; broadcastCount++;
   }
   BroadcastChannel.prototype.postMessage = function (message, transfer) {
     if (this._closed) fail('InvalidStateError', 'BroadcastChannel is closed');
     if (transfer != null && (!Array.isArray(transfer) || transfer.length)) fail('DataCloneError', 'Transfer ownership is not supported');
-    call({ op: 'broadcast-post', id: this._id, wire: encode(message) });
+    callVoid({ op: 'broadcast-post', id: this._id, wire: encode(message) });
   };
-  BroadcastChannel.prototype.close = function () { if (this._closed) return; this._closed = true; delete broadcasts[this._id]; call({ op: 'broadcast-close', id: this._id }); };
+  BroadcastChannel.prototype.close = function () { if (this._closed) return; this._closed = true; delete broadcasts[this._id]; broadcastCount--; __chuzzPlatformCall('{"op":"broadcast-close","id":' + this._id + '}'); };
   BroadcastChannel.prototype.addEventListener = function (type, callback) { if (type === 'message') add(this, type, callback); };
   BroadcastChannel.prototype.removeEventListener = function (type, callback) { if (type === 'message') remove(this, type, callback); };
   function MessagePort(id) { this._id = id; this._closed = false; this._started = false; this.onmessage = null; this._listeners = Object.create(null); ports[id] = this; }
@@ -171,27 +252,35 @@ const SOURCE: &str = r#"(function (g) {
         moved.push(port);
       }
     }
-    if (!moved.length) { call({ op: 'port-post', id: this._id, wire: encode(message) }); return; }
-    var ids = moved.map(function (port) { return port._id; });
+    if (!moved.length) { callVoid({ op: 'port-post', id: this._id, wire: encode(message) }); return; }
+    var ids = [];
+    for (var m = 0; m < moved.length; m++) ids.push(moved[m]._id);
     var envelope = {}; envelope[PortEnvelope] = ids; envelope.data = message;
     var wire = encode(envelope);
-    call({ op: 'port-release', ports: ids });
-    try { call({ op: 'port-post', id: this._id, wire: wire }); }
-    catch (error) { call({ op: 'port-adopt', ports: ids }); throw error; }
-    moved.forEach(function (port) { port._closed = true; delete ports[port._id]; });
+    callVoid({ op: 'port-release', ports: ids });
+    try { callVoid({ op: 'port-post', id: this._id, wire: wire }); }
+    catch (error) { callVoid({ op: 'port-adopt', ports: ids }); throw error; }
+    for (var c = 0; c < moved.length; c++) {
+      var p = moved[c];
+      if (p._started) { p._started = false; startedPortCount--; }
+      p._closed = true; delete ports[p._id];
+    }
   };
   function portEvent(port, data) {
     var event = eventFor(port, data);
     if (data && typeof data === 'object' && Array.isArray(data[PortEnvelope])) {
-      var ids = data[PortEnvelope].filter(function (id) { return typeof id === 'number'; });
-      call({ op: 'port-adopt', ports: ids });
+      var rawIds = data[PortEnvelope], ids = [];
+      for (var i = 0; i < rawIds.length; i++) if (typeof rawIds[i] === 'number') ids.push(rawIds[i]);
+      callVoid({ op: 'port-adopt', ports: ids });
       event.data = data.data;
-      event.ports = ids.map(function (id) { return ports[id] || new MessagePort(id); });
+      var received = new Array(ids.length);
+      for (var j = 0; j < ids.length; j++) received[j] = ports[ids[j]] || new MessagePort(ids[j]);
+      event.ports = received;
     }
     return event;
   }
-  MessagePort.prototype.start = function () { if (this._closed) fail('InvalidStateError', 'MessagePort is closed'); this._started = true; call({ op: 'port-start', id: this._id }); };
-  MessagePort.prototype.close = function () { if (this._closed) return; this._closed = true; delete ports[this._id]; call({ op: 'port-close', id: this._id }); };
+  MessagePort.prototype.start = function () { if (this._closed) fail('InvalidStateError', 'MessagePort is closed'); if (!this._started) { this._started = true; startedPortCount++; } __chuzzPlatformCall('{"op":"port-start","id":' + this._id + '}'); };
+  MessagePort.prototype.close = function () { if (this._closed) return; this._closed = true; if (this._started) { this._started = false; startedPortCount--; } delete ports[this._id]; __chuzzPlatformCall('{"op":"port-close","id":' + this._id + '}'); };
   MessagePort.prototype.addEventListener = function (type, callback) { if (type === 'message') add(this, type, callback); };
   MessagePort.prototype.removeEventListener = function (type, callback) { if (type === 'message') remove(this, type, callback); };
   function MessageChannel() { if (!new.target) fail('TypeError', "Failed to construct 'MessageChannel': use new"); var id = Number(call({ op: 'port-pair' })); this.port1 = new MessagePort(id); this.port2 = new MessagePort(id + 1); }
@@ -214,13 +303,13 @@ const SOURCE: &str = r#"(function (g) {
     id = Number(request);
     return new Promise(function (resolve, reject) {
       var entry = { id: id, name: String(name), mode: mode, callback: callback, resolve: resolve, reject: reject, started: false, done: false, signal: signal, abort: null };
-      locks[id] = entry;
+      locks[id] = entry; lockCount++;
       if (signal && typeof signal.addEventListener === 'function') {
         entry.abort = function () {
           if (entry.started || entry.done) return;
           if (Number(call({ op: 'lock-state', id: id })) === 1) return;
-          try { call({ op: 'lock-cancel', id: id }); } catch (_) { }
-          entry.done = true; delete locks[id]; reject(signal.reason || new Error('Lock request aborted'));
+          try { __chuzzPlatformCall('{"op":"lock-cancel","id":' + id + '}'); } catch (_) { }
+          entry.done = true; if (locks[id]) { delete locks[id]; lockCount--; } reject(signal.reason || new Error('Lock request aborted'));
         };
         signal.addEventListener('abort', entry.abort, { once: true });
       }
@@ -248,9 +337,15 @@ const SOURCE: &str = r#"(function (g) {
       }
     }
     var wire = encode(message);
-    call({ op: 'frame-post', target: context, wire: wire, targetOrigin: targetOrigin, ports: moved.map(function (port) { return port._id; }) });
+    var movedIds = [];
+    for (var m = 0; m < moved.length; m++) movedIds.push(moved[m]._id);
+    callVoid({ op: 'frame-post', target: context, wire: wire, targetOrigin: targetOrigin, ports: movedIds });
     // The ports now belong to the receiving window: this side is neutered.
-    moved.forEach(function (port) { port._closed = true; delete ports[port._id]; });
+    for (var c = 0; c < moved.length; c++) {
+      var p = moved[c];
+      if (p._started) { p._started = false; startedPortCount--; }
+      p._closed = true; delete ports[p._id];
+    }
   }
   function windowFor(context) {
     if (context == null || !frameInfo) return null;
@@ -345,6 +440,9 @@ const SOURCE: &str = r#"(function (g) {
   // scripts read from it (a clean JSON or Array), and has no document, so a
   // write meant for the frame cannot land in this page.
   var blankWindows = typeof WeakMap === 'function' ? new WeakMap() : null;
+  var blankElements = typeof WeakMap === 'function' ? new WeakMap() : null;
+  var blankWindowProto = null;
+  var blankSrcRe = /^\s*(?:about:blank)?\s*$/i;
   // The globals a blank frame's window reads from this realm.
   var blankGlobals = ['Object', 'Function', 'Array', 'String', 'Number', 'Boolean', 'Symbol', 'BigInt',
     'Date', 'RegExp', 'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError',
@@ -359,24 +457,20 @@ const SOURCE: &str = r#"(function (g) {
     'FormData', 'Headers', 'Request', 'Response', 'fetch', 'XMLHttpRequest', 'MessageChannel', 'MessagePort',
     'BroadcastChannel', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'queueMicrotask',
     'requestAnimationFrame', 'cancelAnimationFrame', 'getComputedStyle', 'matchMedia', 'navigator', 'console'];
-  function isBlankFrame(element) {
-    if (element.hasAttribute('srcdoc')) return false;
-    var src = element.getAttribute('src');
-    return src == null || /^\s*(?:about:blank)?\s*$/i.test(src);
-  }
-  function blankWindowFor(element) {
-    var existing = blankWindows ? blankWindows.get(element) : element.__chuzzBlankWindow;
-    if (existing) return existing;
-    var blank = {};
-    var self = function () { return blank; };
-    blankGlobals.forEach(function (name) {
-      Object.defineProperty(blank, name, { configurable: true, get: function () { return g[name]; } });
-    });
-    Object.defineProperties(blank, {
-      window: { get: self }, self: { get: self }, frames: { get: self }, globalThis: { get: self },
+  function makeGlobalGetter(name) { return function () { return g[name]; }; }
+  function getBlankWindowProto() {
+    if (blankWindowProto) return blankWindowProto;
+    var proto = {};
+    for (var i = 0; i < blankGlobals.length; i++) {
+      var name = blankGlobals[i];
+      Object.defineProperty(proto, name, { configurable: true, get: makeGlobalGetter(name) });
+    }
+    var getSelf = function () { return this; };
+    Object.defineProperties(proto, {
+      window: { get: getSelf }, self: { get: getSelf }, frames: { get: getSelf }, globalThis: { get: getSelf },
       parent: { get: function () { return g; } },
       top: { get: function () { return g.top; } },
-      frameElement: { get: function () { return element; } },
+      frameElement: { get: function () { return blankElements ? (blankElements.get(this) || null) : null; } },
       document: { value: null },
       closed: { value: false }, length: { value: 0 },
       postMessage: { value: function postMessage() {} },
@@ -387,47 +481,89 @@ const SOURCE: &str = r#"(function (g) {
       blur: { value: function blur() {} },
       close: { value: function close() {} }
     });
+    blankWindowProto = proto;
+    return proto;
+  }
+  function isBlankFrame(element) {
+    if (element.hasAttribute('srcdoc')) return false;
+    var src = element.getAttribute('src');
+    return src == null || src === '' || src === 'about:blank' || blankSrcRe.test(src);
+  }
+  function blankWindowFor(element) {
+    var existing = blankWindows ? blankWindows.get(element) : element.__chuzzBlankWindow;
+    if (existing) return existing;
+    var blank = Object.create(getBlankWindowProto());
+    if (blankElements) blankElements.set(blank, element);
+    else Object.defineProperty(blank, 'frameElement', { get: function () { return element; } });
     if (blankWindows) blankWindows.set(element, blank);
     else Object.defineProperty(element, '__chuzzBlankWindow', { value: blank });
     return blank;
   }
   function deliverFrameMessages() {
     if (!frameInfo) return;
-    call({ op: 'frame-read' }).forEach(function (item) {
-      var type = 'message', data = null;
+    var items = callReadList(OP_FRAME_READ);
+    if (!items || !items.length) return;
+    for (var i = 0; i < items.length; i++) {
+      var item = items[i], type = 'message', data = null;
       try { data = decode(item.wire); } catch (_) { type = 'messageerror'; }
       var event = typeof g.MessageEvent === 'function' ? new g.MessageEvent(type, {}) : new g.Event(type);
       Object.defineProperty(event, 'data', { value: data, configurable: true });
       Object.defineProperty(event, 'origin', { value: item.origin, configurable: true });
       Object.defineProperty(event, 'source', { value: windowFor(item.source), configurable: true });
       Object.defineProperty(event, 'lastEventId', { value: '', configurable: true });
-      var received = (item.ports || []).map(function (id) { return ports[id] || new MessagePort(id); });
+      var rawPorts = item.ports, received = [];
+      if (rawPorts && rawPorts.length) {
+        received = new Array(rawPorts.length);
+        for (var j = 0; j < rawPorts.length; j++) received[j] = ports[rawPorts[j]] || new MessagePort(rawPorts[j]);
+      }
       Object.defineProperty(event, 'ports', { value: received, configurable: true });
       g.dispatchEvent(event);
-    });
+    }
   }
   if (g.document && typeof g.document.addEventListener === 'function') {
     g.document.addEventListener('DOMContentLoaded', function () { deliverFrameMessages(); });
   }
   function pump() {
-    var items = call({ op: 'broadcast-read' });
-    items.forEach(function (item) { var channel = broadcasts[item.id]; if (channel && !channel._closed) dispatch(channel, eventFor(channel, decode(item.wire))); });
+    var items, i, item;
+    if (broadcastCount > 0) {
+      items = callReadList(OP_BROADCAST_READ);
+      if (items && items.length) {
+        for (i = 0; i < items.length; i++) {
+          item = items[i];
+          var channel = broadcasts[item.id];
+          if (channel && !channel._closed) dispatch(channel, eventFor(channel, decode(item.wire)));
+        }
+      }
+    }
     deliverFrameMessages();
-    items = call({ op: 'port-read' });
-    items.forEach(function (item) { var port = ports[item.id]; if (port && !port._closed) dispatch(port, portEvent(port, decode(item.wire))); });
-    Object.keys(locks).forEach(function (key) {
-      var entry = locks[key]; if (!entry || entry.done) return;
-      var state = Number(call({ op: 'lock-state', id: entry.id }));
-      if (state === 2 || state === 3) { entry.done = true; delete locks[key]; if (entry.signal && entry.abort) entry.signal.removeEventListener('abort', entry.abort); if (state === 2) { call({ op: 'lock-release', id: entry.id }); entry.reject(new Error('Lock request was stolen')); } return; }
-      if (state !== 1 || entry.started) return;
-      entry.started = true; if (entry.signal && entry.abort) entry.signal.removeEventListener('abort', entry.abort);
-      var lock = { name: entry.name, mode: entry.mode };
-      Promise.resolve().then(function () { return entry.callback(lock); }).then(function (value) {
-        if (entry.done) return; entry.done = true; call({ op: 'lock-release', id: entry.id }); delete locks[key]; entry.resolve(value);
-      }, function (error) {
-        if (entry.done) return; entry.done = true; call({ op: 'lock-release', id: entry.id }); delete locks[key]; entry.reject(error);
-      });
-    });
+    if (startedPortCount > 0) {
+      items = callReadList(OP_PORT_READ);
+      if (items && items.length) {
+        for (i = 0; i < items.length; i++) {
+          item = items[i];
+          var port = ports[item.id];
+          if (port && !port._closed) dispatch(port, portEvent(port, decode(item.wire)));
+        }
+      }
+    }
+    if (lockCount > 0) {
+      var lockKeys = Object.keys(locks);
+      for (i = 0; i < lockKeys.length; i++) {
+        (function (key) {
+          var entry = locks[key]; if (!entry || entry.done) return;
+          var state = Number(call({ op: 'lock-state', id: entry.id }));
+          if (state === 2 || state === 3) { entry.done = true; if (locks[key]) { delete locks[key]; lockCount--; } if (entry.signal && entry.abort) entry.signal.removeEventListener('abort', entry.abort); if (state === 2) { __chuzzPlatformCall('{"op":"lock-release","id":' + entry.id + '}'); entry.reject(new Error('Lock request was stolen')); } return; }
+          if (state !== 1 || entry.started) return;
+          entry.started = true; if (entry.signal && entry.abort) entry.signal.removeEventListener('abort', entry.abort);
+          var lock = { name: entry.name, mode: entry.mode };
+          Promise.resolve().then(function () { return entry.callback(lock); }).then(function (value) {
+            if (entry.done) return; entry.done = true; __chuzzPlatformCall('{"op":"lock-release","id":' + entry.id + '}'); if (locks[key]) { delete locks[key]; lockCount--; } entry.resolve(value);
+          }, function (error) {
+            if (entry.done) return; entry.done = true; __chuzzPlatformCall('{"op":"lock-release","id":' + entry.id + '}'); if (locks[key]) { delete locks[key]; lockCount--; } entry.reject(error);
+          });
+        })(lockKeys[i]);
+      }
+    }
   }
   __chuzzChannelsRegisterPump(pump);
 })(globalThis);"#;

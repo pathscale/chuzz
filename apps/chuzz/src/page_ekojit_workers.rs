@@ -636,9 +636,12 @@ pub(super) fn poll_page(
             .events
             .lock()
             .is_ok_and(|events| !events.is_empty())
-        && let Some(waker) = state.inbox.waker.lock().ok().and_then(|slot| slot.clone())
     {
-        waker.wake();
+        if let Some(waker) = state.inbox.waker.lock().ok().and_then(|slot| slot.clone()) {
+            waker.wake();
+        } else {
+            state.inbox.page_wake.wake();
+        }
     }
     Ok(delivered > 0)
 }
@@ -689,6 +692,9 @@ impl Drop for WorkerCleanup {
 struct WorkerScope {
     id: u64,
     url: Url,
+    name: String,
+    classic: bool,
+    cache: Arc<WorkerScriptCache>,
     net: Arc<NetProvider>,
     page: Arc<PageInbox>,
     closing: Cell<bool>,
@@ -740,19 +746,6 @@ const SCOPE_SOURCE: &str = r#"(function (g, href, name, classic) {
     platform({ op: 'port-adopt', ports: ids });
     var Port = g.MessagePort;
     return { data: data.data, ports: typeof Port === 'function' ? ids.map(function (id) { return new Port(id); }) : [] };
-  }
-  function listen(target, type, callback) {
-    if (typeof callback !== 'function' && !(callback && typeof callback.handleEvent === 'function')) return;
-    var list = target._listeners[type] || (target._listeners[type] = []);
-    if (list.indexOf(callback) < 0) list.push(callback);
-  }
-  function fire(target, event) {
-    var handler = target['on' + event.type], list = (target._listeners[event.type] || []).slice();
-    if (typeof handler === 'function') list.unshift(handler);
-    list.forEach(function (callback) {
-      try { if (typeof callback === 'function') callback.call(target, event); else callback.handleEvent(event); }
-      catch (error) { Promise.resolve().then(function () { throw error; }); }
-    });
   }
   var scope = {
     get onmessage() { return onmessage; },
@@ -868,8 +861,7 @@ const SCOPE_SOURCE: &str = r#"(function (g, href, name, classic) {
           var error = typeof DOMException === 'function' ? new DOMException("Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '" + url + "' failed to load.", 'NetworkError') : new Error('importScripts failed: ' + url);
           throw error;
         }
-        var label = /^data:/i.test(url) ? 'data:importScripts' : url;
-        (0, eval)(source + '\n//# sourceURL=' + label);
+        (0, eval)(source);
       }
     };
   }
@@ -899,10 +891,6 @@ const SCOPE_SOURCE: &str = r#"(function (g, href, name, classic) {
 
 const MESSAGE_PUMP: &str = r#"(function (scope, report) {
   var g = globalThis;
-  function domError(name, message) {
-    if (typeof DOMException === 'function') return new DOMException(message, name);
-    var error = new Error(message); error.name = name; return error;
-  }
   // MessagePorts in a transfer list travel as ids beside the message: the
   // sender releases them, the receiver adopts them and gets fresh port objects.
   var PortMessage = '__chuzzWorkerPorts';
@@ -911,47 +899,12 @@ const MESSAGE_PUMP: &str = r#"(function (scope, report) {
     if (result && result.error) { var error = new Error(result.error); error.name = 'DataCloneError'; throw error; }
     return result && result.value;
   }
-  function splitTransfer(list) {
-    var moved = [], rest = [];
-    (list || []).forEach(function (item) {
-      if (typeof g.MessagePort === 'function' && item instanceof g.MessagePort) {
-        if (item._closed) throw domError('DataCloneError', 'Only open MessagePorts can be transferred');
-        if (moved.indexOf(item) !== -1) throw domError('DataCloneError', 'A port appears twice in the transfer list');
-        moved.push(item);
-      } else rest.push(item);
-    });
-    return { moved: moved, rest: rest };
-  }
-  function sendWithPorts(send, message, list) {
-    var split = splitTransfer(list);
-    if (!split.moved.length) return send(message, list);
-    var ids = split.moved.map(function (port) { return port._id; });
-    platform({ op: 'port-release', ports: ids });
-    var envelope = {}; envelope[PortMessage] = ids; envelope.data = message;
-    var outcome = send(envelope, split.rest);
-    if (outcome !== true) { platform({ op: 'port-adopt', ports: ids }); return outcome; }
-    split.moved.forEach(function (port) { port._closed = true; });
-    return true;
-  }
   function receivePorts(data) {
     if (!data || typeof data !== 'object' || !Array.isArray(data[PortMessage])) return { data: data, ports: [] };
     var ids = data[PortMessage].filter(function (id) { return typeof id === 'number'; });
     platform({ op: 'port-adopt', ports: ids });
     var Port = g.MessagePort;
     return { data: data.data, ports: typeof Port === 'function' ? ids.map(function (id) { return new Port(id); }) : [] };
-  }
-  function listen(target, type, callback) {
-    if (typeof callback !== 'function' && !(callback && typeof callback.handleEvent === 'function')) return;
-    var list = target._listeners[type] || (target._listeners[type] = []);
-    if (list.indexOf(callback) < 0) list.push(callback);
-  }
-  function fire(target, event) {
-    var handler = target['on' + event.type], list = (target._listeners[event.type] || []).slice();
-    if (typeof handler === 'function') list.unshift(handler);
-    list.forEach(function (callback) {
-      try { if (typeof callback === 'function') callback.call(target, event); else callback.handleEvent(event); }
-      catch (error) { Promise.resolve().then(function () { throw error; }); }
-    });
   }
   return function (kind, data) {
     var received = kind === 'message' ? receivePorts(data) : { data: null, ports: [] };
@@ -1027,6 +980,15 @@ fn scope_error(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<HostValu
     Ok(HostValue::Undefined)
 }
 
+fn scope_config(realm: &mut RealmHost<'_>, _: &[HostValue]) -> Result<HostValue, NativeFailure> {
+    let scope = scope_state(realm)?;
+    Ok(HostValue::Array(vec![
+        utf16(scope.url.as_str()),
+        utf16(&scope.name),
+        HostValue::Boolean(scope.classic),
+    ]))
+}
+
 fn scope_import(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<HostValue, NativeFailure> {
     let scope = scope_state(realm)?;
     let href = args.first().map(text_of).unwrap_or_default();
@@ -1035,7 +997,8 @@ fn scope_import(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<HostVal
     };
     // importScripts runs synchronously in the guest activation. Until Ekojit
     // can suspend and resume the intrinsic, the fetch can block this lane.
-    Ok(nagoya::block_on(fetch_text(&scope.net, &url)).map_or(HostValue::Null, |text| utf16(&text)))
+    Ok(nagoya::block_on(scope.cache.load(&scope.net, &url))
+        .map_or(HostValue::Null, |text| utf16(&text)))
 }
 
 async fn fetch_text(net: &NetProvider, url: &Url) -> Result<String, String> {
@@ -1138,6 +1101,9 @@ async fn run_worker(start: WorkerStart) {
     let scope = Rc::new(WorkerScope {
         id,
         url: url.clone(),
+        name,
+        classic: !module,
+        cache: Arc::clone(&cache),
         net: Arc::clone(&net),
         page: Arc::clone(&page),
         closing: Cell::new(false),
@@ -1148,6 +1114,7 @@ async fn run_worker(start: WorkerStart) {
         realm.set_state(SCOPE_KEY, Rc::clone(&scope))?;
         realm.register_raw_intrinsic("__chuzzWorkerScopePost", 2, scope_post)?;
         realm.register_intrinsic("__chuzzWorkerScopeClose", 0, scope_close)?;
+        realm.register_intrinsic("__chuzzWorkerConfig", 0, scope_config)?;
         realm.register_intrinsic("__chuzzWorkerImport", 1, scope_import)?;
         realm.register_intrinsic("__chuzzWorkerNow", 0, scope_now)?;
         realm.register_intrinsic("__chuzzWorkerRegisterPump", 1, scope_register_pump)?;
@@ -1158,24 +1125,22 @@ async fn run_worker(start: WorkerStart) {
         return report(format!("worker realm failed to start: {error:?}"));
     }
     // The worker global scope replaces the document globals: self and globalThis are the scope,
-    // and a worker has no document or window.
-    let quoted = |text: &str| serde_json::to_string(text).unwrap_or_else(|_| String::from("\"\""));
-    let bootstrap = format!(
-        "var onmessage = null, onmessageerror = null, onerror = null;\n\
-         var __chuzzScope = {SCOPE_SOURCE}(globalThis, {}, {}, {});\n\
-         __chuzzWorkerRegisterPump({MESSAGE_PUMP}(__chuzzScope, __chuzzWorkerScopeError));\n\
-         globalThis.__chuzzWorkerScopeInstall = __chuzzScope;",
-        quoted(url.as_str()),
-        quoted(&name),
-        !module
-    );
-    if let Err(error) = document
-        .eval_source_async(Arc::new(PageSource {
-            text: Arc::from(bootstrap),
+    // and a worker has no document or window. Keeping the bootstrap source identical across all
+    // workers lets Ekojit hit its global source cache instead of recompiling per worker URL.
+    static WORKER_BOOTSTRAP: OnceLock<Arc<PageSource>> = OnceLock::new();
+    let bootstrap = Arc::clone(WORKER_BOOTSTRAP.get_or_init(|| {
+        Arc::new(PageSource {
+            text: Arc::from(format!(
+                "var onmessage = null, onmessageerror = null, onerror = null;\n\
+                 var __chuzzWorkerCfg = __chuzzWorkerConfig();\n\
+                 var __chuzzScope = {SCOPE_SOURCE}(globalThis, __chuzzWorkerCfg[0], __chuzzWorkerCfg[1], __chuzzWorkerCfg[2]);\n\
+                 __chuzzWorkerRegisterPump({MESSAGE_PUMP}(__chuzzScope, __chuzzWorkerScopeError));\n\
+                 globalThis.__chuzzWorkerScopeInstall = __chuzzScope;"
+            )),
             url: Arc::from("chuzz:worker-scope"),
-        }))
-        .await
-    {
+        })
+    }));
+    if let Err(error) = document.eval_source_async(bootstrap).await {
         return report(format!("worker scope failed to start: {error}"));
     }
     let scoped = document.with_realm_host(|realm| {
@@ -1192,7 +1157,12 @@ async fn run_worker(start: WorkerStart) {
                 "navigator",
                 "performance",
             ],
-            &["document", "window", "__chuzzWorkerScopeInstall"],
+            &[
+                "document",
+                "window",
+                "__chuzzWorkerScopeInstall",
+                "__chuzzWorkerCfg",
+            ],
         )?;
         if !module {
             realm.install_global_scope("__chuzzScope", &["importScripts"], &[])?;

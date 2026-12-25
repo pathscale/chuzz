@@ -21,6 +21,9 @@ use crate::script_host::{HostBuffer, HostCallbackId, HostError, HostObject, Host
 use crate::page_ekojit_channels as channels;
 
 const STATE_KEY: &str = "chuzz.page.runtime.bridge";
+const WORKER_BASE_KEY: &str = "chuzz.worker.base_url";
+
+struct WorkerBaseUrl(String);
 
 // Keep this protocol in lockstep with Izumo's local IPC shim. The native
 // document driver calls `install_ipc` before it polls deferred chrome scripts,
@@ -216,10 +219,12 @@ pub(super) async fn install_worker_network(
     document
         .with_realm_host(|realm| {
             realm.set_state(STATE_KEY, Rc::clone(&state))?;
+            realm.set_state(WORKER_BASE_KEY, Rc::new(WorkerBaseUrl(worker_url.to_owned())))?;
             realm.set_poll_hook(Some(poll_worker_network))?;
             realm.register_intrinsic("__chuzzMonotonicNow", 0, monotonic_now)?;
             realm.register_intrinsic("__chuzzTimeOrigin", 0, time_origin)?;
             realm.register_intrinsic("__chuzzBrowserEnvironment", 0, browser_environment)?;
+            realm.register_intrinsic("__chuzzWorkerBase", 0, worker_base_url)?;
             install_network_codecs(realm)?;
             for binding in bindings {
                 realm.register_intrinsic(binding.name, binding.arity, intrinsic_trampoline)?;
@@ -229,7 +234,7 @@ pub(super) async fn install_worker_network(
         })
         .map_err(native_error)?;
     channels::install(document)?;
-    crate::page_ekojit_network::install_worker(document, worker_url).await
+    crate::page_ekojit_network::install_worker(document).await
 }
 
 fn install_network_codecs(realm: &mut RealmHost<'_>) -> Result<(), NativeFailure> {
@@ -331,17 +336,28 @@ fn base64_encode(
     Ok(EkojitValue::Utf16(output))
 }
 
+fn worker_base_url(
+    realm: &mut RealmHost<'_>,
+    _args: &[EkojitValue],
+) -> Result<EkojitValue, NativeFailure> {
+    Ok(match realm.state::<WorkerBaseUrl>(WORKER_BASE_KEY) {
+        Some(url) => EkojitValue::Utf16(url.0.encode_utf16().collect()),
+        None => EkojitValue::Null,
+    })
+}
+
 fn poll_worker_network(
     realm: &mut RealmHost<'_>,
     waker: Option<&std::task::Waker>,
 ) -> Result<bool, NativeFailure> {
     let state = bridge_state(realm)?;
-    let changed = {
+    let (changed, webapi_changed) = {
         let mut host = state.host.borrow_mut();
         let network = crate::script_host::network::poll(&mut *host, waker).map_err(host_error)?;
-        crate::script_host::webapi::poll(&mut *host, waker).map_err(host_error)? | network
+        let webapi = crate::script_host::webapi::poll(&mut *host, waker).map_err(host_error)?;
+        (network || webapi, webapi)
     };
-    dispatch_callbacks(realm, &state, waker, changed)
+    dispatch_callbacks(realm, &state, waker, changed, webapi_changed)
 }
 
 fn intrinsic_trampoline(
@@ -373,7 +389,7 @@ fn intrinsic_trampoline(
             crate::webgpu::native_host::stage_upload(&*host, Ok(bytes.as_slice()), &range)
                 .map_err(host_error)?
         };
-        return to_ekojit(realm, &state, &result);
+        return to_ekojit(realm, &state, result);
     }
     let args = args
         .iter()
@@ -390,7 +406,7 @@ fn intrinsic_trampoline(
             .map_err(|error| refused(&format!("platform result encoding failed: {error}")))?;
         return Ok(EkojitValue::Utf16(wire.encode_utf16().collect()));
     }
-    to_ekojit(realm, &state, &result)
+    to_ekojit(realm, &state, result)
 }
 
 fn poll_hook(
@@ -398,13 +414,21 @@ fn poll_hook(
     waker: Option<&std::task::Waker>,
 ) -> Result<bool, NativeFailure> {
     let state = bridge_state(realm)?;
-    let mut changed =
-        poll_phase("host.poll", || state.host.borrow_mut().poll(waker)).map_err(host_error)?;
-    changed |= poll_phase("worker.events", || {
+    let (mut changed, webapi_changed) =
+        poll_phase("host.poll", || state.host.borrow_mut().poll_detailed(waker))
+            .map_err(host_error)?;
+    let worker_changed = poll_phase("worker.events", || {
         crate::page_ekojit_workers::poll_page(realm, waker)
     })?;
+    changed |= worker_changed;
     poll_phase("guest.callbacks", || {
-        dispatch_callbacks(realm, &state, waker, changed)
+        dispatch_callbacks(
+            realm,
+            &state,
+            waker,
+            changed,
+            webapi_changed || worker_changed,
+        )
     })
 }
 
@@ -413,10 +437,11 @@ fn dispatch_callbacks(
     state: &Rc<BridgeState>,
     waker: Option<&std::task::Waker>,
     mut changed: bool,
+    pump_channels: bool,
 ) -> Result<bool, NativeFailure> {
     // Native host polling has returned and released its borrow. The retained
     // guest pump drains bounded native queues through the same platform host.
-    if changed && let Some(callback) = state.channels_pump.borrow().clone() {
+    if pump_channels && let Some(callback) = state.channels_pump.borrow().clone() {
         realm.dispatch_callback(&callback, &[])?;
     }
     for _ in 0..256 {
@@ -424,18 +449,20 @@ fn dispatch_callbacks(
         let Some(invocation) = invocation else { break };
         let args = invocation
             .args
-            .iter()
+            .into_iter()
             .map(|value| to_ekojit(realm, state, value))
             .collect::<Result<Vec<_>, _>>()?;
         realm.dispatch_callback(&invocation.callback, &args)?;
         changed = true;
     }
-    state.callbacks.borrow_mut().retain(|_, callback| {
-        state
-            .host
-            .borrow()
-            .callback_is_live(&callback.host_callback)
-    });
+    if changed && !state.callbacks.borrow().is_empty() {
+        state.callbacks.borrow_mut().retain(|_, callback| {
+            state
+                .host
+                .borrow()
+                .callback_is_live(&callback.host_callback)
+        });
+    }
     if !state.callback_queue.borrow().is_empty()
         && let Some(waker) = waker
     {
@@ -571,30 +598,29 @@ fn to_chuzz(
 fn to_ekojit(
     realm: &mut RealmHost<'_>,
     state: &Rc<BridgeState>,
-    value: &HostValue,
+    value: HostValue,
 ) -> Result<EkojitValue, NativeFailure> {
     Ok(match value {
         HostValue::Undefined => EkojitValue::Undefined,
         HostValue::Null => EkojitValue::Null,
-        HostValue::Boolean(value) => EkojitValue::Boolean(*value),
-        HostValue::Number(value) => EkojitValue::Number(*value),
+        HostValue::Boolean(value) => EkojitValue::Boolean(value),
+        HostValue::Number(value) => EkojitValue::Number(value),
         HostValue::Utf16(units) => EkojitValue::Utf16(units.as_ref().to_vec()),
         HostValue::String(value) => EkojitValue::Utf16(value.encode_utf16().collect()),
         HostValue::Buffer(buffer) => EkojitValue::Bytes(
             buffer
-                .as_bytes()
-                .map_err(|_| refused("detached byte buffer"))?
-                .to_vec(),
+                .into_bytes()
+                .map_err(|_| refused("detached byte buffer"))?,
         ),
         HostValue::Array(values) => EkojitValue::Array(
             values
-                .iter()
+                .into_iter()
                 .map(|value| to_ekojit(realm, state, value))
                 .collect::<Result<_, _>>()?,
         ),
         HostValue::Record(fields) => EkojitValue::Record(
             fields
-                .iter()
+                .into_iter()
                 .map(|(key, value)| {
                     Ok((
                         key.encode_utf16().collect(),
@@ -614,7 +640,7 @@ fn to_ekojit(
             } else if let Some(opaque) = object.downcast_ref::<OpaqueGuestHandle>() {
                 EkojitValue::Handle(opaque.0.clone())
             } else {
-                EkojitValue::Handle(realm.create_opaque_object(Rc::new(object.clone()))?)
+                EkojitValue::Handle(realm.create_opaque_object(Rc::new(object))?)
             }
         }
     })
