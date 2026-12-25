@@ -11,6 +11,14 @@ const SOURCE: &str = r#"(function (g) {
   var OP_BROADCAST_READ = '{"op":"broadcast-read"}';
   var OP_FRAME_READ = '{"op":"frame-read"}';
   var OP_PORT_READ = '{"op":"port-read"}';
+  var hasOwn = Object.prototype.hasOwnProperty;
+  var isArray = Array.isArray;
+  var isFiniteNum = Number.isFinite;
+  var isInt = Number.isInteger;
+  var isSafeInt = Number.isSafeInteger;
+  var getProto = Object.getPrototypeOf;
+  var objKeys = Object.keys;
+  var objProto = Object.prototype;
   var VIEW_TYPES = [[Uint8Array,'Uint8Array'],[Uint8ClampedArray,'Uint8ClampedArray'],[Int8Array,'Int8Array'],[Uint16Array,'Uint16Array'],[Int16Array,'Int16Array'],[Uint32Array,'Uint32Array'],[Int32Array,'Int32Array'],[Float32Array,'Float32Array'],[Float64Array,'Float64Array'],[DataView,'DataView']];
   var VIEW_CTORS = { Uint8Array: Uint8Array, Uint8ClampedArray: Uint8ClampedArray, Int8Array: Int8Array, Uint16Array: Uint16Array, Int16Array: Int16Array, Uint32Array: Uint32Array, Int32Array: Int32Array, Float32Array: Float32Array, Float64Array: Float64Array, DataView: DataView };
   function call(op) {
@@ -25,22 +33,76 @@ const SOURCE: &str = r#"(function (g) {
   }
   function fail(name, message) { var error = new Error(message); error.name = name; throw error; }
   function encode(root) {
-    if (root === null) return '{"v":1,"top":["null"],"nodes":[]}';
+    if (root === null) return 'Jnull';
     var rootType = typeof root;
-    if (rootType === 'undefined') return '{"v":1,"top":["undefined"],"nodes":[]}';
-    if (rootType === 'boolean') return root ? '{"v":1,"top":["boolean",true],"nodes":[]}' : '{"v":1,"top":["boolean",false],"nodes":[]}';
+    if (rootType === 'undefined') return 'U';
+    if (rootType === 'boolean') return root ? 'Jtrue' : 'Jfalse';
     if (rootType === 'string') {
       if (root.length > CLONE_LIMIT) fail('DataCloneError', 'Structured clone limit exceeded');
-      var strWire = '{"v":1,"top":["string",' + JSON.stringify(root) + '],"nodes":[]}';
+      var strWire = 'J' + JSON.stringify(root);
       if (strWire.length > CLONE_LIMIT) fail('DataCloneError', 'Structured clone limit exceeded');
       return strWire;
     }
     if (rootType === 'number') {
-      return Number.isFinite(root)
-        ? '{"v":1,"top":["number",' + String(root) + '],"nodes":[]}'
+      return isFiniteNum(root)
+        ? 'J' + String(root)
         : '{"v":1,"top":["number-special",' + JSON.stringify(String(root)) + '],"nodes":[]}';
     }
     if (rootType !== 'object') fail('DataCloneError', 'Value cannot be cloned');
+    // Fast JSON-native wire format for acyclic plain objects/arrays with no
+    // shared references, undefined values, sparse holes, or special built-ins.
+    var fastSeen1 = null, fastSeenSet = null, fastNodes = 0, fastBudget = 0;
+    function isJsonSafe(val, depth) {
+      if (depth > 256) return false;
+      fastBudget += 1;
+      if (fastBudget > CLONE_LIMIT) return false;
+      if (val === null) return true;
+      var t = typeof val;
+      if (t === 'string' || t === 'boolean') return true;
+      if (t === 'number') return isFiniteNum(val);
+      if (t !== 'object') return false;
+      if (fastSeenSet !== null) {
+        if (fastSeenSet.has(val)) return false;
+        fastSeenSet.add(val);
+      } else if (fastSeen1 === null) {
+        fastSeen1 = val;
+      } else {
+        if (val === fastSeen1) return false;
+        fastSeenSet = new Set();
+        fastSeenSet.add(fastSeen1);
+        fastSeenSet.add(val);
+      }
+      fastNodes += 1;
+      if (fastNodes >= 100000) return false;
+      if (typeof val.toJSON === 'function') return false;
+      var i, len;
+      if (isArray(val)) {
+        len = val.length;
+        for (i = 0; i < len; i++) {
+          var el = val[i];
+          if (el === undefined || !isJsonSafe(el, depth + 1)) return false;
+        }
+        return true;
+      }
+      var p = getProto(val);
+      if (p !== objProto && p !== null) return false;
+      var ks = objKeys(val);
+      len = ks.length;
+      for (i = 0; i < len; i++) {
+        var k = ks[i];
+        if (k === '__proto__') return false;
+        fastBudget += k.length;
+        if (fastBudget > CLONE_LIMIT) return false;
+        var v = val[k];
+        if (v === undefined || !isJsonSafe(v, depth + 1)) return false;
+      }
+      return true;
+    }
+    if (isJsonSafe(root, 0)) {
+      var fastWire = 'J' + JSON.stringify(root);
+      if (fastWire.length > CLONE_LIMIT) fail('DataCloneError', 'Structured clone limit exceeded');
+      return fastWire;
+    }
     var refMap = new Map(), nodes = [], refCount = 0, budget = 0;
     function visit(value) {
       budget += 1;
@@ -50,18 +112,19 @@ const SOURCE: &str = r#"(function (g) {
       if (type === 'undefined') return ['undefined'];
       if (type === 'boolean') return ['boolean', value];
       if (type === 'string') return ['string', value];
-      if (type === 'number') return Number.isFinite(value) ? ['number', value] : ['number-special', String(value)];
+      if (type === 'number') return isFiniteNum(value) ? ['number', value] : ['number-special', String(value)];
       if (type !== 'object') fail('DataCloneError', 'Value cannot be cloned');
       var index = refMap.get(value);
       if (index !== undefined) return ['ref', index];
       if (refCount >= 100000) fail('DataCloneError', 'Structured clone node limit exceeded');
       index = refCount++; refMap.set(value, index); nodes.push(null);
       var node;
-      if (Array.isArray(value)) {
-        var entries = [];
-        node = ['array', value.length, entries];
-        for (var i = 0; i < value.length; i++) {
-          if (Object.prototype.hasOwnProperty.call(value, i)) entries.push([i, visit(value[i])]);
+      if (isArray(value)) {
+        var entries = [], alen = value.length;
+        node = ['array', alen, entries];
+        for (var i = 0; i < alen; i++) {
+          var elem = value[i];
+          if (elem !== undefined || hasOwn.call(value, i)) entries.push([i, visit(elem)]);
         }
       } else if (value instanceof Map) {
         var mapEntries = [];
@@ -83,11 +146,11 @@ const SOURCE: &str = r#"(function (g) {
         if (viewName === null) fail('DataCloneError', 'Unsupported typed view');
         node = ['view', viewName, visit(value.buffer), value.byteOffset, value.byteLength];
       } else {
-        var proto = Object.getPrototypeOf(value);
-        if (proto !== Object.prototype && proto !== null) fail('DataCloneError', 'Unsupported structured clone object');
+        var proto = getProto(value);
+        if (proto !== objProto && proto !== null) fail('DataCloneError', 'Unsupported structured clone object');
         var objEntries = [];
         node = ['object', objEntries];
-        var keys = Object.keys(value);
+        var keys = objKeys(value);
         for (var k = 0; k < keys.length; k++) {
           var key = keys[k];
           budget += key.length;
@@ -102,14 +165,17 @@ const SOURCE: &str = r#"(function (g) {
     return wire;
   }
   function decode(wire) {
+    var first = wire.charCodeAt(0);
+    if (first === 74) return JSON.parse(wire.slice(1));
+    if (first === 85 && wire.length === 1) return undefined;
     var graph = JSON.parse(wire);
-    if (!graph || graph.v !== 1 || !Array.isArray(graph.nodes) || graph.nodes.length > 100000) fail('DataCloneError', 'Invalid structured clone graph');
+    if (!graph || graph.v !== 1 || !isArray(graph.nodes) || graph.nodes.length > 100000) fail('DataCloneError', 'Invalid structured clone graph');
     var graphNodes = graph.nodes, nodeCount = graphNodes.length;
     var values = nodeCount ? new Array(nodeCount) : null;
     function read(ref) {
-      if (!Array.isArray(ref)) fail('DataCloneError', 'Invalid structured clone reference');
+      if (!isArray(ref)) fail('DataCloneError', 'Invalid structured clone reference');
       var tag = ref[0];
-      if (tag === 'ref') { if (!values || !Number.isInteger(ref[1]) || !values[ref[1]]) fail('DataCloneError', 'Invalid structured clone reference'); return values[ref[1]]; }
+      if (tag === 'ref') { if (!values || !isInt(ref[1]) || !values[ref[1]]) fail('DataCloneError', 'Invalid structured clone reference'); return values[ref[1]]; }
       if (tag === 'null') return null;
       if (tag === 'undefined') return undefined;
       if (tag === 'boolean' || tag === 'string' || tag === 'number') return ref[1];
@@ -120,10 +186,10 @@ const SOURCE: &str = r#"(function (g) {
     var hasView = false, hasContainer = false, i, node, kind;
     for (i = 0; i < nodeCount; i++) {
       node = graphNodes[i];
-      if (!Array.isArray(node)) fail('DataCloneError', 'Invalid structured clone node');
+      if (!isArray(node)) fail('DataCloneError', 'Invalid structured clone node');
       kind = node[0];
       if (kind === 'array') {
-        if (!Number.isSafeInteger(node[1]) || node[1] < 0 || node[1] > 10000000 || !Array.isArray(node[2])) fail('DataCloneError', 'Invalid sparse array node');
+        if (!isSafeInt(node[1]) || node[1] < 0 || node[1] > 10000000 || !isArray(node[2])) fail('DataCloneError', 'Invalid sparse array node');
         values[i] = new Array(node[1]);
         hasContainer = true;
       } else if (kind === 'object') {
@@ -136,7 +202,7 @@ const SOURCE: &str = r#"(function (g) {
         values[i] = new Set();
         hasContainer = true;
       } else if (kind === 'buffer') {
-        if (!Array.isArray(node[1]) || node[1].length > 16777216) fail('DataCloneError', 'Invalid buffer node');
+        if (!isArray(node[1]) || node[1].length > 16777216) fail('DataCloneError', 'Invalid buffer node');
         values[i] = new Uint8Array(node[1]).buffer;
       } else if (kind === 'view') {
         hasView = true;
@@ -149,9 +215,9 @@ const SOURCE: &str = r#"(function (g) {
         node = graphNodes[i];
         if (node[0] !== 'view') continue;
         var C = VIEW_CTORS[node[1]], ref = node[2];
-        if (!C || !Array.isArray(ref) || ref[0] !== 'ref' || !Number.isInteger(ref[1]) || ref[1] < 0 || ref[1] >= nodeCount || !(values[ref[1]] instanceof ArrayBuffer)) fail('DataCloneError', 'Invalid typed view buffer');
+        if (!C || !isArray(ref) || ref[0] !== 'ref' || !isInt(ref[1]) || ref[1] < 0 || ref[1] >= nodeCount || !(values[ref[1]] instanceof ArrayBuffer)) fail('DataCloneError', 'Invalid typed view buffer');
         var buffer = values[ref[1]], offset = node[3], length = node[4];
-        if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 0 || offset + length > buffer.byteLength) fail('DataCloneError', 'Invalid typed view bounds');
+        if (!isSafeInt(offset) || !isSafeInt(length) || offset < 0 || length < 0 || offset + length > buffer.byteLength) fail('DataCloneError', 'Invalid typed view bounds');
         try { values[i] = C === DataView ? new DataView(buffer, offset, length) : new C(buffer, offset, length / C.BYTES_PER_ELEMENT); }
         catch (_) { fail('DataCloneError', 'Invalid typed view alignment'); }
       }
@@ -162,13 +228,24 @@ const SOURCE: &str = r#"(function (g) {
         kind = node[0];
         var target = values[i], pairs, j, pair;
         if (kind === 'array') {
-          var seen = Object.create(null);
+          var seen = null, prevIdx = -1;
           pairs = node[2];
           for (j = 0; j < pairs.length; j++) {
             pair = pairs[j];
-            if (!Array.isArray(pair) || !Number.isSafeInteger(pair[0]) || pair[0] < 0 || pair[0] >= node[1] || seen[pair[0]]) fail('DataCloneError', 'Invalid sparse array entry');
-            seen[pair[0]] = true;
-            target[pair[0]] = read(pair[1]);
+            if (!isArray(pair)) fail('DataCloneError', 'Invalid sparse array entry');
+            var idx = pair[0];
+            if (!isSafeInt(idx) || idx < 0 || idx >= node[1]) fail('DataCloneError', 'Invalid sparse array entry');
+            if (idx > prevIdx) {
+              prevIdx = idx;
+            } else {
+              if (seen === null) {
+                seen = Object.create(null);
+                for (var s = 0; s < j; s++) seen[pairs[s][0]] = true;
+              }
+              if (seen[idx]) fail('DataCloneError', 'Invalid sparse array entry');
+              seen[idx] = true;
+            }
+            target[idx] = read(pair[1]);
           }
         } else if (kind === 'object') {
           pairs = node[1];
@@ -195,12 +272,19 @@ const SOURCE: &str = r#"(function (g) {
   function eventFor(target, data) { return { type: 'message', data: data, target: target, currentTarget: target, origin: target instanceof MessagePort ? '' : pageOrigin(), ports: [] }; }
   function dispatch(target, event) {
     var rawList = target._listeners.message, firstError = null;
-    if (rawList && rawList.length) {
-      var list = rawList.slice();
-      for (var i = 0; i < list.length; i++) {
-        var fn = list[i];
-        try { if (typeof fn === 'function') fn.call(target, event); else if (fn && typeof fn.handleEvent === 'function') fn.handleEvent(event); }
-        catch (error) { if (!firstError) firstError = error; }
+    if (rawList) {
+      var rlen = rawList.length;
+      if (rlen === 1) {
+        var fn0 = rawList[0];
+        try { if (typeof fn0 === 'function') fn0.call(target, event); else if (fn0 && typeof fn0.handleEvent === 'function') fn0.handleEvent(event); }
+        catch (error) { firstError = error; }
+      } else if (rlen > 1) {
+        var list = rawList.slice();
+        for (var i = 0; i < rlen; i++) {
+          var fn = list[i];
+          try { if (typeof fn === 'function') fn.call(target, event); else if (fn && typeof fn.handleEvent === 'function') fn.handleEvent(event); }
+          catch (error) { if (!firstError) firstError = error; }
+        }
       }
     }
     var onmsg = target.onmessage;
@@ -224,8 +308,8 @@ const SOURCE: &str = r#"(function (g) {
   }
   BroadcastChannel.prototype.postMessage = function (message, transfer) {
     if (this._closed) fail('InvalidStateError', 'BroadcastChannel is closed');
-    if (transfer != null && (!Array.isArray(transfer) || transfer.length)) fail('DataCloneError', 'Transfer ownership is not supported');
-    callVoid({ op: 'broadcast-post', id: this._id, wire: encode(message) });
+    if (transfer != null && (!isArray(transfer) || transfer.length)) fail('DataCloneError', 'Transfer ownership is not supported');
+    __chuzzPlatformCall('{"op":"broadcast-post","id":' + this._id + ',"wire":' + JSON.stringify(encode(message)) + '}');
   };
   BroadcastChannel.prototype.close = function () { if (this._closed) return; this._closed = true; delete broadcasts[this._id]; broadcastCount--; __chuzzPlatformCall('{"op":"broadcast-close","id":' + this._id + '}'); };
   BroadcastChannel.prototype.addEventListener = function (type, callback) { if (type === 'message') add(this, type, callback); };
@@ -240,7 +324,7 @@ const SOURCE: &str = r#"(function (g) {
   var PortEnvelope = '__chuzzPortTransfer';
   MessagePort.prototype.postMessage = function (message, transfer) {
     if (this._closed) fail('InvalidStateError', 'MessagePort is closed');
-    if (transfer !== null && typeof transfer === 'object' && !Array.isArray(transfer) && !(Symbol.iterator in transfer)) transfer = transfer.transfer;
+    if (transfer !== null && typeof transfer === 'object' && !isArray(transfer) && !(Symbol.iterator in transfer)) transfer = transfer.transfer;
     var moved = [];
     if (transfer != null) {
       if (typeof transfer !== 'object' || typeof transfer.length !== 'number') fail('TypeError', 'Transfer list must be a sequence');
@@ -252,13 +336,13 @@ const SOURCE: &str = r#"(function (g) {
         moved.push(port);
       }
     }
-    if (!moved.length) { callVoid({ op: 'port-post', id: this._id, wire: encode(message) }); return; }
+    if (!moved.length) { __chuzzPlatformCall('{"op":"port-post","id":' + this._id + ',"wire":' + JSON.stringify(encode(message)) + '}'); return; }
     var ids = [];
     for (var m = 0; m < moved.length; m++) ids.push(moved[m]._id);
     var envelope = {}; envelope[PortEnvelope] = ids; envelope.data = message;
     var wire = encode(envelope);
     callVoid({ op: 'port-release', ports: ids });
-    try { callVoid({ op: 'port-post', id: this._id, wire: wire }); }
+    try { __chuzzPlatformCall('{"op":"port-post","id":' + this._id + ',"wire":' + JSON.stringify(wire) + '}'); }
     catch (error) { callVoid({ op: 'port-adopt', ports: ids }); throw error; }
     for (var c = 0; c < moved.length; c++) {
       var p = moved[c];
@@ -267,8 +351,8 @@ const SOURCE: &str = r#"(function (g) {
     }
   };
   function portEvent(port, data) {
-    var event = eventFor(port, data);
-    if (data && typeof data === 'object' && Array.isArray(data[PortEnvelope])) {
+    var event = { type: 'message', data: data, target: port, currentTarget: port, origin: '', ports: [] };
+    if (data && typeof data === 'object' && isArray(data[PortEnvelope])) {
       var rawIds = data[PortEnvelope], ids = [];
       for (var i = 0; i < rawIds.length; i++) if (typeof rawIds[i] === 'number') ids.push(rawIds[i]);
       callVoid({ op: 'port-adopt', ports: ids });

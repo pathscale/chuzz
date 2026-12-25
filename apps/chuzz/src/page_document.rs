@@ -243,9 +243,12 @@ impl blitz_dom::HtmlParserProvider for FrameProvider {
         {
             Ok(mut page) => {
                 // The frame's window.name starts as its iframe's name attribute.
-                let name = serde_json::to_string(&name).unwrap_or_else(|_| "\"\"".to_owned());
-                if let Err(error) = page.eval(&format!("window.name = {name};")) {
-                    eprintln!("frame name error: {error}");
+                // Skip the eval when empty since window.name defaults to "".
+                if !name.is_empty() {
+                    let name = serde_json::to_string(&name).unwrap_or_else(|_| "\"\"".to_owned());
+                    if let Err(error) = page.eval(&format!("window.name = {name};")) {
+                        eprintln!("frame name error: {error}");
+                    }
                 }
                 if let Err(error) = page.execute_scripts() {
                     eprintln!("frame script error: {error}");

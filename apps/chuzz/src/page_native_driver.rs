@@ -467,7 +467,8 @@ fn install_native_canvas_handles(document: &mut EkojitDocument) -> Result<(), St
     var createElement = doc.createElement;
     doc.createElement = function (name) {
       var element = createElement.apply(this, arguments);
-      return String(name).toLowerCase() === 'canvas' ? attach(element) : element;
+      var tag = typeof name === 'string' ? name : String(name);
+      return tag.length === 6 && (tag === 'canvas' || tag.toLowerCase() === 'canvas') ? attach(element) : element;
     };
   }
   if (typeof doc.createElementNS === 'function') {
@@ -476,7 +477,8 @@ fn install_native_canvas_handles(document: &mut EkojitDocument) -> Result<(), St
     // name it does not handle itself into a global, leaving the method as it was.
     var wrappedCreateElementNS = function (namespace, name) {
       var element = createElementNS.apply(this, arguments);
-      return String(namespace) === 'http://www.w3.org/1999/xhtml' && String(name).toLowerCase() === 'canvas'
+      var tag = typeof name === 'string' ? name : String(name);
+      return tag.length === 6 && (tag === 'canvas' || tag.toLowerCase() === 'canvas') && String(namespace) === 'http://www.w3.org/1999/xhtml'
         ? attach(element) : element;
     };
     try {
@@ -573,7 +575,7 @@ impl PageNativeDriver {
             (host.drain_frames(), torn_down)
         };
         frames.extend(host_frames);
-        if torn_down {
+        if torn_down || frames.is_empty() {
             return false;
         }
 
