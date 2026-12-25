@@ -346,7 +346,8 @@ fn bootstrap_source(
         Some(EkojitValue::Utf16(units)) => String::from_utf16_lossy(units),
         _ => return Ok(EkojitValue::Null),
     };
-    let source = crate::page_ekojit_bootstrap::lazy_source(&name);
+    let source = crate::page_ekojit_bootstrap::lazy_source(&name)
+        .or_else(|| crate::page_ekojit_compat::lazy_source(&name));
     Ok(match source {
         Some(text) => EkojitValue::Utf16(text.encode_utf16().collect()),
         None => EkojitValue::Null,
