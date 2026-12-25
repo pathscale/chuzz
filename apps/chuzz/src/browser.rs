@@ -1156,11 +1156,13 @@ impl Browser {
                             // PageDocument construction binds the native host
                             // to this runtime; seed restore state before the
                             // guest's first script runs in that same realm.
-                            // A failing page script is recorded in the realm's
-                            // error list; the page still loads and renders.
-                            let started = std::time::Instant::now();
-                            let execution = page.execute_scripts();
+                            // Defer initial script execution until after the
+                            // document is mounted so HTML paints immediately
+                            // and scrolling/tab switching are not blocked by
+                            // external script fetches or compilation.
                             if cfg!(feature = "v8") {
+                                let started = std::time::Instant::now();
+                                let execution = page.execute_scripts();
                                 let ms = started.elapsed().as_secs_f64() * 1000.;
                                 if let Some(tab) =
                                     self.0.state.lock().unwrap().tabs.iter_mut().find(|tab| {
@@ -1174,9 +1176,11 @@ impl Browser {
                                         .err()
                                         .map(|e| e.chars().take(200).collect());
                                 }
-                            }
-                            if let Err(error) = execution {
-                                eprintln!("page script error in {}: {error}", bundle.resolved_url);
+                                if let Err(error) = execution {
+                                    eprintln!("page script error in {}: {error}", bundle.resolved_url);
+                                }
+                            } else {
+                                page.defer_execute_scripts();
                             }
                             let title = page
                                 .inner()
@@ -1334,6 +1338,7 @@ impl Browser {
                 bundle.navigation_loaded && outcome != PageOutcome::Error,
             );
             self.attached_lifecycle(bundle.tab_id);
+            self.wake_document();
             changed = true;
             attached_this_tick = true;
         }

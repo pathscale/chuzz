@@ -275,6 +275,7 @@ pub fn register_page_runtime_factory(factory: PageRuntimeFactory) -> Result<(), 
 /// A parsed page and the driver and native host that share its realm.
 pub struct PageDocument {
     driver: Box<dyn PageRuntimeDriver>,
+    pending_execute_scripts: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -377,6 +378,7 @@ impl PageDocument {
             ChuzzPageRuntimeHost::new_page_script_host(host_config).map_err(format_host_error)?;
         Ok(Self {
             driver: factory(html, document_config, host)?,
+            pending_execute_scripts: false,
         })
     }
 
@@ -423,8 +425,14 @@ impl PageDocument {
     }
 
     pub fn execute_scripts(&mut self) -> Result<(), String> {
+        self.pending_execute_scripts = false;
         let _profile = crate::profile::scope(crate::profile::Kind::Load, "rust.page.scripts");
         self.driver.execute_scripts()
+    }
+
+    #[cfg(feature = "gui")]
+    pub fn defer_execute_scripts(&mut self) {
+        self.pending_execute_scripts = true;
     }
 
     pub fn eval(&mut self, source: &str) -> Result<(), String> {
@@ -514,23 +522,37 @@ impl Document for PageDocument {
     }
 
     fn poll(&mut self, context: Option<Context>) -> bool {
+        let mut started_scripts = false;
+        if std::mem::take(&mut self.pending_execute_scripts) {
+            started_scripts = true;
+            if let Err(error) = self.execute_scripts() {
+                eprintln!("page script error: {error}");
+            }
+        }
         let _profile = crate::profile::scope(crate::profile::Kind::Frame, "rust.page.poll");
         match self.driver.poll_runtime(context) {
-            Ok(work) => work,
+            Ok(work) => started_scripts || work,
             Err(error) => {
                 self.driver.report_runtime_error(error);
-                false
+                started_scripts
             }
         }
     }
 
     fn poll_for_settle(&mut self, context: Option<Context>, run_timers: bool) -> bool {
+        let mut started_scripts = false;
+        if std::mem::take(&mut self.pending_execute_scripts) {
+            started_scripts = true;
+            if let Err(error) = self.execute_scripts() {
+                eprintln!("page script error: {error}");
+            }
+        }
         let _profile = crate::profile::scope(crate::profile::Kind::Frame, "rust.page.poll_settle");
         match self.driver.poll_runtime_for_settle(context, run_timers) {
-            Ok(work) => work,
+            Ok(work) => started_scripts || work,
             Err(error) => {
                 self.driver.report_runtime_error(error);
-                false
+                started_scripts
             }
         }
     }
@@ -541,7 +563,7 @@ impl Document for PageDocument {
     }
 
     fn dispose(self: Box<Self>) -> Arc<blitz_dom::release::Teardown> {
-        let Self { driver } = *self;
+        let Self { driver, .. } = *self;
         driver.dispose()
     }
 
