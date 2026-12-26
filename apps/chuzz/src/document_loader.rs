@@ -255,8 +255,19 @@ impl NetProvider {
     /// network failure is an error. A request with a body (form POST) keeps the older path.
     pub async fn fetch_document_async(
         &self,
-        mut request: blitz_traits::net::Request,
+        request: blitz_traits::net::Request,
     ) -> Result<(String, blitz_traits::net::Bytes), blitz_traits::platform::FetchError> {
+        let (url, body, _) = self.fetch_document_with_encoding_async(request).await?;
+        Ok((url, body))
+    }
+
+    pub async fn fetch_document_with_encoding_async(
+        &self,
+        mut request: blitz_traits::net::Request,
+    ) -> Result<
+        (String, blitz_traits::net::Bytes, Option<String>),
+        blitz_traits::platform::FetchError,
+    > {
         request = self.bind(request);
         crate::identity::stamp_request_headers(
             &mut request.headers,
@@ -286,7 +297,13 @@ impl NetProvider {
             wire.credentials = request.credentials;
             self.fetch_platform_async(wire).await?
         };
-        Ok(Self::document_response(&requested_url, response))
+        let wire_encoding = response
+            .headers
+            .get("x-blitz-wire-encoding")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let (resolved_url, body) = Self::document_response(&requested_url, response);
+        Ok((resolved_url, body, wire_encoding))
     }
 
     fn document_response(
