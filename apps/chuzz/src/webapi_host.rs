@@ -287,6 +287,11 @@ pub fn install(
     Ok(())
 }
 
+/// True when the realm has pending broadcast, frame, port, or lock work for the channel pump.
+pub fn has_pending_channel_work(host: &dyn ChuzzScriptHost) -> bool {
+    realm(host).is_ok_and(|realm| super::has_pending_channel_work(&realm.native))
+}
+
 /// Bind the realm waker and dispatch completed WebAuthn results on the caller
 /// thread. The renderer must register each request callback with
 /// `__chuzzWebauthnSubscribe`.

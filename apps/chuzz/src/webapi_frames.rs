@@ -69,6 +69,12 @@ struct Context {
 }
 
 impl FrameState {
+    pub(super) fn has_unread(&self, slot: FrameSlot, realm_id: u64) -> bool {
+        self.contexts.get(&slot.context).is_some_and(|entry| {
+            entry.realm.as_ref().is_some_and(|(id, _)| *id == realm_id) && !entry.inbox.is_empty()
+        })
+    }
+
     fn top_of(&self, mut context: u64) -> u64 {
         // Parents are created before children, so the chain is finite; the
         // bound guards a corrupted map rather than a real page.
