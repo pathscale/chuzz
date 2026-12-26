@@ -44,6 +44,7 @@ pub(super) struct PageNativeDriver {
     deferred_scripts: Vec<(Arc<str>, Arc<str>)>,
     /// Whether the diagnostics init scripts have run in this document.
     init_scripts_ran: bool,
+    pending_preloads: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Script fetches for one document. Classic scripts found by the preload
@@ -52,20 +53,30 @@ pub(super) struct PageNativeDriver {
 struct PageScriptFetcher {
     network: crate::net_bridge::NetworkHost,
     preloads: std::sync::Mutex<std::collections::HashMap<Url, PreloadedScript>>,
+    pending_preloads: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 type PreloadedScript = nagoya::JoinHandle<Result<String, blitz_script::FetchError>>;
 
 impl PageScriptFetcher {
-    fn new(network: crate::net_bridge::NetworkHost) -> Self {
+    fn new(
+        network: crate::net_bridge::NetworkHost,
+        pending_preloads: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
         Self {
             network,
             preloads: std::sync::Mutex::new(std::collections::HashMap::new()),
+            pending_preloads,
         }
     }
 
     /// Start fetching the classic scripts `html` will run.
-    fn preload(&self, html: &str, base: &Url) {
+    fn preload(
+        &self,
+        html: &str,
+        base: &Url,
+        shell: Option<Arc<dyn blitz_traits::shell::ShellProvider>>,
+    ) {
         let urls = crate::script_preload::script_urls(html, base);
         let Ok(mut preloads) = self.preloads.lock() else {
             return;
@@ -73,8 +84,18 @@ impl PageScriptFetcher {
         for url in urls {
             let network = self.network.clone();
             let target = url.clone();
-            let handle =
-                nagoya::spawn(async move { fetch_document_script(&network, &target).await });
+            let pending = Arc::clone(&self.pending_preloads);
+            let shell = shell.clone();
+            pending.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let handle = nagoya::spawn(async move {
+                let result = fetch_document_script(&network, &target).await;
+                if pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1
+                    && let Some(shell) = shell
+                {
+                    shell.request_redraw();
+                }
+                result
+            });
             preloads.insert(url, handle);
         }
     }
@@ -200,13 +221,17 @@ pub(super) fn default_page_runtime_factory(
         config.net_provider =
             Some(Arc::clone(host.net_provider().map_err(|error| error.to_string())?) as _);
     }
-    let fetcher = PageScriptFetcher::new(host.script_network().map_err(|error| error.to_string())?);
+    let pending_preloads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fetcher = PageScriptFetcher::new(
+        host.script_network().map_err(|error| error.to_string())?,
+        Arc::clone(&pending_preloads),
+    );
     if let Some(base) = config
         .base_url
         .as_deref()
         .and_then(|base| Url::parse(base).ok())
     {
-        fetcher.preload(&html, &base);
+        fetcher.preload(&html, &base, config.shell_provider.clone());
     }
     let pending_frames = Rc::new(RefCell::new(Vec::new()));
     let mut host = host;
@@ -247,6 +272,7 @@ pub(super) fn default_page_runtime_factory(
         #[cfg(feature = "gui")]
         deferred_scripts: Vec::new(),
         init_scripts_ran: false,
+        pending_preloads,
     }))
 }
 
@@ -877,6 +903,12 @@ impl PageRuntimeDriver for PageNativeDriver {
             console: Self::diagnostics(self.document.console_entries(), console_after, limit),
             errors: Self::diagnostics(self.host_runtime_errors(), errors_after, limit),
         })
+    }
+
+    fn preloads_ready(&self) -> bool {
+        self.pending_preloads
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
     }
 
     fn poll_runtime(&mut self, context: Option<Context>) -> Result<bool, String> {
