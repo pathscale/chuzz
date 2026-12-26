@@ -180,8 +180,8 @@ scrollbars = ["blitz-dom/scrollbars"]
 
 [dependencies]
 # chuzz-agent site plugins: the interface and the sites this build ships.
-chuzz-site = { path = "../../crates/chuzz-site", version = "^0.1.64" }
-chuzz-site-gemini = { path = "../../crates/chuzz-site-gemini", version = "^0.1.64" }
+chuzz-site = { path = "../../crates/chuzz-site", version = "^0.1.65" }
+chuzz-site-gemini = { path = "../../crates/chuzz-site-gemini", version = "^0.1.65" }
 v8 = { version = "^152.2.0", optional = true }
 scoped-tls-hkt = { version = "^0.1.5", optional = true }
 blitz-dom-api = { package = "ps-blitz-dom-api", version = "^0.7.1", optional = true }
