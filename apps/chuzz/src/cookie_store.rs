@@ -18,6 +18,8 @@ use worktable::persistence::PersistenceEngine;
 use worktable::prelude::*;
 use worktable::worktable;
 
+use crate::storage_crypto::StorageCipher;
+
 worktable!(
     name: BrowserCookie,
     version: 2,
@@ -382,6 +384,7 @@ impl From<WorkTableError> for CookieStoreError {
 pub struct BrowserCookieStore {
     persistence: Option<CookiePersistence>,
     cookies: RwLock<RfcCookieStore>,
+    cipher: StorageCipher,
     mutation_gate: Mutex<()>,
 }
 
@@ -392,6 +395,7 @@ impl Default for BrowserCookieStore {
         Self {
             persistence: None,
             cookies: RwLock::new(RfcCookieStore::default()),
+            cipher: StorageCipher::ephemeral(),
             mutation_gate: Mutex::new(()),
         }
     }
@@ -441,6 +445,7 @@ impl BrowserCookieStore {
     async fn open_table(directory: &Path) -> Result<Self, CookieStoreError> {
         std::fs::create_dir_all(directory)
             .map_err(|error| CookieStoreError::Open(error.to_string()))?;
+        let cipher = StorageCipher::for_profile(directory);
         let directory = directory.to_string_lossy().into_owned();
         let config = DiskConfig::new_with_table_name(
             directory,
@@ -455,10 +460,20 @@ impl BrowserCookieStore {
             .map_err(|error| CookieStoreError::Open(format!("{error:#}")))?;
 
         let joined = read_durable_snapshot(&table);
+        let was_legacy_plaintext = joined.trim_start().starts_with('[');
         let stored = if joined.is_empty() {
             Vec::new()
         } else {
-            match serde_json::from_str::<Vec<StoredCookie<'static>>>(&joined) {
+            let plaintext = match cipher.decrypt_cookie_json(&joined) {
+                Ok(plaintext) => plaintext,
+                Err(error) => {
+                    drop(table);
+                    return Err(CookieStoreError::Open(format!(
+                        "stored cookies could not be decrypted: {error}"
+                    )));
+                }
+            };
+            match serde_json::from_slice::<Vec<StoredCookie<'static>>>(&plaintext) {
                 Ok(stored) => stored,
                 Err(error) => {
                     drop(table);
@@ -474,11 +489,14 @@ impl BrowserCookieStore {
             .filter(|cookie| cookie.is_persistent() && !cookie.is_expired())
             .collect::<Vec<_>>();
 
-        if loaded.len() != stored_count
-            && let Some(error) =
-                apply_durable_snapshot(&table, serde_json::to_string(&loaded)?).await
-        {
-            return Err(CookieStoreError::Open(error));
+        if loaded.len() != stored_count || was_legacy_plaintext {
+            let json = zeroize::Zeroizing::new(serde_json::to_vec(&loaded)?);
+            let encrypted = cipher
+                .encrypt_cookie_json(&json)
+                .map_err(CookieStoreError::Open)?;
+            if let Some(error) = apply_durable_snapshot(&table, encrypted).await {
+                return Err(CookieStoreError::Open(error));
+            }
         }
 
         let cookies = RfcCookieStore::from_cookies(
@@ -492,8 +510,13 @@ impl BrowserCookieStore {
         Ok(Self {
             persistence: Some(CookiePersistence::start(table)),
             cookies: RwLock::new(cookies),
+            cipher,
             mutation_gate: Mutex::new(()),
         })
+    }
+
+    pub(crate) fn cipher(&self) -> StorageCipher {
+        self.cipher.clone()
     }
 
     /// Adds `Set-Cookie` response values received from `url`.
@@ -683,9 +706,15 @@ impl BrowserCookieStore {
     }
 
     fn enqueue_snapshot(&self, snapshot: String) -> Result<(), CookieStoreError> {
-        self.persistence.as_ref().map_or(Ok(()), |persistence| {
-            persistence.enqueue(Arc::new(snapshot))
-        })
+        let Some(persistence) = self.persistence.as_ref() else {
+            return Ok(());
+        };
+        let plaintext = zeroize::Zeroizing::new(snapshot);
+        let encrypted = self
+            .cipher
+            .encrypt_cookie_json(plaintext.as_bytes())
+            .map_err(CookieStoreError::Persistence)?;
+        persistence.enqueue(Arc::new(encrypted))
     }
 
     fn lock_mutations(&self) -> MutexGuard<'_, ()> {
