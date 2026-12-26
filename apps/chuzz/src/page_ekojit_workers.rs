@@ -994,7 +994,7 @@ fn scope_config(realm: &mut RealmHost<'_>, _: &[HostValue]) -> Result<HostValue,
 fn scope_import(realm: &mut RealmHost<'_>, args: &[HostValue]) -> Result<HostValue, NativeFailure> {
     let scope = scope_state(realm)?;
     let href = args.first().map(text_of).unwrap_or_default();
-    let Ok(url) = Url::parse(&href) else {
+    let Ok(url) = Url::options().base_url(Some(&scope.url)).parse(&href) else {
         return Ok(HostValue::Null);
     };
     // importScripts runs synchronously in the guest activation. Until Ekojit

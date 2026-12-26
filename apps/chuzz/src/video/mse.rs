@@ -68,8 +68,15 @@ fn mime(value: &str) -> Option<Mime> {
     }
     let mut codecs = None;
     for field in fields {
-        let (key, value) = field.trim().split_once('=')?;
-        if key.trim() != "codecs" || codecs.is_some() {
+        let field = field.trim();
+        if field.is_empty() {
+            continue;
+        }
+        let (key, value) = field.split_once('=')?;
+        if key.trim() != "codecs" {
+            continue;
+        }
+        if codecs.is_some() {
             return None;
         }
         let value = value.trim();
