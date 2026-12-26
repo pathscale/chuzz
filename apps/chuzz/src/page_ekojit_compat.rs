@@ -847,24 +847,23 @@ const LAZY_COMPAT: &[(&str, &str)] = &[
     function ResizeObserver(callback) {
       if (typeof callback !== 'function') { throw new g.TypeError('ResizeObserver callback must be callable'); }
       this._callback = callback;
-      this._targets = [];
+      this._targets = new g.Set();
     }
     ResizeObserver.prototype.observe = function (target) {
-      if (!target || this._targets.indexOf(target) >= 0) { return; }
-      this._targets.push(target);
+      if (!target || this._targets.has(target)) { return; }
+      this._targets.add(target);
       var rect = typeof target.getBoundingClientRect === 'function'
         ? target.getBoundingClientRect() : { x: 0, y: 0, width: 0, height: 0, top: 0, right: 0, bottom: 0, left: 0 };
       var entry = { target: target, contentRect: rect, contentBoxSize: [{ inlineSize: rect.width || 0, blockSize: rect.height || 0 }], borderBoxSize: [{ inlineSize: rect.width || 0, blockSize: rect.height || 0 }], devicePixelContentBoxSize: [{ inlineSize: rect.width || 0, blockSize: rect.height || 0 }] };
       var observer = this;
       observerDelivery(function () {
-        if (observer._targets.indexOf(target) >= 0) { observer._callback([entry], observer); }
+        if (observer._targets.has(target)) { observer._callback([entry], observer); }
       });
     };
     ResizeObserver.prototype.unobserve = function (target) {
-      var index = this._targets.indexOf(target);
-      if (index >= 0) { this._targets.splice(index, 1); }
+      this._targets.delete(target);
     };
-    ResizeObserver.prototype.disconnect = function () { this._targets = []; };
+    ResizeObserver.prototype.disconnect = function () { this._targets.clear(); };
     g.ResizeObserver = ResizeObserver;
   }
 
@@ -872,15 +871,15 @@ const LAZY_COMPAT: &[(&str, &str)] = &[
     function IntersectionObserver(callback, options) {
       if (typeof callback !== 'function') { throw new g.TypeError('IntersectionObserver callback must be callable'); }
       this._callback = callback;
-      this._targets = [];
+      this._targets = new g.Set();
       this.root = options && options.root || null;
       this.rootMargin = options && options.rootMargin || '0px';
       this.thresholds = options && options.threshold !== undefined
         ? (Array.isArray(options.threshold) ? options.threshold.slice() : [options.threshold]) : [0];
     }
     IntersectionObserver.prototype.observe = function (target) {
-      if (!target || this._targets.indexOf(target) >= 0) { return; }
-      this._targets.push(target);
+      if (!target || this._targets.has(target)) { return; }
+      this._targets.add(target);
       var rect = typeof target.getBoundingClientRect === 'function'
         ? target.getBoundingClientRect() : { x: 0, y: 0, width: 0, height: 0, top: 0, right: 0, bottom: 0, left: 0 };
       var width = Number(g.innerWidth) || 0, height = Number(g.innerHeight) || 0;
@@ -899,14 +898,13 @@ const LAZY_COMPAT: &[(&str, &str)] = &[
       };
       var observer = this;
       observerDelivery(function () {
-        if (observer._targets.indexOf(target) >= 0) { observer._callback([entry], observer); }
+        if (observer._targets.has(target)) { observer._callback([entry], observer); }
       });
     };
     IntersectionObserver.prototype.unobserve = function (target) {
-      var index = this._targets.indexOf(target);
-      if (index >= 0) { this._targets.splice(index, 1); }
+      this._targets.delete(target);
     };
-    IntersectionObserver.prototype.disconnect = function () { this._targets = []; };
+    IntersectionObserver.prototype.disconnect = function () { this._targets.clear(); };
     IntersectionObserver.prototype.takeRecords = function () { return []; };
     g.IntersectionObserver = IntersectionObserver;
   }

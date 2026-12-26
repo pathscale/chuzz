@@ -10,6 +10,16 @@
         expect: PaintsNamed,
     ),
     (
+        id: "live-cookies-refresh",
+        group: "chrome",
+        what: "Cookies refresh button in Settings stays painted when clicked",
+        open: None,
+        hover: None,
+        click: Some("#chuzz-cookies-refresh"),
+        subject: "#chuzz-cookies-refresh",
+        expect: PaintsNamed,
+    ),
+    (
         id: "live-settings-closes",
         group: "chrome",
         what: "Settings close dismisses the dialog",
