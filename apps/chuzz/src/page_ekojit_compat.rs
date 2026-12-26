@@ -1307,11 +1307,11 @@ const COMPAT: &str = r#"(function (g) {
   'use strict';
 
   var run = g.eval;
-  var lazyLoaded = Object.create(null);
-  var lazyStubs = Object.create(null);
-  var lazyCleanups = Object.create(null);
+  var lazyLoaded = {};
+  var lazyStubs = {};
+  var lazyCleanups = {};
   function trackStub(bundle, obj, prop, stub, linkProto) {
-    (lazyStubs[bundle] || (lazyStubs[bundle] = [])).push([obj, prop, stub, !!linkProto]);
+    (lazyStubs[bundle] || (lazyStubs[bundle] = [])).push([obj, prop, stub, linkProto]);
   }
   function onLazyLoad(bundle, fn) {
     (lazyCleanups[bundle] || (lazyCleanups[bundle] = [])).push(fn);
@@ -1351,7 +1351,7 @@ const COMPAT: &str = r#"(function (g) {
   // Always install real function/constructor stubs on globalThis (never getters)
   // so bare typeof X and new X() work in Ekojit without invoking global getters.
   function lazyCtor(bundle, name) {
-    if (typeof g[name] !== 'undefined') { return null; }
+    if (g[name] !== undefined) { return null; }
     var stub = function () {
       loadLazy(bundle);
       var C = g[name];
@@ -1364,7 +1364,7 @@ const COMPAT: &str = r#"(function (g) {
     return stub;
   }
   function lazyFn(bundle, name) {
-    if (typeof g[name] !== 'undefined') { return null; }
+    if (g[name] !== undefined) { return null; }
     var stub = function () {
       loadLazy(bundle);
       var fn = g[name];
@@ -1377,7 +1377,7 @@ const COMPAT: &str = r#"(function (g) {
   }
 
   function define(name, value) {
-    if (typeof g[name] === 'undefined') { g[name] = value; }
+    if (g[name] === undefined) { g[name] = value; }
   }
 
   if (typeof g.BigInt !== 'function') {
@@ -1388,36 +1388,38 @@ const COMPAT: &str = r#"(function (g) {
     }
   }
 
+  var P = g.Promise;
+  var D = g.Date;
+  var Dp = D && D.prototype;
+  var Sp = String.prototype;
   if (typeof g.Error === 'undefined' ||
       typeof g.encodeURIComponent !== 'function' ||
       typeof g.encodeURI !== 'function' ||
       typeof g.decodeURIComponent !== 'function' ||
       typeof g.decodeURI !== 'function' ||
       typeof Number.isSafeInteger !== 'function' ||
-      (typeof g.Promise === 'function' && (
-        typeof g.Promise.all !== 'function' ||
-        typeof g.Promise.allSettled !== 'function' ||
-        typeof g.Promise.race !== 'function'
+      (typeof P === 'function' && (
+        typeof P.all !== 'function' ||
+        typeof P.allSettled !== 'function' ||
+        typeof P.race !== 'function'
       )) ||
-      (typeof g.Date === 'function' && (
-        typeof g.Date.now !== 'function' ||
-        typeof g.Date.parse !== 'function' ||
-        typeof g.Date.UTC !== 'function' ||
-        (g.Date.prototype && typeof g.Date.prototype.getFullYear !== 'function')
+      (typeof D === 'function' && (
+        typeof D.now !== 'function' ||
+        typeof D.parse !== 'function' ||
+        typeof D.UTC !== 'function' ||
+        (Dp && typeof Dp.getFullYear !== 'function')
       )) ||
-      typeof String.prototype.repeat !== 'function' ||
-      typeof String.prototype.padEnd !== 'function' ||
-      typeof String.prototype.padStart !== 'function' ||
-      typeof String.prototype.trimStart !== 'function' ||
-      typeof String.prototype.trimEnd !== 'function' ||
-      typeof String.prototype.charAt === 'undefined' ||
-      typeof String.prototype.substr === 'undefined') {
+      typeof Sp.repeat !== 'function' ||
+      typeof Sp.padEnd !== 'function' ||
+      typeof Sp.padStart !== 'function' ||
+      typeof Sp.trimStart !== 'function' ||
+      typeof Sp.trimEnd !== 'function' ||
+      Sp.charAt === undefined ||
+      Sp.substr === undefined) {
     loadLazy('compat-es-fallback');
   }
-  if (typeof g.AggregateError === 'undefined') {
-    lazyCtor('compat-es-fallback', 'AggregateError');
-  }
-  if (typeof g.Promise === 'function') {
+  lazyCtor('compat-es-fallback', 'AggregateError');
+  if (typeof P === 'function') {
     if (typeof g.Promise.any !== 'function') {
       var anyStub = function (iterable) {
         loadLazy('compat-es-fallback');

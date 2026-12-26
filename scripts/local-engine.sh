@@ -134,12 +134,19 @@ awk -v dir="$ekojit_dir" '
     printf 'Could not create the local Ekojit workspace manifest overlay.\n' >&2
     exit 1
 }
+extra_configs=()
+taffy_dir="${CHUZZ_TAFFY_DIR:-$root/../ps-taffy}"
+if [[ -f "$taffy_dir/Cargo.toml" ]]; then
+    taffy_dir="$(cd "$taffy_dir" && pwd)"
+    extra_configs+=(--config "patch.crates-io.ps-taffy.path=\"$taffy_dir\"")
+fi
+
 # Cargo uses the generated manifest and writes its lockfile into the overlay
 # unless the selected config redirects it with resolver.lockfile-path.
 command="$1"
 shift
 if [ "$command" = fmt ]; then
-    run_cargo --config "$config" "$command" --manifest-path "$overlay/Cargo.toml" "$@"
+    run_cargo --config "$config" "${extra_configs[@]}" "$command" --manifest-path "$overlay/Cargo.toml" "$@"
 else
-    run_cargo "$command" --config "$config" --manifest-path "$overlay/Cargo.toml" "$@"
+    run_cargo "$command" --config "$config" "${extra_configs[@]}" --manifest-path "$overlay/Cargo.toml" "$@"
 fi

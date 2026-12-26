@@ -256,6 +256,7 @@ struct BrowserState {
     active: u64,
     next_tab_id: u64,
     panel: PanelState,
+    allow_uncompressed_origins: std::collections::HashSet<String>,
 }
 
 struct PageBundle {
@@ -517,6 +518,7 @@ impl Browser {
                         debugging: true,
                     },
                 },
+                allow_uncompressed_origins: std::collections::HashSet::new(),
             }),
             log: Mutex::new(DebugLog {
                 next_seq: 1,
@@ -898,6 +900,20 @@ impl Browser {
     }
 
     fn navigate_request(&self, tab_id: u64, request: Request) -> bool {
+        if request.url.scheme() == "chuzz-uncompressed-allow" {
+            if let Some(origin) = request.url.as_str().strip_prefix("chuzz-uncompressed-allow:")
+                && !origin.is_empty()
+            {
+                self.0
+                    .state
+                    .lock()
+                    .unwrap()
+                    .allow_uncompressed_origins
+                    .insert(origin.to_owned());
+            }
+            self.schedule_current(tab_id, true);
+            return true;
+        }
         {
             let mut state = self.0.state.lock().unwrap();
             let Some(tab) = state.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
@@ -1545,19 +1561,56 @@ async fn fetch_page(
             };
         }
     };
+    let resolved = Url::parse(&resolved_url).expect("provider returned a URL");
+    if wire_encoding.as_deref() == Some("identity") {
+        let is_local = matches!(
+            resolved.host_str(),
+            Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+        );
+        let origin = resolved.origin().ascii_serialization();
+        let allowed = is_local
+            || browser
+                .0
+                .state
+                .lock()
+                .unwrap()
+                .allow_uncompressed_origins
+                .contains(&origin);
+        if !allowed {
+            browser.note(
+                "warn",
+                "net",
+                format!(
+                    "uncompressed document rejected for {resolved_url} ({} bytes)",
+                    bytes.len()
+                ),
+            );
+            return PageBundle {
+                net: Arc::clone(&net),
+                tab_id,
+                generation,
+                resolved_url,
+                source: PageSource::Html {
+                    html: crate::internal_pages::uncompressed_rejected_html(&resolved, bytes.len()),
+                },
+                outcome: PageOutcome::Error,
+                navigation_loaded: false,
+            };
+        }
+    }
     // Worst-wins from here: the document arrived, so the floor is Ready, and
     // each thing the page named that did not arrive can only raise it.
-    net = Arc::new(net.for_document(
-        Url::parse(&resolved_url).expect("provider returned a URL"),
-        &navigation,
-    ));
+    net = Arc::new(net.for_document(resolved, &navigation));
     let mut outcome = PageOutcome::Ready;
     browser.note(
         "info",
         "net",
         format!("loaded {resolved_url}, {} bytes", bytes.len()),
     );
-    if let Some(enc) = wire_encoding.as_deref() {
+    if let Some(enc) = wire_encoding
+        .as_deref()
+        .filter(|e| matches!(*e, "gzip" | "deflate"))
+    {
         browser.note(
             "warn",
             "net",

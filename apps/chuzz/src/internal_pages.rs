@@ -84,6 +84,25 @@ pub(crate) fn tls_refused_html(
     load_error_html(&reason.to_string(), &details)
 }
 
+pub(crate) fn uncompressed_rejected_html(
+    url: &blitz_traits::net::Url,
+    bytes_len: usize,
+) -> String {
+    let host = url
+        .host_str()
+        .unwrap_or("unknown")
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+    let origin = url.origin().ascii_serialization();
+    let retry_href = format!("chuzz-uncompressed-allow:{origin}");
+    let details = format!(
+        r#"<p>Requested host: <strong>{host}</strong></p><p>The site served an uncompressed document ({bytes_len} bytes) without HTTP compression.</p><p><a href="{retry_href}">Retry unoptimized</a></p>"#
+    );
+    load_error_html("Uncompressed document", &details)
+}
+
 /// Resolve browser-owned pages before handing a URL to the network.
 pub(crate) fn html_for(url: &blitz_traits::net::Url) -> Option<String> {
     #[cfg(feature = "v8")]
