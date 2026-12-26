@@ -18,6 +18,7 @@ use zeroize::Zeroizing;
 const COOKIE_PREFIX: &str = "chuzz-enc:v1:";
 const FORMAT_VERSION: u8 = 0x01;
 const COOKIE_AAD: &[u8] = b"chuzz-cookie-v1";
+const COOKIE_DOMAIN_AAD_PREFIX: &[u8] = b"chuzz-cookie-domain-v1:";
 const NONCE_LEN: usize = 24;
 const KEY_LEN: usize = 32;
 
@@ -87,6 +88,42 @@ impl StorageCipher {
             return Ok(Zeroizing::new(trimmed.as_bytes().to_vec()));
         }
         Err(String::from("unrecognized stored cookie format"))
+    }
+
+    /// Returns the hex-encoded HMAC-SHA256 of `domain` using `cookie_key`.
+    pub fn hash_cookie_domain(&self, domain: &str) -> String {
+        let digest = hmac_sha256(&self.cookie_key, domain.as_bytes());
+        let mut hex = String::with_capacity(64);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        hex
+    }
+
+    /// Encrypts per-domain cookie JSON with XChaCha20-Poly1305 bound to `domain_hash`.
+    pub fn encrypt_domain_cookies(
+        &self,
+        domain_hash: &str,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let mut aad = Vec::with_capacity(COOKIE_DOMAIN_AAD_PREFIX.len() + domain_hash.len());
+        aad.extend_from_slice(COOKIE_DOMAIN_AAD_PREFIX);
+        aad.extend_from_slice(domain_hash.as_bytes());
+        aead_encrypt(&self.cookie_key, &aad, plaintext)
+    }
+
+    /// Decrypts per-domain cookie JSON and returns a zeroizing buffer.
+    pub fn decrypt_domain_cookies(
+        &self,
+        domain_hash: &str,
+        blob: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
+        let mut aad = Vec::with_capacity(COOKIE_DOMAIN_AAD_PREFIX.len() + domain_hash.len());
+        aad.extend_from_slice(COOKIE_DOMAIN_AAD_PREFIX);
+        aad.extend_from_slice(domain_hash.as_bytes());
+        let plaintext = aead_decrypt(&self.cookie_key, &aad, blob)?;
+        Ok(Zeroizing::new(plaintext))
     }
 }
 

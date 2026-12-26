@@ -1,12 +1,13 @@
 //! Persistent browser cookies.
 //!
 //! [`BrowserCookieStore`] keeps RFC cookie parsing and request matching in
-//! `cookie_store`; WorkTable stores one ordered snapshot of the durable jar.
-//! Session cookies stay in memory and therefore disappear when a new store is
-//! opened.
+//! `cookie_store`; per-domain atomic encrypted files under `domains/` store
+//! the durable jar. Session cookies stay in memory and therefore disappear
+//! when a new store is opened.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use cookie_store::{
@@ -17,6 +18,7 @@ use worktable::PersistedWorkTable;
 use worktable::persistence::PersistenceEngine;
 use worktable::prelude::*;
 use worktable::worktable;
+use zeroize::Zeroizing;
 
 use crate::storage_crypto::StorageCipher;
 
@@ -41,8 +43,10 @@ pub fn reactor_receipt() -> Arc<blitz_control_protocol::latest::Once<Arc<Result<
 
 const COOKIE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(25);
 
+type DirtyDomainMap = HashMap<String, Option<Vec<u8>>>;
+
 struct PersistenceCommand {
-    snapshot: Option<Arc<String>>,
+    dirty: DirtyDomainMap,
     close: bool,
     answer: Arc<blitz_control_protocol::latest::Once<Arc<Result<(), String>>>>,
 }
@@ -54,14 +58,14 @@ struct PersistenceState {
 
 struct PendingPersistence {
     producer: spsc::Producer<Arc<PersistenceCommand>>,
-    snapshot: Option<Arc<String>>,
+    dirty: DirtyDomainMap,
     generation: u64,
     open: bool,
 }
 
 struct PersistenceWork {
     shared: Arc<PersistenceState>,
-    table: Mutex<Option<BrowserCookieWorkTable>>,
+    domains_dir: PathBuf,
     consumer: Mutex<Option<spsc::Consumer<Arc<PersistenceCommand>>>>,
 }
 
@@ -70,12 +74,12 @@ struct CookiePersistence {
 }
 
 impl CookiePersistence {
-    fn start(table: BrowserCookieWorkTable) -> Self {
+    fn start(domains_dir: PathBuf) -> Self {
         let (producer, consumer) = spsc::make(128);
         let shared = Arc::new(PersistenceState {
             pending: Mutex::new(PendingPersistence {
                 producer,
-                snapshot: None,
+                dirty: HashMap::new(),
                 generation: 0,
                 open: true,
             }),
@@ -83,13 +87,16 @@ impl CookiePersistence {
         });
         drop(enqueue_writer(Arc::new(PersistenceWork {
             shared: Arc::clone(&shared),
-            table: Mutex::new(Some(table)),
+            domains_dir,
             consumer: Mutex::new(Some(consumer)),
         })));
         Self { shared }
     }
 
-    fn enqueue(&self, snapshot: Arc<String>) -> Result<(), CookieStoreError> {
+    fn enqueue(&self, updates: Vec<(String, Option<Vec<u8>>)>) -> Result<(), CookieStoreError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
         let mut pending = self
             .shared
             .pending
@@ -104,7 +111,9 @@ impl CookiePersistence {
             .generation
             .checked_add(1)
             .expect("cookie snapshot generation exhausted");
-        pending.snapshot = Some(snapshot);
+        for (domain_hash, blob) in updates {
+            pending.dirty.insert(domain_hash, blob);
+        }
         drop(pending);
         self.shared.changed.notify_one();
         Ok(())
@@ -122,7 +131,7 @@ impl CookiePersistence {
             ));
         }
         let command = Arc::new(PersistenceCommand {
-            snapshot: pending.snapshot.clone(),
+            dirty: std::mem::take(&mut pending.dirty),
             close,
             answer: blitz_control_protocol::latest::Once::new(),
         });
@@ -131,7 +140,6 @@ impl CookiePersistence {
                 "cookie persistence request queue is full".into(),
             ));
         }
-        pending.snapshot = None;
         if close {
             pending.open = false;
         }
@@ -172,26 +180,20 @@ impl Drop for CookiePersistence {
 
 fn enqueue_writer(work: Arc<PersistenceWork>) -> nagoya::JoinHandle<Arc<PersistenceWork>> {
     nagoya::spawn(async move {
-        let table = work
-            .table
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take()
-            .expect("one writer owns the table");
         let consumer = work
             .consumer
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take()
             .expect("one writer owns the ring consumer");
-        run_persistence(&work.shared, table, consumer).await;
+        run_persistence(&work.shared, &work.domains_dir, consumer).await;
         work
     })
 }
 
 enum PersistenceAction {
     Command(Arc<PersistenceCommand>),
-    Snapshot(Arc<String>),
+    Dirty(DirtyDomainMap),
     Debounce(u64),
     Wait,
     Close,
@@ -199,10 +201,9 @@ enum PersistenceAction {
 
 async fn run_persistence(
     shared: &PersistenceState,
-    table: BrowserCookieWorkTable,
+    domains_dir: &Path,
     consumer: spsc::Consumer<Arc<PersistenceCommand>>,
 ) {
-    let mut table = Some(table);
     let mut first_error = None;
     let mut due_generation = None;
     loop {
@@ -211,19 +212,15 @@ async fn run_persistence(
                 .pending
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            // Queue and snapshot ownership are chosen under the publication
-            // lock, so a newer mutation cannot overtake a Flush barrier.
             if let Some(command) = consumer.try_pop() {
                 PersistenceAction::Command(command)
-            } else if pending.snapshot.is_some()
+            } else if !pending.dirty.is_empty()
                 && (!pending.open || due_generation == Some(pending.generation))
             {
-                PersistenceAction::Snapshot(
-                    pending.snapshot.take().expect("snapshot checked above"),
-                )
+                PersistenceAction::Dirty(std::mem::take(&mut pending.dirty))
             } else if !pending.open {
                 PersistenceAction::Close
-            } else if pending.snapshot.is_some() {
+            } else if !pending.dirty.is_empty() {
                 PersistenceAction::Debounce(pending.generation)
             } else {
                 PersistenceAction::Wait
@@ -231,42 +228,25 @@ async fn run_persistence(
         };
         match action {
             PersistenceAction::Command(command) => {
-                record_durable_snapshot(
-                    table.as_ref().expect("cookie table open"),
-                    command.snapshot.clone(),
-                    &mut first_error,
-                )
-                .await;
-                let result = if command.close {
-                    table
-                        .take()
-                        .expect("cookie table open")
-                        .close()
-                        .await
-                        .map_err(|error| error.to_string())
-                } else {
-                    table
-                        .as_ref()
-                        .expect("cookie table open")
-                        .wait_for_ops()
-                        .await
-                        .map_err(|error| error.to_string())
-                };
-                command
-                    .answer
-                    .fill(Arc::new(first_error.clone().map_or(result, Err)));
+                if !command.dirty.is_empty()
+                    && first_error.is_none()
+                    && let Err(error) = write_domain_updates(domains_dir, &command.dirty)
+                {
+                    first_error = Some(error);
+                }
+                let result = first_error.clone().map_or(Ok(()), Err);
+                command.answer.fill(Arc::new(result));
                 due_generation = None;
                 if command.close {
                     return;
                 }
             }
-            PersistenceAction::Snapshot(snapshot) => {
-                record_durable_snapshot(
-                    table.as_ref().expect("cookie table open"),
-                    Some(snapshot),
-                    &mut first_error,
-                )
-                .await;
+            PersistenceAction::Dirty(dirty) => {
+                if first_error.is_none()
+                    && let Err(error) = write_domain_updates(domains_dir, &dirty)
+                {
+                    first_error = Some(error);
+                }
                 due_generation = None;
             }
             PersistenceAction::Debounce(generation) => {
@@ -276,10 +256,7 @@ async fn run_persistence(
                     .map(|_| generation);
             }
             PersistenceAction::Wait => shared.changed.notified().await,
-            PersistenceAction::Close => {
-                let _ = table.take().expect("cookie table open").close().await;
-                return;
-            }
+            PersistenceAction::Close => return,
         }
     }
 }
@@ -329,6 +306,15 @@ pub fn profile_directory() -> std::path::PathBuf {
 pub struct StoreReport {
     pub accepted: usize,
     pub rejected: usize,
+}
+
+/// Per-domain cookie count and byte size for bloat visibility and pruning.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainCookieUsage {
+    pub domain: String,
+    pub count: usize,
+    pub bytes: usize,
 }
 
 /// A cookie codec or persistence error.
@@ -445,59 +431,37 @@ impl BrowserCookieStore {
     async fn open_table(directory: &Path) -> Result<Self, CookieStoreError> {
         std::fs::create_dir_all(directory)
             .map_err(|error| CookieStoreError::Open(error.to_string()))?;
+        let domains_dir = directory.join("domains");
+        std::fs::create_dir_all(&domains_dir)
+            .map_err(|error| CookieStoreError::Open(error.to_string()))?;
         let cipher = StorageCipher::for_profile(directory);
-        let directory = directory.to_string_lossy().into_owned();
-        let config = DiskConfig::new_with_table_name(
-            directory,
-            BrowserCookieWorkTable::name_snake_case(),
-            BrowserCookieWorkTable::version(),
-        );
-        let engine = BrowserCookiePersistenceEngine::new(config)
-            .await
-            .map_err(|error| CookieStoreError::Open(format!("{error:#}")))?;
-        let table = BrowserCookieWorkTable::load(engine)
-            .await
-            .map_err(|error| CookieStoreError::Open(format!("{error:#}")))?;
 
-        let joined = read_durable_snapshot(&table);
-        let was_legacy_plaintext = joined.trim_start().starts_with('[');
-        let stored = if joined.is_empty() {
-            Vec::new()
+        let legacy_table_dir = directory.join(BrowserCookieWorkTable::name_snake_case());
+        let loaded = if !is_dir_empty(&domains_dir)? {
+            load_domain_files(&domains_dir, &cipher)?
+        } else if legacy_table_dir.exists() {
+            let legacy_cookies = load_legacy_worktable(directory, &cipher).await?;
+            let mut by_domain: HashMap<String, Vec<StoredCookie<'static>>> = HashMap::new();
+            for cookie in &legacy_cookies {
+                by_domain
+                    .entry(cookie_domain_key(cookie))
+                    .or_default()
+                    .push(cookie.clone());
+            }
+            for (domain, list) in by_domain {
+                let domain_hash = cipher.hash_cookie_domain(&domain);
+                let json = Zeroizing::new(serde_json::to_vec(&list)?);
+                let encrypted = cipher
+                    .encrypt_domain_cookies(&domain_hash, &json)
+                    .map_err(CookieStoreError::Open)?;
+                write_domain_file_atomic(&domains_dir, &domain_hash, &encrypted)
+                    .map_err(CookieStoreError::Open)?;
+            }
+            let _ = std::fs::remove_dir_all(&legacy_table_dir);
+            legacy_cookies
         } else {
-            let plaintext = match cipher.decrypt_cookie_json(&joined) {
-                Ok(plaintext) => plaintext,
-                Err(error) => {
-                    drop(table);
-                    return Err(CookieStoreError::Open(format!(
-                        "stored cookies could not be decrypted: {error}"
-                    )));
-                }
-            };
-            match serde_json::from_slice::<Vec<StoredCookie<'static>>>(&plaintext) {
-                Ok(stored) => stored,
-                Err(error) => {
-                    drop(table);
-                    return Err(CookieStoreError::Open(format!(
-                        "stored cookies were unreadable: {error}"
-                    )));
-                }
-            }
+            Vec::new()
         };
-        let stored_count = stored.len();
-        let loaded = stored
-            .into_iter()
-            .filter(|cookie| cookie.is_persistent() && !cookie.is_expired())
-            .collect::<Vec<_>>();
-
-        if loaded.len() != stored_count || was_legacy_plaintext {
-            let json = zeroize::Zeroizing::new(serde_json::to_vec(&loaded)?);
-            let encrypted = cipher
-                .encrypt_cookie_json(&json)
-                .map_err(CookieStoreError::Open)?;
-            if let Some(error) = apply_durable_snapshot(&table, encrypted).await {
-                return Err(CookieStoreError::Open(error));
-            }
-        }
 
         let cookies = RfcCookieStore::from_cookies(
             loaded
@@ -508,7 +472,7 @@ impl BrowserCookieStore {
         .unwrap_or_else(|never| match never {});
 
         Ok(Self {
-            persistence: Some(CookiePersistence::start(table)),
+            persistence: Some(CookiePersistence::start(domains_dir)),
             cookies: RwLock::new(cookies),
             cipher,
             mutation_gate: Mutex::new(()),
@@ -536,9 +500,9 @@ impl BrowserCookieStore {
         let _mutation = self.lock_mutations();
         let mut report = StoreReport::default();
 
-        let snapshot = {
+        let updates = {
             let mut store = self.write_cookies();
-            let mut changed = false;
+            let mut dirty_domains: HashSet<String> = HashSet::new();
             for value in values {
                 let Ok(mut cookie) = StoredCookie::parse(value.as_ref().to_owned(), url) else {
                     report.rejected += 1;
@@ -558,15 +522,16 @@ impl BrowserCookieStore {
                     continue;
                 }
                 let key = cookie_key(&cookie);
+                let domain_key = cookie_domain_key(&cookie);
 
                 match store.insert(cookie, url) {
                     Ok(StoreAction::Inserted | StoreAction::UpdatedExisting) => {
-                        changed = true;
+                        dirty_domains.insert(domain_key);
                         report.accepted += 1;
                     }
                     Ok(StoreAction::ExpiredExisting) => {
                         store.remove(&key.0, &key.1, &key.2);
-                        changed = true;
+                        dirty_domains.insert(domain_key);
                         report.accepted += 1;
                     }
                     Err(CookieError::Expired) => {
@@ -577,11 +542,11 @@ impl BrowserCookieStore {
                     }
                 }
             }
-            changed.then(|| durable_snapshot(&store)).transpose()?
+            self.encode_dirty_domains(&store, &dirty_domains)?
         };
 
-        if let Some(snapshot) = snapshot {
-            self.enqueue_snapshot(snapshot)?;
+        if !updates.is_empty() {
+            self.enqueue_domain_updates(updates)?;
         }
         Ok(report)
     }
@@ -652,7 +617,8 @@ impl BrowserCookieStore {
             return Ok(false);
         }
 
-        let snapshot = {
+        let domain_key = cookie_domain_key(&cookie);
+        let updates = {
             let mut store = self.write_cookies();
             if store
                 .get_any(&key.0, &key.1, &key.2)
@@ -663,26 +629,112 @@ impl BrowserCookieStore {
             if insecure_secure_cookie_conflict(&store, &cookie, url) {
                 return Ok(false);
             }
+            let mut dirty_domains: HashSet<String> = HashSet::new();
             match store.insert(cookie, url) {
                 Ok(StoreAction::Inserted | StoreAction::UpdatedExisting) => {
-                    Some(durable_snapshot(&store)?)
+                    dirty_domains.insert(domain_key);
                 }
                 Ok(StoreAction::ExpiredExisting) => {
                     store.remove(&key.0, &key.1, &key.2);
-                    Some(durable_snapshot(&store)?)
+                    dirty_domains.insert(domain_key);
                 }
-                Err(CookieError::Expired) => None,
+                Err(CookieError::Expired) => {}
                 Err(_) => return Ok(false),
             }
+            self.encode_dirty_domains(&store, &dirty_domains)?
         };
 
-        if let Some(snapshot) = snapshot {
-            self.enqueue_snapshot(snapshot)?;
+        if !updates.is_empty() {
+            self.enqueue_domain_updates(updates)?;
         }
         Ok(true)
     }
 
-    /// Waits for all cookie mutations currently queued by WorkTable.
+    /// Returns per-domain cookie counts and byte sizes, sorted by bytes descending.
+    pub fn usage_by_domain(&self) -> Vec<DomainCookieUsage> {
+        let store = self.read_cookies();
+        let mut by_domain: HashMap<String, (usize, usize)> = HashMap::new();
+        for cookie in store.iter_any() {
+            let domain = cookie_domain_key(cookie);
+            let entry = by_domain.entry(domain).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += cookie.name().len() + cookie.value().len();
+        }
+        let mut usage: Vec<DomainCookieUsage> = by_domain
+            .into_iter()
+            .map(|(domain, (count, bytes))| DomainCookieUsage {
+                domain,
+                count,
+                bytes,
+            })
+            .collect();
+        usage.sort_by(|a, b| {
+            b.bytes
+                .cmp(&a.bytes)
+                .then_with(|| b.count.cmp(&a.count))
+                .then_with(|| a.domain.cmp(&b.domain))
+        });
+        usage
+    }
+
+    /// Removes all cookies belonging to `domain` and deletes its encrypted file on disk.
+    pub fn prune_domain(&self, domain: &str) -> Result<usize, CookieStoreError> {
+        let _mutation = self.lock_mutations();
+        let target = domain.to_ascii_lowercase();
+        let (removed, updates) = {
+            let mut store = self.write_cookies();
+            let keys: Vec<_> = store
+                .iter_any()
+                .filter(|cookie| cookie_domain_key(cookie) == target)
+                .map(cookie_key)
+                .collect();
+            let removed = keys.len();
+            if removed == 0 {
+                return Ok(0);
+            }
+            for key in keys {
+                store.remove(&key.0, &key.1, &key.2);
+            }
+            let mut dirty = HashSet::new();
+            dirty.insert(target);
+            (removed, self.encode_dirty_domains(&store, &dirty)?)
+        };
+        if !updates.is_empty() {
+            self.enqueue_domain_updates(updates)?;
+        }
+        Ok(removed)
+    }
+
+    fn encode_dirty_domains(
+        &self,
+        store: &RfcCookieStore,
+        dirty_domains: &HashSet<String>,
+    ) -> Result<Vec<(String, Option<Vec<u8>>)>, CookieStoreError> {
+        if dirty_domains.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut updates = Vec::with_capacity(dirty_domains.len());
+        for domain in dirty_domains {
+            let persistent: Vec<&StoredCookie<'static>> = store
+                .iter_any()
+                .filter(|c| c.is_persistent() && !c.is_expired() && cookie_domain_key(c) == *domain)
+                .collect();
+            let domain_hash = self.cipher.hash_cookie_domain(domain);
+            if persistent.is_empty() {
+                updates.push((domain_hash, None));
+            } else {
+                let json = Zeroizing::new(serde_json::to_vec(&persistent)?);
+                let encrypted = self
+                    .cipher
+                    .encrypt_domain_cookies(&domain_hash, &json)
+                    .map_err(CookieStoreError::Persistence)?;
+                updates.push((domain_hash, Some(encrypted)));
+            }
+        }
+        Ok(updates)
+    }
+
+    /// Waits for all cookie mutations currently queued by the persistence worker.
     pub async fn flush(&self) -> Result<(), CookieStoreError> {
         let result = {
             let _mutation = self.lock_mutations();
@@ -697,7 +749,7 @@ impl BrowserCookieStore {
         CookiePersistence::wait_for_reply(result).await
     }
 
-    /// Stops the WorkTable persistence worker after draining queued mutations.
+    /// Stops the persistence worker after draining queued mutations.
     pub async fn close(self) -> Result<(), CookieStoreError> {
         if let Some(persistence) = self.persistence {
             persistence.close().await?;
@@ -705,16 +757,14 @@ impl BrowserCookieStore {
         Ok(())
     }
 
-    fn enqueue_snapshot(&self, snapshot: String) -> Result<(), CookieStoreError> {
+    fn enqueue_domain_updates(
+        &self,
+        updates: Vec<(String, Option<Vec<u8>>)>,
+    ) -> Result<(), CookieStoreError> {
         let Some(persistence) = self.persistence.as_ref() else {
             return Ok(());
         };
-        let plaintext = zeroize::Zeroizing::new(snapshot);
-        let encrypted = self
-            .cipher
-            .encrypt_cookie_json(plaintext.as_bytes())
-            .map_err(CookieStoreError::Persistence)?;
-        persistence.enqueue(Arc::new(encrypted))
+        persistence.enqueue(updates)
     }
 
     fn lock_mutations(&self) -> MutexGuard<'_, ()> {
@@ -784,6 +834,114 @@ fn read_durable_snapshot(table: &BrowserCookieWorkTable) -> String {
         id += 1;
     }
     joined
+}
+
+fn cookie_domain_key(cookie: &StoredCookie<'_>) -> String {
+    cookie.domain().unwrap_or_default().to_ascii_lowercase()
+}
+
+fn is_dir_empty(dir: &Path) -> Result<bool, CookieStoreError> {
+    let mut entries =
+        std::fs::read_dir(dir).map_err(|error| CookieStoreError::Open(error.to_string()))?;
+    Ok(entries.next().is_none())
+}
+
+async fn load_legacy_worktable(
+    directory: &Path,
+    cipher: &StorageCipher,
+) -> Result<Vec<StoredCookie<'static>>, CookieStoreError> {
+    let config = DiskConfig::new_with_table_name(
+        directory.to_string_lossy().into_owned(),
+        BrowserCookieWorkTable::name_snake_case(),
+        BrowserCookieWorkTable::version(),
+    );
+    let engine = BrowserCookiePersistenceEngine::new(config)
+        .await
+        .map_err(|error| CookieStoreError::Open(format!("{error:#}")))?;
+    let table = BrowserCookieWorkTable::load(engine)
+        .await
+        .map_err(|error| CookieStoreError::Open(format!("{error:#}")))?;
+    let joined = read_durable_snapshot(&table);
+    let _ = table.close().await;
+    if joined.is_empty() {
+        return Ok(Vec::new());
+    }
+    let plaintext = cipher
+        .decrypt_cookie_json(&joined)
+        .map_err(|error| CookieStoreError::Open(format!("legacy cookies unreadable: {error}")))?;
+    let stored: Vec<StoredCookie<'static>> = serde_json::from_slice(&plaintext)
+        .map_err(|error| CookieStoreError::Open(format!("legacy cookies unreadable: {error}")))?;
+    Ok(stored
+        .into_iter()
+        .filter(|cookie| cookie.is_persistent() && !cookie.is_expired())
+        .collect())
+}
+
+fn write_domain_file_atomic(
+    domains_dir: &Path,
+    domain_hash: &str,
+    data: &[u8],
+) -> Result<(), String> {
+    use std::io::Write as _;
+    let tmp_path = domains_dir.join(format!("{domain_hash}.tmp"));
+    let bin_path = domains_dir.join(format!("{domain_hash}.bin"));
+    let mut file = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+    file.write_all(data).map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
+    drop(file);
+    std::fs::rename(&tmp_path, &bin_path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn write_domain_updates(domains_dir: &Path, dirty: &DirtyDomainMap) -> Result<(), String> {
+    for (domain_hash, maybe_blob) in dirty {
+        match maybe_blob {
+            Some(blob) => write_domain_file_atomic(domains_dir, domain_hash, blob)?,
+            None => {
+                let bin_path = domains_dir.join(format!("{domain_hash}.bin"));
+                if let Err(error) = std::fs::remove_file(&bin_path)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(error.to_string());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn load_domain_files(
+    domains_dir: &Path,
+    cipher: &StorageCipher,
+) -> Result<Vec<StoredCookie<'static>>, CookieStoreError> {
+    let mut loaded = Vec::new();
+    let entries = std::fs::read_dir(domains_dir)
+        .map_err(|error| CookieStoreError::Open(error.to_string()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| CookieStoreError::Open(error.to_string()))?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("bin") {
+            continue;
+        }
+        let Some(domain_hash) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let blob =
+            std::fs::read(&path).map_err(|error| CookieStoreError::Open(error.to_string()))?;
+        let plaintext = match cipher.decrypt_domain_cookies(domain_hash, &blob) {
+            Ok(plaintext) => plaintext,
+            Err(_) => continue,
+        };
+        let Ok(stored) = serde_json::from_slice::<Vec<StoredCookie<'static>>>(&plaintext) else {
+            continue;
+        };
+        loaded.extend(
+            stored
+                .into_iter()
+                .filter(|cookie| cookie.is_persistent() && !cookie.is_expired()),
+        );
+    }
+    Ok(loaded)
 }
 
 async fn apply_durable_snapshot(
