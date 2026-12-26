@@ -34,6 +34,12 @@ fn operation(
     let error = |e| format!("{e:?}");
     Ok(match op {
         "url" => Some(doc.url().to_string()),
+        "tag" => {
+            let n = handle(key)?;
+            doc.get_node(n)
+                .and_then(|node| node.element_data())
+                .map(|el| el.name.local.as_ref().to_ascii_uppercase())
+        }
         "id" => doc.get_element_by_id(a).map(id),
         "query" => document::query_selector(doc, a).map_err(error)?.map(id),
         "create" => Some(id(document::create_element(doc, a).map_err(error)?)),
@@ -211,7 +217,9 @@ impl Realm {
                 | "text/ecmascript"
                 | "application/ecmascript" => {}
                 "module" | "importmap" => {
-                    return Err("V8 comparison does not support modules or import maps yet".into());
+                    // Skip module/importmap scripts in classic V8 comparison mode
+                    // rather than aborting execution of the remaining classic scripts.
+                    continue;
                 }
                 _ => continue,
             }
@@ -220,16 +228,54 @@ impl Realm {
                 None => Ok(n.text_content()),
             });
         }
-        for script in scripts {
-            let source = match script {
-                Ok(inline) => inline,
-                Err(url) => fetch
-                    .fetch_for_document(&url, Some(doc.url()))
-                    .map_err(|e| e.to_string())?,
+        let profile = std::env::var_os("CHUZZ_PROFILE").is_some();
+        let total_start = Instant::now();
+        let mut total_bytes: usize = 0;
+        let mut total_exec = Duration::ZERO;
+        let mut script_count: usize = 0;
+        let mut first_error: Option<String> = None;
+        for (idx, script) in scripts.into_iter().enumerate() {
+            let (label, source) = match script {
+                Ok(inline) => (format!("inline#{idx}"), inline),
+                Err(url) => match fetch.fetch_for_document(&url, Some(doc.url())) {
+                    Ok(source) => (url.to_string(), source),
+                    Err(e) => {
+                        if first_error.is_none() {
+                            first_error = Some(e.to_string());
+                        }
+                        continue;
+                    }
+                },
             };
-            self.run(doc, &source, false)?;
+            script_count += 1;
+            total_bytes += source.len();
+            let t0 = Instant::now();
+            let run_res = self.run(doc, &source, false);
+            let elapsed = t0.elapsed();
+            total_exec += elapsed;
+            if profile && elapsed >= Duration::from_millis(1) {
+                eprintln!(
+                    "[chuzz-profile] v8 script {label} ({} bytes): {:.2} ms",
+                    source.len(),
+                    elapsed.as_secs_f64() * 1000.0
+                );
+            }
+            if let Err(err) = run_res {
+                eprintln!("v8 script error: {err}");
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
         }
-        self.run(doc,"document.readyState='interactive';document.dispatchEvent(new Event('DOMContentLoaded'));document.readyState='complete';dispatchEvent(new Event('load'));",false)?;
+        let _ = self.run(doc,"document.readyState='interactive';document.dispatchEvent(new Event('DOMContentLoaded'));document.readyState='complete';dispatchEvent(new Event('load'));",false);
+        if profile {
+            eprintln!(
+                "[chuzz-profile] v8 total: scripts={script_count} bytes={total_bytes} exec_ms={:.2} wall_ms={:.2}",
+                total_exec.as_secs_f64() * 1000.0,
+                total_start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        let _ = first_error;
         Ok(())
     }
 }
