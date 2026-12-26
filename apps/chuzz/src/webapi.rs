@@ -379,6 +379,27 @@ pub(crate) fn worker_port_ready(realm: &Realm) -> bool {
         .any(|port| port.owner == realm.id && port.started && !port.incoming.is_empty())
 }
 
+/// True when the realm has an unread broadcast, frame message, port message, or pending lock update.
+pub(crate) fn has_pending_channel_work(realm: &Realm) -> bool {
+    let process = lock(&PROCESS);
+    process
+        .channels
+        .values()
+        .any(|channel| channel.owner == realm.id && !channel.incoming.is_empty())
+        || realm
+            .frame
+            .is_some_and(|slot| process.frames.has_unread(slot, realm.id))
+        || process
+            .ports
+            .ports
+            .values()
+            .any(|port| port.owner == realm.id && port.started && !port.incoming.is_empty())
+        || process
+            .leases
+            .iter()
+            .any(|lease| lease.owner == realm.id && (lease.held || lease.stolen || lease.released))
+}
+
 fn dispatch(realm: &Realm, operation: Operation) -> Result<Reply, String> {
     match operation {
         Operation::Info => Ok(Reply::Info(InfoReply {

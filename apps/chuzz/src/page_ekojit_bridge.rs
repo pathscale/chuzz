@@ -459,7 +459,10 @@ fn dispatch_callbacks(
 ) -> Result<bool, NativeFailure> {
     // Native host polling has returned and released its borrow. The retained
     // guest pump drains bounded native queues through the same platform host.
-    if pump_channels && let Some(callback) = state.channels_pump.borrow().clone() {
+    if pump_channels
+        && crate::script_host::webapi::has_pending_channel_work(&*state.host.borrow())
+        && let Some(callback) = state.channels_pump.borrow().clone()
+    {
         realm.dispatch_callback(&callback, &[])?;
     }
     for _ in 0..256 {
