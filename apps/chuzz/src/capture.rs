@@ -127,7 +127,7 @@ pub async fn capture(
     // `has_pending_critical_resources` is not enough on its own: only
     // stylesheets in <head> are critical, so it reports "settled" while every
     // image is still in flight. Wait on the images too.
-    for _ in 0..80 {
+    for _ in 0..400 {
         let pending = document.with_document(|document| {
             document.resolve(0.0);
             document.has_pending_critical_resources() || document.pending_image_count() > 0
@@ -135,11 +135,8 @@ pub async fn capture(
         if !pending {
             break;
         }
-        nagoya::sleep(std::time::Duration::from_millis(50)).await;
+        nagoya::sleep(std::time::Duration::from_millis(10)).await;
     }
-    // A final settle: the last response may still be sitting on the channel,
-    // and it is only applied by the `resolve` inside the render below.
-    nagoya::sleep(std::time::Duration::from_millis(200)).await;
 
     let scale = capture_scale();
     // Physical pixels, the way a window sizes its surface.

@@ -2106,7 +2106,60 @@ const COMPAT: &str = r#"(function (g) {
   if (typeof g.HTMLMediaElement === 'undefined') {
     g.HTMLMediaElement = {
       HAVE_NOTHING: 0, HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2,
-      HAVE_FUTURE_DATA: 3, HAVE_ENOUGH_DATA: 4
+      HAVE_FUTURE_DATA: 3, HAVE_ENOUGH_DATA: 4,
+      NETWORK_EMPTY: 0, NETWORK_IDLE: 1, NETWORK_LOADING: 2, NETWORK_NO_SOURCE: 3
+    };
+  }
+
+  if (typeof g.VTTCue === 'undefined') {
+    g.VTTCue = function VTTCue(startTime, endTime, text) {
+      this.startTime = Number(startTime) || 0;
+      this.endTime = Number(endTime) || 0;
+      this.text = String(text == null ? '' : text);
+      this.id = '';
+      this.pauseOnExit = false;
+      this.vertical = '';
+      this.snapToLines = true;
+      this.line = 'auto';
+      this.position = 'auto';
+      this.size = 100;
+      this.align = 'center';
+    };
+  }
+
+  if (typeof g.HTMLVideoElement !== 'undefined' && g.HTMLVideoElement.prototype) {
+    if (typeof g.HTMLVideoElement.prototype.requestVideoFrameCallback !== 'function') {
+      g.HTMLVideoElement.prototype.requestVideoFrameCallback = function (cb) {
+        var self = this;
+        return g.requestAnimationFrame(function (now) {
+          cb(now, {
+            presentationTime: now,
+            expectedDisplayTime: now,
+            width: self.videoWidth || 0,
+            height: self.videoHeight || 0,
+            mediaTime: self.currentTime || 0,
+            presentedFrames: 0,
+            processingDuration: 0
+          });
+        });
+      };
+      g.HTMLVideoElement.prototype.cancelVideoFrameCallback = function (id) {
+        g.cancelAnimationFrame(id);
+      };
+    }
+  }
+
+  if (typeof g.navigator !== 'undefined' && typeof g.navigator.mediaCapabilities === 'undefined') {
+    g.navigator.mediaCapabilities = {
+      decodingInfo: function (config) {
+        var hasMse = typeof g.MediaSource !== 'undefined' && typeof g.MediaSource.isTypeSupported === 'function';
+        var videoCt = config && config.video && config.video.contentType;
+        var audioCt = config && config.audio && config.audio.contentType;
+        var supported = hasMse && (Boolean(videoCt) || Boolean(audioCt));
+        if (supported && videoCt) { supported = g.MediaSource.isTypeSupported(videoCt); }
+        if (supported && audioCt) { supported = g.MediaSource.isTypeSupported(audioCt); }
+        return g.Promise.resolve({ supported: supported, smooth: supported, powerEfficient: false });
+      }
     };
   }
 
