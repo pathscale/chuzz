@@ -981,9 +981,12 @@ fn encode_utf8(
     let Some(EkojitValue::Utf16(units)) = args.first() else {
         return Err(refused("UTF-8 input must be a string"));
     };
-    Ok(EkojitValue::Bytes(
-        String::from_utf16_lossy(units).into_bytes(),
-    ))
+    let bytes = if units.iter().all(|&unit| unit <= 0x7f) {
+        units.iter().map(|&unit| unit as u8).collect()
+    } else {
+        String::from_utf16_lossy(units).into_bytes()
+    };
+    Ok(EkojitValue::Bytes(bytes))
 }
 fn copy_bytes(
     _realm: &mut RealmHost<'_>,
@@ -1143,20 +1146,50 @@ fn format_decimal(
     let Some(EkojitValue::Utf16(number)) = args.get(1) else {
         return Err(refused("decimal input must be a string"));
     };
-    let locale: icu_locale::Locale = String::from_utf16(locale)
-        .map_err(|_| refused("invalid locale UTF-16"))?
-        .parse()
-        .map_err(|_| refused("invalid number locale"))?;
-    let decimal: icu_decimal::input::Decimal = String::from_utf16(number)
-        .map_err(|_| refused("invalid decimal UTF-16"))?
+    fn decode_ascii_or_utf16<'a>(
+        units: &[u16],
+        buf: &'a mut [u8; 64],
+    ) -> Option<std::borrow::Cow<'a, str>> {
+        if units.len() <= buf.len() && units.iter().all(|&u| u <= 0x7f) {
+            for (dst, &src) in buf.iter_mut().zip(units) {
+                *dst = src as u8;
+            }
+            return std::str::from_utf8(&buf[..units.len()])
+                .ok()
+                .map(std::borrow::Cow::Borrowed);
+        }
+        String::from_utf16(units).ok().map(std::borrow::Cow::Owned)
+    }
+    let mut locale_buf = [0u8; 64];
+    let locale_text =
+        decode_ascii_or_utf16(locale, &mut locale_buf).ok_or_else(|| refused("invalid locale UTF-16"))?;
+    let mut number_buf = [0u8; 64];
+    let number_text = decode_ascii_or_utf16(number, &mut number_buf)
+        .ok_or_else(|| refused("invalid decimal UTF-16"))?;
+    let decimal: icu_decimal::input::Decimal = number_text
         .parse()
         .map_err(|_| refused("invalid finite decimal"))?;
-    let formatter = icu_decimal::DecimalFormatter::try_new(locale.into(), Default::default())
-        .map_err(|_| refused("number locale data unavailable"))?;
-    Ok(EkojitValue::Utf16(
-        formatter
-            .format_to_string(&decimal)
-            .encode_utf16()
-            .collect(),
-    ))
+    thread_local! {
+        static DECIMAL_FORMATTERS: std::cell::RefCell<
+            std::collections::HashMap<String, icu_decimal::DecimalFormatter>,
+        > = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let formatted = DECIMAL_FORMATTERS.with(|cache| -> Result<String, NativeFailure> {
+        let mut cache = cache.borrow_mut();
+        if let Some(formatter) = cache.get(locale_text.as_ref()) {
+            return Ok(formatter.format_to_string(&decimal));
+        }
+        let parsed: icu_locale::Locale = locale_text
+            .parse()
+            .map_err(|_| refused("invalid number locale"))?;
+        let formatter = icu_decimal::DecimalFormatter::try_new(parsed.into(), Default::default())
+            .map_err(|_| refused("number locale data unavailable"))?;
+        let text = formatter.format_to_string(&decimal);
+        if cache.len() >= 16 {
+            cache.clear();
+        }
+        cache.insert(locale_text.into_owned(), formatter);
+        Ok(text)
+    })?;
+    Ok(EkojitValue::Utf16(formatted.encode_utf16().collect()))
 }
