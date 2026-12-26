@@ -8,6 +8,8 @@ import { dirname, join, resolve } from "node:path";
 interface RunSample {
   ok: boolean;
   ms: number;
+  peakRssMb?: number;
+  peakFootprintMb?: number;
   exitCode: number | null;
   jsErrors: number;
   title?: string;
@@ -51,9 +53,21 @@ function parseArgs(argv: string[]) {
   return opts;
 }
 
+function parseTimeMetricMb(text: string, label: string): number | undefined {
+  const m = text.match(new RegExp(`(\\d+)\\s+${label}`));
+  if (!m) return undefined;
+  return Number((Number(m[1]) / (1024 * 1024)).toFixed(1));
+}
+
+function stripTimeStats(text: string): string {
+  const lines = text.split("\n");
+  const i = lines.findIndex((l) => /^\s*[\d.]+\s+real\s+[\d.]+\s+user\s+[\d.]+\s+sys\s*$/.test(l));
+  return i >= 0 ? lines.slice(0, i).join("\n") : text;
+}
+
 async function runCommand(cmd: string[], env: Record<string, string | undefined>, timeoutMs: number): Promise<RunSample> {
   const t0 = performance.now();
-  const proc = Bun.spawn(cmd, {
+  const proc = Bun.spawn(["/usr/bin/time", "-l", ...cmd], {
     env: { ...process.env, ...env },
     stdout: "pipe",
     stderr: "pipe",
@@ -73,15 +87,18 @@ async function runCommand(cmd: string[], env: Record<string, string | undefined>
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
   ]);
-  const combined = stdout + "\n" + stderr;
+  const peakRssMb = parseTimeMetricMb(stderr, "maximum resident set size");
+  const peakFootprintMb = parseTimeMetricMb(stderr, "peak memory footprint");
+  const cleanStderr = stripTimeStats(stderr);
+  const combined = stdout + "\n" + cleanStderr;
   const jsErrors = (combined.match(/(?:page script error|Uncaught|ReferenceError|TypeError|SyntaxError)/g) || []).length;
   const titleMatch = combined.match(/title[=:]\s*"?([^"\n]+)"?/i);
   const title = titleMatch ? titleMatch[1].trim() : undefined;
   if (exitCode !== 0) {
-    const firstLine = stderr.trim().split("\n").slice(-1)[0] || `exit ${exitCode}`;
-    return { ok: false, ms, exitCode, jsErrors, title, error: firstLine.slice(0, 160) };
+    const firstLine = cleanStderr.trim().split("\n").slice(-1)[0] || `exit ${exitCode}`;
+    return { ok: false, ms, peakRssMb, peakFootprintMb, exitCode, jsErrors, title, error: firstLine.slice(0, 160) };
   }
-  return { ok: true, ms, exitCode, jsErrors, title };
+  return { ok: true, ms, peakRssMb, peakFootprintMb, exitCode, jsErrors, title };
 }
 
 function percentile(values: number[], p: number): number {
@@ -89,6 +106,13 @@ function percentile(values: number[], p: number): number {
   const sorted = [...values].sort((a, b) => a - b);
   const idx = Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length));
   return sorted[idx];
+}
+
+function p50Field(samples: RunSample[], key: "peakRssMb" | "peakFootprintMb"): number {
+  return percentile(
+    samples.map((s) => s[key]).filter((v): v is number => v !== undefined),
+    50,
+  );
 }
 
 async function main() {
@@ -136,11 +160,15 @@ async function main() {
           }
         }
         results[idx] = entry;
+        const fmtMem = (s: RunSample) => {
+          const m = s.peakFootprintMb ?? s.peakRssMb;
+          return m !== undefined ? `${m}MB` : "?";
+        };
         const bStr = [
-          entry.v8 ? `v8=${entry.v8.ok ? entry.v8.ms + "ms" : "ERR"}` : "",
-          entry.webkit ? `wk=${entry.webkit.ok ? entry.webkit.ms + "ms" : "ERR"}` : "",
+          entry.v8 ? `v8=${entry.v8.ok ? `${entry.v8.ms}ms/${fmtMem(entry.v8)}` : "ERR"}` : "",
+          entry.webkit ? `wk=${entry.webkit.ok ? `${entry.webkit.ms}ms/${fmtMem(entry.webkit)}` : "ERR"}` : "",
         ].filter(Boolean).join(" ");
-        console.log(`[${idx + 1}/${urls.length}] ${url} | ekojit=${ekojit.ok ? ekojit.ms + "ms" : "ERR"} ${bStr}`);
+        console.log(`[${idx + 1}/${urls.length}] ${url} | ekojit=${ekojit.ok ? `${ekojit.ms}ms/${fmtMem(ekojit)}` : "ERR"} ${bStr}`);
       } finally {
         rmSync(siteTmp, { recursive: true, force: true });
       }
@@ -155,12 +183,18 @@ async function main() {
     ekojitPass: ekojitOk.length,
     ekojitP50Ms: percentile(ekojitOk.map((r) => r.ekojit.ms), 50),
     ekojitP90Ms: percentile(ekojitOk.map((r) => r.ekojit.ms), 90),
+    ekojitP50RssMb: p50Field(ekojitOk.map((r) => r.ekojit), "peakRssMb"),
+    ekojitP50FootprintMb: p50Field(ekojitOk.map((r) => r.ekojit), "peakFootprintMb"),
     ekojitJsErrors: results.reduce((sum, r) => sum + r.ekojit.jsErrors, 0),
     v8Pass: useV8 ? results.filter((r) => r.v8?.ok).length : undefined,
     v8P50Ms: useV8 ? percentile(results.filter((r) => r.v8?.ok).map((r) => r.v8!.ms), 50) : undefined,
+    v8P50RssMb: useV8 ? p50Field(results.filter((r) => r.v8?.ok).map((r) => r.v8!), "peakRssMb") : undefined,
+    v8P50FootprintMb: useV8 ? p50Field(results.filter((r) => r.v8?.ok).map((r) => r.v8!), "peakFootprintMb") : undefined,
     v8JsErrors: useV8 ? results.reduce((sum, r) => sum + (r.v8?.jsErrors ?? 0), 0) : undefined,
     webkitPass: useWebkit ? results.filter((r) => r.webkit?.ok).length : undefined,
     webkitP50Ms: useWebkit ? percentile(results.filter((r) => r.webkit?.ok).map((r) => r.webkit!.ms), 50) : undefined,
+    webkitP50RssMb: useWebkit ? p50Field(results.filter((r) => r.webkit?.ok).map((r) => r.webkit!), "peakRssMb") : undefined,
+    webkitP50FootprintMb: useWebkit ? p50Field(results.filter((r) => r.webkit?.ok).map((r) => r.webkit!), "peakFootprintMb") : undefined,
     fasterThanV8: useV8 ? results.filter((r) => r.ekojit.ok && r.v8?.ok && r.ekojit.ms <= r.v8.ms).length : undefined,
     fasterThanWebkit: useWebkit ? results.filter((r) => r.ekojit.ok && r.webkit?.ok && r.ekojit.ms <= r.webkit.ms).length : undefined,
   };
