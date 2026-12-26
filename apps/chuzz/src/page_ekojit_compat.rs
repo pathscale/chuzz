@@ -1139,6 +1139,35 @@ const LAZY_COMPAT: &[(&str, &str)] = &[
       signal.reason = arguments.length ? reason : new g.DOMException('The operation was aborted.', 'AbortError');
       return signal;
     };
+    AbortSignal.timeout = function (milliseconds) {
+      var ms = Number(milliseconds);
+      if (!isFinite(ms) || ms < 0) { throw new TypeError('Invalid timeout'); }
+      var controller = new AbortController();
+      setTimeout(function () {
+        controller.abort(new g.DOMException('The operation timed out.', 'TimeoutError'));
+      }, ms);
+      return controller.signal;
+    };
+    AbortSignal.any = function (signals) {
+      var controller = new AbortController();
+      var list = Array.prototype.slice.call(signals || []);
+      for (var i = 0; i < list.length; i++) {
+        if (list[i] && list[i].aborted) {
+          controller.abort(list[i].reason);
+          return controller.signal;
+        }
+      }
+      for (var j = 0; j < list.length; j++) {
+        (function (sig) {
+          if (sig && typeof sig.addEventListener === 'function') {
+            sig.addEventListener('abort', function () {
+              controller.abort(sig.reason);
+            });
+          }
+        })(list[j]);
+      }
+      return controller.signal;
+    };
     function AbortController() { this.signal = new AbortSignal(); }
     AbortController.prototype.abort = function (reason) {
       var signal = this.signal;
@@ -1466,6 +1495,14 @@ const COMPAT: &str = r#"(function (g) {
       abortSignalStub.abort = function () {
         loadLazy('compat-abort');
         return g.AbortSignal.abort.apply(g.AbortSignal, arguments);
+      };
+      abortSignalStub.timeout = function () {
+        loadLazy('compat-abort');
+        return g.AbortSignal.timeout.apply(g.AbortSignal, arguments);
+      };
+      abortSignalStub.any = function () {
+        loadLazy('compat-abort');
+        return g.AbortSignal.any.apply(g.AbortSignal, arguments);
       };
     }
     lazyCtor('compat-abort', 'AbortController');
@@ -2204,6 +2241,29 @@ const SCHEDULING: &str = r#"(function (g) {
       }, 1);
     };
     g.cancelIdleCallback = clearTimeout;
+  }
+  if (typeof g.scheduler === 'undefined') {
+    g.scheduler = {
+      yield: function () {
+        return new g.Promise(function (resolve) { setTimeout(resolve, 0); });
+      }
+    };
+  } else if (typeof g.scheduler.yield !== 'function') {
+    g.scheduler.yield = function () {
+      return new g.Promise(function (resolve) { setTimeout(resolve, 0); });
+    };
+  }
+  if (typeof g.ReportingObserver === 'undefined') {
+    function ReportingObserver(callback, options) {
+      if (!(this instanceof ReportingObserver)) { throw new TypeError("Failed to construct 'ReportingObserver': use new"); }
+      if (typeof callback !== 'function') { throw new TypeError('Observer callback must be callable'); }
+      this._callback = callback;
+      this._options = options || {};
+    }
+    ReportingObserver.prototype.observe = function () {};
+    ReportingObserver.prototype.disconnect = function () {};
+    ReportingObserver.prototype.takeRecords = function () { return []; };
+    g.ReportingObserver = ReportingObserver;
   }
   if (g.navigator) {
     function makeArrayLike() {
