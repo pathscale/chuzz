@@ -748,13 +748,11 @@ impl Browser {
     }
 
     /// Record something the browser did, for the debugging panel.
-    ///
-    /// Also goes to stderr, because a browser that only says what happened
-    /// inside its own window is unusable from a script and from CI. The panel
-    /// is the copy for whoever is looking at the window.
     fn note(&self, level: &'static str, source: &'static str, message: impl Into<String>) {
         let message = message.into();
-        eprintln!("chuzz: {source}: {message}");
+        if std::env::var_os("CHUZZ_STDERR_LOGS").is_some() {
+            eprintln!("chuzz: {source}: {message}");
+        }
         let entry = self.0.log.lock().unwrap().push(level, source, message);
         if let Some(app) = self.app() {
             let _ = app.emit("debug-entry", entry);
