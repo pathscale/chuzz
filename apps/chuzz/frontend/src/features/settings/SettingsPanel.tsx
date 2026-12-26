@@ -3,6 +3,7 @@ import type { JSX } from "@solidjs/web";
 import { t } from "~/stores/i18n";
 import { isDefaultTheme, prefs, resetTheme, setColorMode, setTheme } from "~/stores/prefs";
 import { BrowserIdentitySection } from "./BrowserIdentitySection";
+import { CookiesSection } from "./CookiesSection";
 import { DiagnosticsSection } from "./DiagnosticsSection";
 import { ThemePicker } from "./ThemePicker";
 
@@ -37,6 +38,7 @@ export function SettingsPanel(props: { open: boolean; onClose: () => void }): JS
         isDefault={isDefaultTheme()}
       />
       <BrowserIdentitySection />
+      <CookiesSection />
       <DiagnosticsSection />
     </SettingsDialog>
   );

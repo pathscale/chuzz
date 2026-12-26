@@ -1707,6 +1707,11 @@ struct UserAgentSpoofingArgs {
 }
 
 #[derive(Deserialize)]
+struct PruneCookieDomainArgs {
+    domain: String,
+}
+
+#[derive(Deserialize)]
 struct DiagnosticsArgs {
     inspection: bool,
     profiling: bool,
@@ -1733,7 +1738,7 @@ where
 /// JSON handlers for the chrome's existing command names.
 ///
 /// Register these on the izumo builder using the same Arc passed to manage.
-pub fn commands(browser: Arc<Browser>) -> [(&'static str, izumo::CommandHandler); 23] {
+pub fn commands(browser: Arc<Browser>) -> [(&'static str, izumo::CommandHandler); 25] {
     [
         (
             "list_tabs",
@@ -1865,6 +1870,16 @@ pub fn commands(browser: Arc<Browser>) -> [(&'static str, izumo::CommandHandler)
             "set_user_agent_spoofing",
             command_handler(&browser, |browser, args: UserAgentSpoofingArgs| {
                 Ok(set_user_agent_spoofing(browser, args.spoofing))
+            }),
+        ),
+        (
+            "cookie_usage",
+            command_handler(&browser, |browser, _: NoArgs| Ok(cookie_usage(browser))),
+        ),
+        (
+            "prune_cookie_domain",
+            command_handler(&browser, |browser, args: PruneCookieDomainArgs| {
+                prune_cookie_domain(browser, args.domain)
             }),
         ),
         (
@@ -2309,6 +2324,18 @@ pub fn set_user_agent_spoofing(browser: Arc<Browser>, spoofing: bool) -> UserAge
     let active = browser.snapshots().1;
     browser.schedule_current(active, true);
     user_agent_state(&browser)
+}
+
+pub fn cookie_usage(browser: Arc<Browser>) -> Vec<crate::cookie_store::DomainCookieUsage> {
+    browser.net().cookie_store().usage_by_domain()
+}
+
+pub fn prune_cookie_domain(browser: Arc<Browser>, domain: String) -> Result<usize, String> {
+    browser
+        .net()
+        .cookie_store()
+        .prune_domain(&domain)
+        .map_err(|error| error.to_string())
 }
 
 /// What the diagnostics switches are actually doing right now.

@@ -1,6 +1,7 @@
 import type {
   DebugEntry,
   DiagnosticsState,
+  DomainCookieUsage,
   PanelState,
   StatusReadout,
   Tab,
@@ -64,6 +65,10 @@ export function createIzumoApi(): BrowserApi {
     userAgent: () => izumo.invoke<UserAgentState>("user_agent"),
     setUserAgentSpoofing: (spoofing) =>
       izumo.invoke<UserAgentState>("set_user_agent_spoofing", { spoofing }),
+
+    cookieUsage: () => izumo.invoke<DomainCookieUsage[]>("cookie_usage"),
+    pruneCookieDomain: (domain) =>
+      izumo.invoke<number>("prune_cookie_domain", { domain }),
 
     debugLog: (since) => izumo.invoke<DebugEntry[]>("debug_log", { since: since ?? null }),
 

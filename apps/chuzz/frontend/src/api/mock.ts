@@ -217,6 +217,9 @@ export function createMockApi(): BrowserApi {
       return userAgent;
     },
 
+    cookieUsage: async () => [{ domain: "example.com", count: 12, bytes: 2048 }],
+    pruneCookieDomain: async () => 0,
+
     // The mock has no engine behind it, so there is nothing to narrate. An
     // empty stream is the honest answer, and the panel renders its own empty
     // state for it.

@@ -97,6 +97,12 @@ export interface UserAgentState {
   userAgent: string;
 }
 
+export interface DomainCookieUsage {
+  domain: string;
+  count: number;
+  bytes: number;
+}
+
 /** One row in an inspector section. */
 export interface InspectorRow {
   label: string;

@@ -1,6 +1,7 @@
 import type {
   DebugEntry,
   DiagnosticsState,
+  DomainCookieUsage,
   PanelState,
   StatusReadout,
   Tab,
@@ -64,6 +65,9 @@ export interface BrowserApi {
 
   userAgent(): Promise<UserAgentState>;
   setUserAgentSpoofing(spoofing: boolean): Promise<UserAgentState>;
+
+  cookieUsage(): Promise<DomainCookieUsage[]>;
+  pruneCookieDomain(domain: string): Promise<number>;
 
   /** What the inspection and profiling switches are doing right now. */
   diagnostics(): Promise<DiagnosticsState>;
