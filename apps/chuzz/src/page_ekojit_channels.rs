@@ -6,6 +6,7 @@ const SOURCE: &str = r#"(function (g) {
   'use strict';
   var broadcasts = Object.create(null), ports = Object.create(null), locks = Object.create(null);
   var broadcastCount = 0, startedPortCount = 0, lockCount = 0;
+  var frameMessageListenerCount = 0;
   var nextLock = 1;
   var CLONE_LIMIT = 16 * 1024 * 1024;
   var OP_BROADCAST_READ = '{"op":"broadcast-read"}';
@@ -605,7 +606,25 @@ const SOURCE: &str = r#"(function (g) {
     }
   }
   if (g.document && typeof g.document.addEventListener === 'function') {
-    g.document.addEventListener('DOMContentLoaded', function () { deliverFrameMessages(); });
+    g.document.addEventListener('DOMContentLoaded', function () {
+      if (frameMessageListenerCount > 0 || typeof g.onmessage === 'function') {
+        deliverFrameMessages();
+      }
+    });
+  }
+  if (typeof g.addEventListener === 'function') {
+    var origAddEventListener = g.addEventListener;
+    g.addEventListener = function (type, listener, options) {
+      if (type === 'message' && listener) frameMessageListenerCount++;
+      return origAddEventListener.apply(this, arguments);
+    };
+  }
+  if (typeof g.removeEventListener === 'function') {
+    var origRemoveEventListener = g.removeEventListener;
+    g.removeEventListener = function (type, listener, options) {
+      if (type === 'message' && listener && frameMessageListenerCount > 0) frameMessageListenerCount--;
+      return origRemoveEventListener.apply(this, arguments);
+    };
   }
   function pump() {
     var items, i, item;
@@ -619,7 +638,9 @@ const SOURCE: &str = r#"(function (g) {
         }
       }
     }
-    deliverFrameMessages();
+    if (frameMessageListenerCount > 0 || typeof g.onmessage === 'function') {
+      deliverFrameMessages();
+    }
     if (startedPortCount > 0) {
       items = callReadList(OP_PORT_READ);
       if (items && items.length) {

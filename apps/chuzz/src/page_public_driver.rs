@@ -822,34 +822,104 @@ impl NativeStorageBridge for PublicPageBridge {
     }
 }
 
-struct PageScriptFetcher(crate::net_bridge::NetworkHost);
+#[derive(Clone)]
+struct PageScriptFetcher {
+    net: crate::net_bridge::NetworkHost,
+    prefetched: Arc<std::sync::Mutex<std::collections::HashMap<String, Result<String, String>>>>,
+}
+
+impl PageScriptFetcher {
+    fn new(net: crate::net_bridge::NetworkHost) -> Self {
+        Self {
+            net,
+            prefetched: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        }
+    }
+
+    async fn fetch_async(
+        net: crate::net_bridge::NetworkHost,
+        url: String,
+    ) -> Result<String, String> {
+        let reply = net
+            .perform(crate::net_bridge::NetRequest {
+                id: 0,
+                url,
+                method: String::from("GET"),
+                headers: Vec::new(),
+                body: None,
+                credentials: String::from("same-origin"),
+                no_cors_destination: Some("script"),
+                initiator: None,
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        if !(200..300).contains(&reply.status) {
+            return Err(format!("script request returned status {}", reply.status));
+        }
+        if reply.bytes.len() > 16 * 1024 * 1024 {
+            return Err(String::from("script exceeds source byte limit"));
+        }
+        String::from_utf8(reply.bytes).map_err(|error| error.to_string())
+    }
+
+    fn prefetch_document_scripts(&self, doc: &blitz_dom::BaseDocument) {
+        let Ok(nodes) = doc.query_selector_all("script") else {
+            return;
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut urls = Vec::new();
+        {
+            let cache = self.prefetched.lock().unwrap();
+            for id in nodes {
+                let Some(n) = doc.get_node(id) else { continue };
+                let Some(el) = n.element_data() else { continue };
+                if n.flags
+                    .contains(blitz_dom::node::NodeFlags::IS_PARSER_INERT_SCRIPT)
+                    || el.has_attr(blitz_dom::LocalName::from("nomodule"))
+                    || el.name.ns.as_ref() != "http://www.w3.org/1999/xhtml"
+                {
+                    continue;
+                }
+                let Some(src) = el.attr(blitz_dom::LocalName::from("src")) else {
+                    continue;
+                };
+                let Ok(url) = doc.url().join(src) else {
+                    continue;
+                };
+                if !matches!(url.scheme(), "http" | "https") {
+                    continue;
+                }
+                let key = url.to_string();
+                if !cache.contains_key(&key) && seen.insert(key.clone()) {
+                    urls.push(key);
+                }
+            }
+        }
+        if urls.is_empty() {
+            return;
+        }
+        let results = nagoya::block_on(futures::future::join_all(urls.into_iter().map(|url| {
+            let net = self.net.clone();
+            async move {
+                let res = Self::fetch_async(net, url.clone()).await;
+                (url, res)
+            }
+        })));
+        let mut cache = self.prefetched.lock().unwrap();
+        for (url, res) in results {
+            cache.insert(url, res);
+        }
+    }
+}
 
 impl blitz_script::ScriptFetcher for PageScriptFetcher {
     fn fetch(&self, url: &url::Url) -> Result<String, blitz_script::FetchError> {
         use blitz_script::FetchError;
-        let reply = nagoya::block_on(self.0.perform(crate::net_bridge::NetRequest {
-            id: 0,
-            url: url.to_string(),
-            method: String::from("GET"),
-            headers: Vec::new(),
-            body: None,
-            credentials: String::from("same-origin"),
-            no_cors_destination: Some("script"),
-            initiator: None,
-        }))
-        .map_err(|error| FetchError::InvalidData(error.to_string()))?;
-        if !(200..300).contains(&reply.status) {
-            return Err(FetchError::InvalidData(format!(
-                "script request returned status {}",
-                reply.status
-            )));
+        if let Some(cached) = self.prefetched.lock().unwrap().get(url.as_str()).cloned() {
+            return cached.map_err(FetchError::InvalidData);
         }
-        if reply.bytes.len() > 16 * 1024 * 1024 {
-            return Err(FetchError::InvalidData(String::from(
-                "script exceeds source byte limit",
-            )));
-        }
-        String::from_utf8(reply.bytes).map_err(|error| FetchError::InvalidData(error.to_string()))
+        nagoya::block_on(Self::fetch_async(self.net.clone(), url.to_string()))
+            .map_err(FetchError::InvalidData)
     }
 
     fn fetch_for_document(
@@ -1099,6 +1169,7 @@ pub(super) struct PagePublicDriver {
     #[cfg(feature = "v8")]
     v8: Option<crate::page_v8::Realm>,
     document: PublicDocument,
+    script_fetcher: PageScriptFetcher,
     host: Rc<RefCell<ChuzzPageRuntimeHost>>,
     pending_frames: Rc<RefCell<Vec<HostFrame>>>,
     frame_revision: u64,
@@ -1141,9 +1212,15 @@ pub(super) fn v8_factory(
     let host = Rc::new(RefCell::new(host));
     let mut html_doc = blitz_html::HtmlDocument::from_html(&html, config);
     let v8 = crate::page_v8::Realm::new(&mut html_doc.inner_mut())?;
+    let script_fetcher = PageScriptFetcher::new(
+        host.borrow()
+            .script_network()
+            .map_err(|error| error.to_string())?,
+    );
     Ok(Box::new(PagePublicDriver {
         v8: Some(v8),
         document: PublicDocument::Plain(html_doc),
+        script_fetcher,
         host,
         pending_frames,
         frame_revision: 0,
@@ -1168,7 +1245,9 @@ fn build_driver(
         config.net_provider =
             Some(Arc::clone(host.net_provider().map_err(|error| error.to_string())?) as _);
     }
-    let fetcher = PageScriptFetcher(host.script_network().map_err(|error| error.to_string())?);
+    let script_fetcher = PageScriptFetcher::new(
+        host.script_network().map_err(|error| error.to_string())?,
+    );
     let pending_frames = Rc::new(RefCell::new(Vec::new()));
     let frame_queue = Rc::clone(&pending_frames);
     host.set_frame_sink(move |frame| {
@@ -1191,8 +1270,12 @@ fn build_driver(
         boa: Rc::clone(&boa),
     };
     let guest_host = GuestHost(Guest::new(bridge));
-    let mut document =
-        BoundScriptDocument::new_bound_with_fetcher(html, config, guest_host, fetcher)?;
+    let mut document = BoundScriptDocument::new_bound_with_fetcher(
+        html,
+        config,
+        guest_host,
+        script_fetcher.clone(),
+    )?;
     const IMAGE_SHIM: &str = r#"(function (g) {
   function Image(w, h) {
     this.width = w || 0;
@@ -1241,6 +1324,7 @@ fn build_driver(
         #[cfg(feature = "v8")]
         v8: None,
         document: PublicDocument::Script(document),
+        script_fetcher,
         host,
         pending_frames,
         frame_revision: 0,
@@ -1423,17 +1507,11 @@ impl PageRuntimeDriver for PagePublicDriver {
 
     fn execute_scripts(&mut self) -> Result<(), String> {
         self.ensure_not_terminated()?;
+        self.script_fetcher
+            .prefetch_document_scripts(&self.document.inner());
         #[cfg(feature = "v8")]
         if let Some(v8) = &mut self.v8 {
-            let result = {
-                let fetch = PageScriptFetcher(
-                    self.host
-                        .borrow()
-                        .script_network()
-                        .map_err(|e| e.to_string())?,
-                );
-                v8.execute(&mut self.document.inner_mut(), &fetch)
-            };
+            let result = v8.execute(&mut self.document.inner_mut(), &self.script_fetcher);
             return result.map_err(|error| self.inspect_execution_error(error));
         }
 
