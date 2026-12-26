@@ -460,7 +460,8 @@ const SOURCE: &str = r#"(function (g) {
     if (this.readyState !== 1 || this._sent) throw new TypeError('XHR is not opened or is already sending');
     var sequence = this._sequence, generation = ++this._send_generation, async = this._async;
     this._sent = true;
-    var sendHeaders = new Headers(this._headers), bodyBytes = encodeRequestBody(body, sendHeaders);
+    var sendHeaders = body == null ? this._headers : new Headers(this._headers);
+    var bodyBytes = encodeRequestBody(body, sendHeaders);
     var request = { url: this._url, method: this._method, headers: [], body: bodyBytes, credentials: this.withCredentials ? 'include' : 'same-origin', initiator: 'xmlhttprequest' };
     sendHeaders.forEach(function (value, name) { request.headers.push([name, value]); });
     function sameSend() { return self._sequence === sequence && self._send_generation === generation; }

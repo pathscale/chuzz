@@ -2200,10 +2200,11 @@ const SCHEDULING: &str = r#"(function (g) {
     };
   }
   if (typeof g.performance === 'undefined') {
-    var entries = [];
+    var entries = [], cachedListing = null;
     var profileMark = typeof __chuzzProfileMark === 'function' ? __chuzzProfileMark : null;
     function add(entry) {
       if (profileMark) { profileMark(entry.name, entry.startTime, entry.startTime + entry.duration); }
+      cachedListing = null;
       entries.push(entry); return entry;
     }
     // PerformanceTiming attribute names are valid marks; the page starts at time 0.
@@ -2224,6 +2225,7 @@ const SCHEDULING: &str = r#"(function (g) {
     function collect() {
       if (!pullResources) { return; }
       var fresh = pullResources();
+      if (fresh.length > 0 && resources.length < resourceLimit) { cachedListing = null; }
       for (var i = 0; i < fresh.length && resources.length < resourceLimit; i++) {
         var item = fresh[i];
         resources.push({
@@ -2236,9 +2238,12 @@ const SCHEDULING: &str = r#"(function (g) {
     // Every entry ordered by startTime; equal times keep their insertion order.
     function listing() {
       collect();
-      var ordered = entries.concat(resources).map(function (entry, index) { return { entry: entry, index: index }; });
-      ordered.sort(function (a, b) { return (a.entry.startTime - b.entry.startTime) || (a.index - b.index); });
-      return ordered.map(function (item) { return item.entry; });
+      if (!cachedListing) {
+        var ordered = entries.concat(resources).map(function (entry, index) { return { entry: entry, index: index }; });
+        ordered.sort(function (a, b) { return (a.entry.startTime - b.entry.startTime) || (a.index - b.index); });
+        cachedListing = ordered.map(function (item) { return item.entry; });
+      }
+      return cachedListing.slice();
     }
     g.performance = {
       timeOrigin: __chuzzTimeOrigin(), now: __chuzzMonotonicNow,
@@ -2259,13 +2264,13 @@ const SCHEDULING: &str = r#"(function (g) {
       getEntries: function () { return listing(); },
       getEntriesByType: function (type) { return listing().filter(function (entry) { return entry.entryType === type; }); },
       getEntriesByName: function (name, type) { return listing().filter(function (entry) { return entry.name === name && (type === undefined || entry.entryType === type); }); },
-      clearResourceTimings: function () { collect(); resources = []; },
+      clearResourceTimings: function () { collect(); resources = []; cachedListing = null; },
       setResourceTimingBufferSize: function (size) {
         if (arguments.length === 0) { throw new TypeError('setResourceTimingBufferSize requires a size'); }
         resourceLimit = Math.min(Number(size) >>> 0, 65536);
       },
-      clearMarks: function (name) { entries = entries.filter(function (entry) { return entry.entryType !== 'mark' || (name !== undefined && entry.name !== String(name)); }); },
-      clearMeasures: function (name) { entries = entries.filter(function (entry) { return entry.entryType !== 'measure' || (name !== undefined && entry.name !== String(name)); }); }
+      clearMarks: function (name) { cachedListing = null; entries = entries.filter(function (entry) { return entry.entryType !== 'mark' || (name !== undefined && entry.name !== String(name)); }); },
+      clearMeasures: function (name) { cachedListing = null; entries = entries.filter(function (entry) { return entry.entryType !== 'measure' || (name !== undefined && entry.name !== String(name)); }); }
     };
   }
   if (typeof g.PerformanceObserver === 'undefined') {
