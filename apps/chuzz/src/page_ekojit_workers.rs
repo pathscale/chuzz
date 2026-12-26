@@ -351,6 +351,7 @@ const PAGE_SOURCE: &str = r#"(function (g) {
       if (typeof g.MessagePort === 'function' && item instanceof g.MessagePort) {
         if (item._closed) throw domError('DataCloneError', 'Only open MessagePorts can be transferred');
         if (moved.indexOf(item) !== -1) throw domError('DataCloneError', 'A port appears twice in the transfer list');
+        if (typeof item._severLocal === 'function') item._severLocal();
         moved.push(item);
       } else rest.push(item);
     });
@@ -724,6 +725,7 @@ const SCOPE_SOURCE: &str = r#"(function (g, href, name, classic) {
       if (typeof g.MessagePort === 'function' && item instanceof g.MessagePort) {
         if (item._closed) throw domError('DataCloneError', 'Only open MessagePorts can be transferred');
         if (moved.indexOf(item) !== -1) throw domError('DataCloneError', 'A port appears twice in the transfer list');
+        if (typeof item._severLocal === 'function') item._severLocal();
         moved.push(item);
       } else rest.push(item);
     });
