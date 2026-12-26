@@ -476,13 +476,12 @@ fn dispatch_callbacks(
         realm.dispatch_callback(&invocation.callback, &args)?;
         changed = true;
     }
-    if changed && !state.callbacks.borrow().is_empty() {
-        state.callbacks.borrow_mut().retain(|_, callback| {
-            state
-                .host
-                .borrow()
-                .callback_is_live(&callback.host_callback)
-        });
+    if changed && state.callbacks.borrow().len() > 64 {
+        let host = state.host.borrow();
+        state
+            .callbacks
+            .borrow_mut()
+            .retain(|_, callback| host.callback_is_live(&callback.host_callback));
     }
     if !state.callback_queue.borrow().is_empty()
         && let Some(waker) = waker
@@ -552,14 +551,20 @@ fn to_chuzz(
                     let id = handle_id(handle);
                     let existing = {
                         let callbacks = state.callbacks.borrow();
-                        let mut existing = None;
-                        for callback in callbacks.values() {
-                            if realm.same_guest_identity(&callback.guest_callback, handle)? {
-                                existing = Some(callback.clone());
-                                break;
+                        if let Some(callback) = callbacks.get(&id)
+                            && realm.same_guest_identity(&callback.guest_callback, handle)?
+                        {
+                            Some(callback.clone())
+                        } else {
+                            let mut existing = None;
+                            for callback in callbacks.values() {
+                                if realm.same_guest_identity(&callback.guest_callback, handle)? {
+                                    existing = Some(callback.clone());
+                                    break;
+                                }
                             }
+                            existing
                         }
-                        existing
                     };
                     let callback = match existing {
                         Some(callback) => callback,
