@@ -804,28 +804,6 @@ impl blitz_traits::net::CookieJar for BrowserCookieStore {
     }
 }
 
-/// The jar is stored as consecutive rows of at most this many bytes.
-///
-/// A worktable row has to fit one data page (about 12 KB), and a whole jar
-/// outgrows that after a few sites, so one row per jar failed every flush.
-const SNAPSHOT_SLICE: usize = 8 * 1024;
-
-fn snapshot_slices(snapshot: &str) -> Vec<&str> {
-    let mut slices = Vec::new();
-    let mut rest = snapshot;
-    while rest.len() > SNAPSHOT_SLICE {
-        let mut end = SNAPSHOT_SLICE;
-        while !rest.is_char_boundary(end) {
-            end -= 1;
-        }
-        let (slice, tail) = rest.split_at(end);
-        slices.push(slice);
-        rest = tail;
-    }
-    slices.push(rest);
-    slices
-}
-
 fn read_durable_snapshot(table: &BrowserCookieWorkTable) -> String {
     let mut joined = String::new();
     let mut id = 0;
@@ -944,61 +922,6 @@ fn load_domain_files(
     Ok(loaded)
 }
 
-async fn apply_durable_snapshot(
-    table: &BrowserCookieWorkTable,
-    snapshot: impl AsRef<str>,
-) -> Option<String> {
-    let slices = snapshot_slices(snapshot.as_ref());
-    for (id, slice) in (0u64..).zip(slices.iter()) {
-        if let Err(error) = table
-            .upsert(BrowserCookieRow {
-                id,
-                cookies: (*slice).to_owned(),
-            })
-            .await
-        {
-            return Some(error.to_string());
-        }
-    }
-    // A shorter jar leaves the previous tail behind; reading stops at the
-    // first missing id, so every row after the new end has to go.
-    let mut stale = slices.len() as u64;
-    while table.select(stale).is_some() {
-        if let Err(error) = table.delete(stale).await {
-            return Some(error.to_string());
-        }
-        stale += 1;
-    }
-    None
-}
-
-async fn record_durable_snapshot(
-    table: &BrowserCookieWorkTable,
-    snapshot: Option<Arc<String>>,
-    first_error: &mut Option<String>,
-) {
-    let Some(snapshot) = snapshot else {
-        return;
-    };
-    if cfg!(feature = "reactor-witness")
-        && std::env::var("CHUZZ_REACTOR_DEFECT").as_deref() == Ok("cookie-snapshot-drop")
-    {
-        return;
-    }
-    let error = apply_durable_snapshot(table, snapshot.as_str()).await;
-    if first_error.is_none() {
-        *first_error = error;
-    }
-    #[cfg(feature = "reactor-witness")]
-    {
-        let durable = table
-            .wait_for_ops()
-            .await
-            .map_err(|error| error.to_string());
-        reactor_receipt().fill(Arc::new(first_error.clone().map_or(durable, Err)));
-    }
-}
-
 fn insecure_secure_cookie_conflict(
     store: &RfcCookieStore,
     cookie: &StoredCookie<'_>,
@@ -1021,15 +944,6 @@ fn cookie_key(cookie: &StoredCookie<'_>) -> CookieKey {
         String::from(&cookie.domain),
         String::from(&cookie.path),
         cookie.name().to_owned(),
-    )
-}
-
-fn durable_snapshot(store: &RfcCookieStore) -> Result<String, serde_json::Error> {
-    serde_json::to_string(
-        &store
-            .iter_any()
-            .filter(|cookie| cookie.is_persistent() && !cookie.is_expired())
-            .collect::<Vec<_>>(),
     )
 }
 
