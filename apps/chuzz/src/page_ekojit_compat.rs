@@ -1512,25 +1512,26 @@ const COMPAT: &str = r#"(function (g) {
         && typeof value.cssText === 'string';
     };
     var CSSRule = function CSSRule() { throw new TypeError('Illegal constructor'); };
-    Object.keys(ruleConstants).forEach(function (name) {
-      Object.defineProperty(CSSRule, name, { value: ruleConstants[name], enumerable: true });
-      Object.defineProperty(CSSRule.prototype, name, { value: ruleConstants[name], enumerable: true });
-    });
+    for (var rcName in ruleConstants) {
+      CSSRule[rcName] = ruleConstants[rcName];
+      CSSRule.prototype[rcName] = ruleConstants[rcName];
+    }
     Object.defineProperty(CSSRule, Symbol.hasInstance, { configurable: true, value: isRule });
-    define('CSSRule', CSSRule);
-    Object.keys(ruleTypes).forEach(function (name) {
-      if (name === 'CSSRule') { return; }
-      var type = ruleTypes[name];
+    g.CSSRule = CSSRule;
+    for (let name in ruleTypes) {
+      if (name === 'CSSRule' || typeof g[name] !== 'undefined') { continue; }
+      let type = ruleTypes[name];
       var Interface = function () { throw new TypeError('Illegal constructor'); };
       Object.defineProperty(Interface, 'name', { value: name });
-      Interface.prototype = Object.create(CSSRule.prototype, { constructor: { value: Interface, configurable: true, writable: true } });
+      Interface.prototype = Object.create(CSSRule.prototype);
+      Interface.prototype.constructor = Interface;
       Object.setPrototypeOf(Interface, CSSRule);
       Object.defineProperty(Interface, Symbol.hasInstance, {
         configurable: true,
         value: function (value) { return isRule(value) && type !== 0 && value.type === type; }
       });
-      define(name, Interface);
-    });
+      g[name] = Interface;
+    }
   }
   if (typeof g.StyleSheet === 'undefined' && typeof g.CSSStyleSheet === 'function') {
     var styleSheetStub = lazyCtor('compat-cssom', 'StyleSheet');
@@ -1570,16 +1571,20 @@ const COMPAT: &str = r#"(function (g) {
       AnimationEvent: /^animation\w+$/,
       TransitionEvent: /^transition\w+$/
     };
+    var uiFamilies = {
+      UIEvent: 1, FocusEvent: 1, MouseEvent: 1, PointerEvent: 1, WheelEvent: 1,
+      DragEvent: 1, KeyboardEvent: 1, InputEvent: 1, CompositionEvent: 1, TouchEvent: 1
+    };
     var NativeEvent = g.Event;
     if (NativeEvent.prototype && typeof NativeEvent.prototype.initEvent !== 'function') {
       NativeEvent.prototype.initEvent = function (type, bubbles, cancelable) {
         return this.initEvent(type, bubbles, cancelable);
       };
     }
-    Object.keys(eventFamilies).forEach(function (name) {
-      if (typeof g[name] !== 'undefined') { return; }
-      var family = eventFamilies[name];
-      var isUiFamily = /^(?:UI|Focus|Mouse|Pointer|Wheel|Drag|Keyboard|Input|Composition|Touch)Event$/.test(name);
+    for (let name in eventFamilies) {
+      if (typeof g[name] !== 'undefined') { continue; }
+      let family = eventFamilies[name];
+      let isUiFamily = uiFamilies[name] === 1;
       var Interface = function (type, init) {
         if (arguments.length < 1) { throw new TypeError("Failed to construct '" + name + "': 1 argument required"); }
         if (isUiFamily && (init == null || typeof init.detail !== 'number')) {
@@ -1599,7 +1604,8 @@ const COMPAT: &str = r#"(function (g) {
         || (isUiFamily && name !== 'UIEvent' && g.UIEvent && g.UIEvent.prototype)
         || NativeEvent.prototype
         || Object.prototype;
-      Interface.prototype = Object.create(parentProto, { constructor: { value: Interface, configurable: true, writable: true } });
+      Interface.prototype = Object.create(parentProto);
+      Interface.prototype.constructor = Interface;
       if (name === 'UIEvent') {
         Interface.prototype.initUIEvent = function (type, bubbles, cancelable, view, detail) {
           return this.initUIEvent(type, bubbles, cancelable, view, detail);
@@ -1617,10 +1623,11 @@ const COMPAT: &str = r#"(function (g) {
         Interface.prototype.getModifierState = function (key) {
           return this.getModifierState(key);
         };
-        [['DOM_KEY_LOCATION_STANDARD', 0], ['DOM_KEY_LOCATION_LEFT', 1], ['DOM_KEY_LOCATION_RIGHT', 2], ['DOM_KEY_LOCATION_NUMPAD', 3]].forEach(function (c) {
-          Object.defineProperty(Interface, c[0], { value: c[1], enumerable: true });
-          Object.defineProperty(Interface.prototype, c[0], { value: c[1], enumerable: true });
-        });
+        var keyLocs = { DOM_KEY_LOCATION_STANDARD: 0, DOM_KEY_LOCATION_LEFT: 1, DOM_KEY_LOCATION_RIGHT: 2, DOM_KEY_LOCATION_NUMPAD: 3 };
+        for (var kl in keyLocs) {
+          Interface[kl] = keyLocs[kl];
+          Interface.prototype[kl] = keyLocs[kl];
+        }
       }
       Object.defineProperty(Interface, Symbol.hasInstance, {
         configurable: true,
@@ -1629,8 +1636,8 @@ const COMPAT: &str = r#"(function (g) {
             && typeof value.preventDefault === 'function' && family.test(value.type);
         }
       });
-      define(name, Interface);
-    });
+      g[name] = Interface;
+    }
   }
 
   if (typeof g.DOMParser === 'undefined') {
