@@ -2,8 +2,8 @@
 // Top 100 websites A vs B QA comparison harness for Chuzz.
 // Compares A (Chuzz+Ekojit) against B (Chuzz+V8 and/or native chuzz-system WKWebView).
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 
 interface RunSample {
   ok: boolean;
@@ -113,30 +113,37 @@ async function main() {
       const idx = cursor++;
       if (idx >= urls.length) return;
       const url = urls[idx];
-      const capturePath = `/tmp/chuzz-ab-${process.pid}-${idx}.png`;
-      const ekojit = await runCommand([opts.ekojitBin, "--capture", capturePath, url], { CHUZZ_PROFILE: "1", TMPDIR: "/tmp" }, opts.timeoutMs);
-      const entry: SiteResult = { url, ekojit };
-      if (useV8) {
-        entry.v8 = await runCommand([opts.v8Bin, "--capture", capturePath, url], { CHUZZ_PAGE_ENGINE: "v8", CHUZZ_PROFILE: "1", TMPDIR: "/tmp" }, opts.timeoutMs);
-        if (ekojit.ok && entry.v8.ok && ekojit.ms > 0) {
-          entry.ratioVsV8 = Number((entry.v8.ms / ekojit.ms).toFixed(2));
+      const siteTmp = mkdtempSync("/tmp/chuzz-ab-");
+      chmodSync(siteTmp, 0o700);
+      try {
+        const capturePath = join(siteTmp, `site-${idx}.png`);
+        const sandboxEnv = { CHUZZ_PROFILE: "1", TMPDIR: siteTmp, CHUZZ_CACHE_DIR: siteTmp };
+        const ekojit = await runCommand([opts.ekojitBin, "--capture", capturePath, url], sandboxEnv, opts.timeoutMs);
+        const entry: SiteResult = { url, ekojit };
+        if (useV8) {
+          entry.v8 = await runCommand([opts.v8Bin, "--capture", capturePath, url], { ...sandboxEnv, CHUZZ_PAGE_ENGINE: "v8" }, opts.timeoutMs);
+          if (ekojit.ok && entry.v8.ok && ekojit.ms > 0) {
+            entry.ratioVsV8 = Number((entry.v8.ms / ekojit.ms).toFixed(2));
+          }
+          if (ekojit.title && entry.v8.title) {
+            entry.titleMatchV8 = ekojit.title === entry.v8.title;
+          }
         }
-        if (ekojit.title && entry.v8.title) {
-          entry.titleMatchV8 = ekojit.title === entry.v8.title;
+        if (useWebkit) {
+          entry.webkit = await runCommand([opts.webkitBin, "--bench", url], {}, opts.timeoutMs);
+          if (ekojit.ok && entry.webkit.ok && ekojit.ms > 0) {
+            entry.ratioVsWebkit = Number((entry.webkit.ms / ekojit.ms).toFixed(2));
+          }
         }
+        results[idx] = entry;
+        const bStr = [
+          entry.v8 ? `v8=${entry.v8.ok ? entry.v8.ms + "ms" : "ERR"}` : "",
+          entry.webkit ? `wk=${entry.webkit.ok ? entry.webkit.ms + "ms" : "ERR"}` : "",
+        ].filter(Boolean).join(" ");
+        console.log(`[${idx + 1}/${urls.length}] ${url} | ekojit=${ekojit.ok ? ekojit.ms + "ms" : "ERR"} ${bStr}`);
+      } finally {
+        rmSync(siteTmp, { recursive: true, force: true });
       }
-      if (useWebkit) {
-        entry.webkit = await runCommand([opts.webkitBin, "--bench", url], {}, opts.timeoutMs);
-        if (ekojit.ok && entry.webkit.ok && ekojit.ms > 0) {
-          entry.ratioVsWebkit = Number((entry.webkit.ms / ekojit.ms).toFixed(2));
-        }
-      }
-      results[idx] = entry;
-      const bStr = [
-        entry.v8 ? `v8=${entry.v8.ok ? entry.v8.ms + "ms" : "ERR"}` : "",
-        entry.webkit ? `wk=${entry.webkit.ok ? entry.webkit.ms + "ms" : "ERR"}` : "",
-      ].filter(Boolean).join(" ");
-      console.log(`[${idx + 1}/${urls.length}] ${url} | ekojit=${ekojit.ok ? ekojit.ms + "ms" : "ERR"} ${bStr}`);
     }
   }
 
