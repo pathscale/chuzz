@@ -166,6 +166,7 @@ pub mod platform_hardening;
 pub mod profile;
 pub mod sandbox;
 pub mod script_fetch;
+pub mod storage_crypto;
 #[cfg(feature = "javascript")]
 pub mod script_host;
 pub(crate) mod telemetry;

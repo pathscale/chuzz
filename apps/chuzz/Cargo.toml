@@ -113,7 +113,6 @@ javascript = [
   "dep:x509-cert",
   "dep:ctap2",
   "dep:se-fido-store",
-  "dep:sha2",
   "backend-se",
 ]
 # Public ES2023+ evaluator via ps-boa-engine alongside blitz-script::native::Guest.
@@ -236,7 +235,10 @@ serde.workspace = true
 serde_json.workspace = true
 ctap2 = { workspace = true, optional = true }
 se-fido-store = { workspace = true, optional = true }
-sha2 = { workspace = true, optional = true }
+sha2.workspace = true
+chacha20poly1305 = "^0.10"
+hkdf = "^0.12"
+getrandom = "^0.2"
 rustls.workspace = true
 rustls-native-certs.workspace = true
 ps-rustcrypto.workspace = true
@@ -287,6 +289,7 @@ wgpu = { version = "^29", default-features = false, features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 backend-se = { workspace = true, optional = true }
 objc2-metal = { version = "^0.3.2", default-features = false, features = ["MTLDevice"] }
+security-framework = "^3.7"
 
 [target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))'.dependencies]
 # Device output only. This release uses CoreAudio C bindings without objc2.

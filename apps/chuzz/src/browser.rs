@@ -679,9 +679,10 @@ impl Browser {
     ) -> Result<(), crate::cookie_store::CookieStoreError> {
         let directory = directory.as_ref().to_owned();
         let cookies = Arc::new(crate::cookie_store::BrowserCookieStore::open(&directory).await?);
-        let cache = match nagoya::spawn(
-            async move { blitz_net::PrivateCache::open(directory).await },
-        )
+        let cache_cipher: Arc<dyn blitz_net::CacheCipher> = Arc::new(cookies.cipher());
+        let cache = match nagoya::spawn(async move {
+            blitz_net::PrivateCache::open_with_cipher(directory, Some(cache_cipher)).await
+        })
         .await
         {
             Some(Ok(cache)) => Some(cache),
