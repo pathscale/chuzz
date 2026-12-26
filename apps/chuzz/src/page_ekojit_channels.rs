@@ -270,7 +270,7 @@ const SOURCE: &str = r#"(function (g) {
   // A MessagePort event's origin is empty; a BroadcastChannel event carries the
   // page's origin, which a document without one reports as 'null'.
   function pageOrigin() { try { return g.location && g.location.origin || 'null'; } catch (_) { return 'null'; } }
-  function eventFor(target, data) { return { type: 'message', data: data, target: target, currentTarget: target, origin: target instanceof MessagePort ? '' : pageOrigin(), ports: [] }; }
+  function eventFor(target, data) { return { type: 'message', data: data, target: target, currentTarget: target, origin: target._isPort === true ? '' : pageOrigin(), ports: [] }; }
   function dispatch(target, event) {
     var rawList = target._listeners.message, firstError = null;
     if (rawList) {
@@ -315,7 +315,7 @@ const SOURCE: &str = r#"(function (g) {
   BroadcastChannel.prototype.close = function () { if (this._closed) return; this._closed = true; delete broadcasts[this._id]; broadcastCount--; __chuzzPlatformCall('{"op":"broadcast-close","id":' + this._id + '}'); };
   BroadcastChannel.prototype.addEventListener = function (type, callback) { if (type === 'message') add(this, type, callback); };
   BroadcastChannel.prototype.removeEventListener = function (type, callback) { if (type === 'message') remove(this, type, callback); };
-  function MessagePort(id) { this._id = id; this._closed = false; this._started = false; this._localPeer = null; this._localQueue = null; this._localScheduled = false; this.onmessage = null; this._listeners = Object.create(null); ports[id] = this; }
+  function MessagePort(id) { this._id = id; this._isPort = true; this._closed = false; this._started = false; this._localPeer = null; this._localQueue = null; this._localScheduled = false; this.onmessage = null; this._listeners = Object.create(null); ports[id] = this; }
   function cloneLocal(value) {
     if (value === null || value === undefined) return value;
     var t = typeof value;
@@ -327,10 +327,18 @@ const SOURCE: &str = r#"(function (g) {
     port._localScheduled = true;
     g.setTimeout(function () {
       port._localScheduled = false;
-      if (!port._started || port._closed || !port._localQueue || !port._localQueue.length) return;
-      var count = port._localQueue.length;
-      for (var i = 0; i < count && port._started && !port._closed && port._localQueue && port._localQueue.length; i++) {
-        dispatch(port, eventFor(port, port._localQueue.shift()));
+      var q = port._localQueue;
+      if (!port._started || port._closed || !q || !q.length) return;
+      var count = q.length;
+      if (count === 1) {
+        var item = q[0];
+        q.length = 0;
+        dispatch(port, eventFor(port, item));
+        return;
+      }
+      var batch = q.splice(0, count);
+      for (var i = 0; i < count && port._started && !port._closed; i++) {
+        dispatch(port, eventFor(port, batch[i]));
       }
     }, 0);
   }
