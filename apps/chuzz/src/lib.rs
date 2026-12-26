@@ -56,7 +56,7 @@ pub fn tune_allocator() {
         .iter()
         .position(|name| *name == "purge_delay")
     {
-        rusty_alloc::options::set_default(purge_delay, 10);
+        rusty_alloc::options::set_default(purge_delay, 0);
     }
 }
 
