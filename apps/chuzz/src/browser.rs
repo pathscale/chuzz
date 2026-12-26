@@ -97,6 +97,7 @@ struct MountedPage {
     document_id: u64,
     #[cfg_attr(not(unix), allow(dead_code))]
     script: bool,
+    page_signal: blitz_traits::net::AbortSignal,
 }
 
 const DOCUMENT_RECOVERY_FAILURE_LIMIT: u32 = 3;
@@ -120,6 +121,8 @@ struct TabState {
     consecutive_document_failures: u32,
     generation: u64,
     life: TabLife,
+    fetch_task: Option<nagoya::JoinHandle<()>>,
+    stop_pending_scripts: bool,
 }
 
 impl TabState {
@@ -500,6 +503,8 @@ impl Browser {
                     consecutive_document_failures: 0,
                     generation: 0,
                     life: TabLife::default(),
+                    fetch_task: None,
+                    stop_pending_scripts: false,
                 }],
                 records: {
                     let mut records = TabRegistry::default();
@@ -815,6 +820,10 @@ impl Browser {
             }
             tab.life.cancel_deadline();
             tab.life.cancel_restore();
+            tab.stop_pending_scripts = false;
+            if let Some(task) = tab.fetch_task.take() {
+                task.cancel();
+            }
             if let Some(signal) = tab.life.load_signal.take() {
                 blitz_traits::net::AbortController { signal }.abort();
             }
@@ -892,11 +901,22 @@ impl Browser {
         }
 
         let browser = self.clone();
-        nagoya::spawn(async move {
+        let task = nagoya::spawn(async move {
             let bundle = fetch_page(&browser, tab_id, generation, request, revalidate).await;
             browser.0.completed.lock().unwrap().push_back(bundle);
             browser.wake_document();
         });
+        if let Some(tab) = self
+            .0
+            .state
+            .lock()
+            .unwrap()
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == tab_id && tab.generation == generation)
+        {
+            tab.fetch_task = Some(task);
+        }
     }
 
     fn navigate_request(&self, tab_id: u64, request: Request) -> bool {
@@ -998,6 +1018,32 @@ impl Browser {
             .swap(false, std::sync::atomic::Ordering::AcqRel)
         {
             ui.inner_mut().select_all_focused_text_input();
+        }
+        let stopped_mounts: Vec<u64> = {
+            let mut state = self.0.state.lock().unwrap();
+            state
+                .tabs
+                .iter_mut()
+                .filter_map(|tab| {
+                    if std::mem::take(&mut tab.stop_pending_scripts) {
+                        tab.mounted.as_ref().map(|m| m.mount_node_id)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        for mount in stopped_mounts {
+            let mut owner = ui.inner_mut();
+            if let Some(page) = owner
+                .subdoc_mut(NodeId::from_u64(mount))
+                .and_then(|page| {
+                    (page as &mut dyn std::any::Any)
+                        .downcast_mut::<crate::page_document::PageDocument>()
+                })
+            {
+                page.cancel_pending_scripts();
+            }
         }
         pending.extend(self.0.completed.lock().unwrap().drain(..));
         // Prioritize the active tab so background tab loads never delay it.
@@ -1174,28 +1220,7 @@ impl Browser {
                             // document is mounted so HTML paints immediately
                             // and scrolling/tab switching are not blocked by
                             // external script fetches or compilation.
-                            if cfg!(feature = "v8") {
-                                let started = std::time::Instant::now();
-                                let execution = page.execute_scripts();
-                                let ms = started.elapsed().as_secs_f64() * 1000.;
-                                if let Some(tab) =
-                                    self.0.state.lock().unwrap().tabs.iter_mut().find(|tab| {
-                                        tab.id == bundle.tab_id
-                                            && tab.generation == bundle.generation
-                                    })
-                                {
-                                    tab.script_ms = Some(ms);
-                                    tab.script_error = execution
-                                        .as_ref()
-                                        .err()
-                                        .map(|e| e.chars().take(200).collect());
-                                }
-                                if let Err(error) = execution {
-                                    eprintln!("page script error in {}: {error}", bundle.resolved_url);
-                                }
-                            } else {
-                                page.defer_execute_scripts();
-                            }
+                            page.defer_execute_scripts();
                             let title = page
                                 .inner()
                                 .find_title_node()
@@ -1279,6 +1304,7 @@ impl Browser {
                     .map(NodeId::as_u64),
                 document_id: page.id() as u64,
                 script: script_document,
+                page_signal: page_signal.clone(),
             };
             let still_current = {
                 let state = self.0.state.lock().unwrap();
@@ -1938,6 +1964,8 @@ fn open_tab_record(
             consecutive_document_failures: 0,
             generation: 0,
             life: TabLife::default(),
+            fetch_task: None,
+            stop_pending_scripts: false,
         });
         if select {
             state.active = id;
@@ -2124,20 +2152,35 @@ pub fn stop(browser: Arc<Browser>, id: u64) {
             .iter_mut()
             .find(|tab| tab.id == id)
             .is_some_and(|tab| {
-                let was_loading = tab.loading || tab.pending_navigation.is_some();
-                if !was_loading {
-                    return false;
-                }
+                let was_loading = tab.loading
+                    || tab.pending_navigation.is_some()
+                    || tab.fetch_task.is_some();
                 tab.generation = tab
                     .generation
                     .checked_add(1)
                     .expect("document generation exhausted");
+                tab.life.cancel_deadline();
+                tab.life.cancel_restore();
+                if let Some(task) = tab.fetch_task.take() {
+                    task.cancel();
+                }
+                if let Some(signal) = tab.life.load_signal.take() {
+                    blitz_traits::net::AbortController { signal }.abort();
+                }
+                if let Some(mounted) = tab.mounted.as_ref() {
+                    blitz_traits::net::AbortController {
+                        signal: mounted.page_signal.clone(),
+                    }
+                    .abort();
+                    tab.stop_pending_scripts = true;
+                }
                 tab.pending_navigation = None;
                 tab.loading = false;
-                true
+                was_loading || tab.stop_pending_scripts
             })
     };
     if changed {
+        browser.wake_document();
         browser.emit_state();
     }
 }
@@ -2475,6 +2518,8 @@ mod tests {
             consecutive_document_failures: 0,
             generation: 0,
             life: TabLife::default(),
+            fetch_task: None,
+            stop_pending_scripts: false,
         };
         assert_eq!(tab.snapshot().status, "loading");
         tab.loading = false;

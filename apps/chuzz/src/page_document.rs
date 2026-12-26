@@ -149,6 +149,11 @@ pub trait PageRuntimeDriver:
             .map_err(format_host_error)
     }
 
+    /// Whether all speculatively preloaded scripts have finished downloading.
+    fn preloads_ready(&self) -> bool {
+        true
+    }
+
     /// Allow the backend to perform its normal poll, including host callbacks.
     fn poll_runtime(&mut self, context: Option<Context>) -> Result<bool, String>;
 
@@ -435,6 +440,11 @@ impl PageDocument {
         self.pending_execute_scripts = true;
     }
 
+    #[cfg(feature = "gui")]
+    pub fn cancel_pending_scripts(&mut self) {
+        self.pending_execute_scripts = false;
+    }
+
     pub fn eval(&mut self, source: &str) -> Result<(), String> {
         self.driver.eval(source)
     }
@@ -523,10 +533,16 @@ impl Document for PageDocument {
 
     fn poll(&mut self, context: Option<Context>) -> bool {
         let mut started_scripts = false;
-        if std::mem::take(&mut self.pending_execute_scripts) {
+        if self.pending_execute_scripts {
+            if !self.driver.preloads_ready() {
+                return false;
+            }
+            self.pending_execute_scripts = false;
             started_scripts = true;
             if let Err(error) = self.execute_scripts() {
-                eprintln!("page script error: {error}");
+                if std::env::var_os("CHUZZ_STDERR_LOGS").is_some() {
+                    eprintln!("page script error: {error}");
+                }
             }
         }
         let _profile = crate::profile::scope(crate::profile::Kind::Frame, "rust.page.poll");

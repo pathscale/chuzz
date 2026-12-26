@@ -325,12 +325,14 @@ const SOURCE: &str = r#"(function (g) {
   function scheduleLocalPort(port) {
     if (port._localScheduled || !port._started || port._closed || !port._localQueue || !port._localQueue.length) return;
     port._localScheduled = true;
-    Promise.resolve().then(function () {
+    g.setTimeout(function () {
       port._localScheduled = false;
-      while (port._started && !port._closed && port._localQueue && port._localQueue.length) {
+      if (!port._started || port._closed || !port._localQueue || !port._localQueue.length) return;
+      var count = port._localQueue.length;
+      for (var i = 0; i < count && port._started && !port._closed && port._localQueue && port._localQueue.length; i++) {
         dispatch(port, eventFor(port, port._localQueue.shift()));
       }
-    });
+    }, 0);
   }
   function flushLocalToNative(target, sender) {
     var q = target._localQueue;
