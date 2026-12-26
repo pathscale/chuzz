@@ -315,7 +315,42 @@ const SOURCE: &str = r#"(function (g) {
   BroadcastChannel.prototype.close = function () { if (this._closed) return; this._closed = true; delete broadcasts[this._id]; broadcastCount--; __chuzzPlatformCall('{"op":"broadcast-close","id":' + this._id + '}'); };
   BroadcastChannel.prototype.addEventListener = function (type, callback) { if (type === 'message') add(this, type, callback); };
   BroadcastChannel.prototype.removeEventListener = function (type, callback) { if (type === 'message') remove(this, type, callback); };
-  function MessagePort(id) { this._id = id; this._closed = false; this._started = false; this.onmessage = null; this._listeners = Object.create(null); ports[id] = this; }
+  function MessagePort(id) { this._id = id; this._closed = false; this._started = false; this._localPeer = null; this._localQueue = null; this._localScheduled = false; this.onmessage = null; this._listeners = Object.create(null); ports[id] = this; }
+  function cloneLocal(value) {
+    if (value === null || value === undefined) return value;
+    var t = typeof value;
+    if (t === 'boolean' || t === 'number' || t === 'string' || t === 'bigint') return value;
+    return decode(encode(value));
+  }
+  function scheduleLocalPort(port) {
+    if (port._localScheduled || !port._started || port._closed || !port._localQueue || !port._localQueue.length) return;
+    port._localScheduled = true;
+    Promise.resolve().then(function () {
+      port._localScheduled = false;
+      while (port._started && !port._closed && port._localQueue && port._localQueue.length) {
+        dispatch(port, eventFor(port, port._localQueue.shift()));
+      }
+    });
+  }
+  function flushLocalToNative(target, sender) {
+    var q = target._localQueue;
+    target._localQueue = null;
+    if (!q || !q.length || !sender || sender._closed) return;
+    for (var i = 0; i < q.length; i++) {
+      __chuzzPlatformCall('{"op":"port-post","id":' + sender._id + ',"wire":' + JSON.stringify(encode(q[i])) + '}');
+    }
+  }
+  function severLocalPort(port) {
+    var peer = port._localPeer;
+    if (peer) {
+      port._localPeer = null;
+      peer._localPeer = null;
+      flushLocalToNative(port, peer);
+      flushLocalToNative(peer, port);
+    }
+    port._localQueue = null;
+  }
+  MessagePort.prototype._severLocal = function () { severLocalPort(this); };
   Object.defineProperty(MessagePort.prototype, 'onmessage', {
     get: function () { return this._onmessage || null; },
     set: function (callback) { this._onmessage = callback; if (typeof callback === 'function') this.start(); }
@@ -337,7 +372,17 @@ const SOURCE: &str = r#"(function (g) {
         moved.push(port);
       }
     }
-    if (!moved.length) { __chuzzPlatformCall('{"op":"port-post","id":' + this._id + ',"wire":' + JSON.stringify(encode(message)) + '}'); return; }
+    if (!moved.length) {
+      var peer = this._localPeer;
+      if (peer && !peer._closed) {
+        peer._localQueue.push(cloneLocal(message));
+        scheduleLocalPort(peer);
+        return;
+      }
+      __chuzzPlatformCall('{"op":"port-post","id":' + this._id + ',"wire":' + JSON.stringify(encode(message)) + '}');
+      return;
+    }
+    for (var s = 0; s < moved.length; s++) severLocalPort(moved[s]);
     var ids = [];
     for (var m = 0; m < moved.length; m++) ids.push(moved[m]._id);
     var envelope = {}; envelope[PortEnvelope] = ids; envelope.data = message;
@@ -364,11 +409,11 @@ const SOURCE: &str = r#"(function (g) {
     }
     return event;
   }
-  MessagePort.prototype.start = function () { if (this._closed) fail('InvalidStateError', 'MessagePort is closed'); if (!this._started) { this._started = true; startedPortCount++; } __chuzzPlatformCall('{"op":"port-start","id":' + this._id + '}'); };
-  MessagePort.prototype.close = function () { if (this._closed) return; this._closed = true; if (this._started) { this._started = false; startedPortCount--; } delete ports[this._id]; __chuzzPlatformCall('{"op":"port-close","id":' + this._id + '}'); };
+  MessagePort.prototype.start = function () { if (this._closed) fail('InvalidStateError', 'MessagePort is closed'); if (!this._started) { this._started = true; startedPortCount++; } scheduleLocalPort(this); __chuzzPlatformCall('{"op":"port-start","id":' + this._id + '}'); };
+  MessagePort.prototype.close = function () { if (this._closed) return; severLocalPort(this); this._closed = true; if (this._started) { this._started = false; startedPortCount--; } delete ports[this._id]; __chuzzPlatformCall('{"op":"port-close","id":' + this._id + '}'); };
   MessagePort.prototype.addEventListener = function (type, callback) { if (type === 'message') add(this, type, callback); };
   MessagePort.prototype.removeEventListener = function (type, callback) { if (type === 'message') remove(this, type, callback); };
-  function MessageChannel() { if (!new.target) fail('TypeError', "Failed to construct 'MessageChannel': use new"); var id = Number(call({ op: 'port-pair' })); this.port1 = new MessagePort(id); this.port2 = new MessagePort(id + 1); }
+  function MessageChannel() { if (!new.target) fail('TypeError', "Failed to construct 'MessageChannel': use new"); var id = Number(call({ op: 'port-pair' })); this.port1 = new MessagePort(id); this.port2 = new MessagePort(id + 1); this.port1._localPeer = this.port2; this.port2._localPeer = this.port1; this.port1._localQueue = []; this.port2._localQueue = []; }
   g.BroadcastChannel = BroadcastChannel; g.MessagePort = MessagePort; g.MessageChannel = MessageChannel;
   if (!g.navigator) g.navigator = {};
   if (!g.navigator.locks) g.navigator.locks = {};
@@ -421,6 +466,7 @@ const SOURCE: &str = r#"(function (g) {
         moved.push(port);
       }
     }
+    for (var s = 0; s < moved.length; s++) severLocalPort(moved[s]);
     var wire = encode(message);
     var movedIds = [];
     for (var m = 0; m < moved.length; m++) movedIds.push(moved[m]._id);
