@@ -1517,9 +1517,10 @@ async fn fetch_page(
     }
     let requested_url = request.url.to_string();
 
-    let (resolved_url, bytes) = match net.fetch_document_async(request).await {
-        Ok(response) => response,
-        Err(error) => {
+    let (resolved_url, bytes, wire_encoding) =
+        match net.fetch_document_with_encoding_async(request).await {
+            Ok(response) => response,
+            Err(error) => {
             browser.note(
                 "error",
                 "net",
@@ -1556,6 +1557,13 @@ async fn fetch_page(
         "net",
         format!("loaded {resolved_url}, {} bytes", bytes.len()),
     );
+    if let Some(enc) = wire_encoding.as_deref() {
+        browser.note(
+            "warn",
+            "net",
+            format!("compression fallback ({enc}) for {resolved_url}"),
+        );
+    }
     let html = if bytes.is_empty() {
         // A 200 with nothing in it is not a failed load and not a good one.
         // The reader gets a page explaining that, and a tab that says so.
