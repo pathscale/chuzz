@@ -375,6 +375,10 @@ fn install() -> Result<Arc<Directories>, String> {
         shell,
         metal_caches,
     });
+    // Load/create the Keychain-backed storage cipher before Seatbelt blocks
+    // Keychain IPC, so persistent cookies and encrypted HTTP cache survive
+    // restarts without granting Keychain access to the sandboxed browser.
+    crate::storage_crypto::StorageCipher::preload_for_profile(&directories.profile.join("cookies"));
     #[cfg(target_os = "macos")]
     macos::apply(&directories)?;
     Ok(directories)
