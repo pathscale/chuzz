@@ -369,10 +369,12 @@ fn install_native_canvas_handles(document: &mut EkojitDocument) -> Result<(), St
       };
     }
     var canvasPrototype = g.HTMLCanvasElement && g.HTMLCanvasElement.prototype;
-    // The prototype's lazy getContext only attaches and forwards here, so it is never the
-    // native answer: taking it would recurse.
-    var ownGetContext = typeof canvas.getContext === 'function' && !canvas.getContext.__chuzzCanvasLazy
-      ? canvas.getContext : null;
+    // The prototype's lazy getContext (or any wrapper around it) only attaches
+    // and forwards here, so only an own data property on the canvas is a native
+    // getContext: inheriting from HTMLCanvasElement.prototype would recurse.
+    var ownGetContextDesc = Object.getOwnPropertyDescriptor(canvas, 'getContext');
+    var ownGetContext = ownGetContextDesc && typeof ownGetContextDesc.value === 'function' && !ownGetContextDesc.value.__chuzzCanvasLazy
+      ? ownGetContextDesc.value : null;
     var nativeGetContext = canvas.__chuzzCanvasNativeGetContext ||
       (canvasPrototype && canvasPrototype.__chuzzNativeGetContext) || ownGetContext;
     function trackWebGpuContext(context) {
