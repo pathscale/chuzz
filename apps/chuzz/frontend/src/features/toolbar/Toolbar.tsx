@@ -85,6 +85,7 @@ export function Toolbar(props: { onOpenSettings: () => void }): JSX.Element {
           setTyped((event.target as HTMLInputElement).value);
         }}
       />
+      <MemoryBadge />
       <Button
         id="chuzz-settings"
         class="chrome-icon-btn"
@@ -193,5 +194,44 @@ function StopIcon(): JSX.Element {
       <path d="M18 6L6 18" />
       <path d="M6 6l12 12" />
     </svg>
+  );
+}
+
+function formatMem(bytes?: number): string {
+  const b = bytes ?? 0;
+  if (b >= 1024 * 1024) {
+    const mb = b / (1024 * 1024);
+    return mb >= 100 ? `${mb.toFixed(0)}M` : `${mb.toFixed(1)}M`;
+  }
+  if (b >= 1024) {
+    return `${Math.round(b / 1024)}K`;
+  }
+  return `${b}B`;
+}
+
+function MemoryBadge(): JSX.Element {
+  const browser = useBrowser();
+  return (
+    <div
+      id="chuzz-memory-badge"
+      title="Memory breakdown: JS Data | Execution Code | Presentation Layer"
+      style={{
+        display: "flex",
+        "align-items": "center",
+        gap: "6px",
+        padding: "2px 8px",
+        "font-size": "11px",
+        "font-variant-numeric": "tabular-nums",
+        "white-space": "nowrap",
+        opacity: "0.78",
+        "user-select": "none",
+      }}
+    >
+      <span>Data {formatMem(browser.state.status.memoryDataBytes)}</span>
+      <span style={{ opacity: "0.45" }}>|</span>
+      <span>Exec {formatMem(browser.state.status.memoryExecBytes)}</span>
+      <span style={{ opacity: "0.45" }}>|</span>
+      <span>Pres {formatMem(browser.state.status.memoryPresBytes)}</span>
+    </div>
   );
 }

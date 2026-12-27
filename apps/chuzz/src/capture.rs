@@ -110,6 +110,26 @@ pub async fn capture(
             cookies,
         ),
     );
+    let trace_mem = std::env::var_os("CHUZZ_TRACE_MEM").is_some();
+    #[cfg(target_os = "macos")]
+    let fp_mb = || -> f64 {
+        let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            libc::proc_pid_rusage(
+                libc::getpid(),
+                libc::RUSAGE_INFO_V4,
+                (&mut info as *mut libc::rusage_info_v4).cast(),
+            ) == 0
+        };
+        if ok {
+            info.ri_phys_footprint as f64 / (1024.0 * 1024.0)
+        } else {
+            0.0
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let fp_mb = || -> f64 { 0.0 };
+    let fp_before_load = if trace_mem { fp_mb() } else { 0.0 };
     // No prelude: a capture loads one page and has nothing to carry into it.
     let mut document = crate::document_loader::load_for_capture(
         request,
@@ -118,6 +138,7 @@ pub async fn capture(
         None,
     )
     .await?;
+    let fp_after_load = if trace_mem { fp_mb() } else { 0.0 };
 
     // Images are fetched asynchronously and applied through the document's
     // message channel, which only drains inside `resolve`. Resolving once
@@ -138,20 +159,38 @@ pub async fn capture(
         nagoya::sleep(std::time::Duration::from_millis(10)).await;
     }
 
+    let fp_after_resolve = if trace_mem { fp_mb() } else { 0.0 };
     let scale = capture_scale();
     // Physical pixels, the way a window sizes its surface.
     let device_width = (width as f32 * scale).round() as u32;
     let device_height = (height as f32 * scale).round() as u32;
     let tree = tree_dump_path();
-    let buffer = document.with_document(|document| {
-        paint(
+    let (buffer, pres_stats) = document.with_document(|document| {
+        let buf = paint(
             document,
             scale,
             device_width,
             device_height,
             tree.as_deref(),
-        )
+        );
+        let stats = document.presentation_memory_stats();
+        (buf, stats)
     });
+    if trace_mem {
+        let fp_after_paint = fp_mb();
+        eprintln!(
+            "[chuzz-mem] before_load={:.1}MB -> after_load={:.1}MB -> after_resolve={:.1}MB -> after_paint={:.1}MB | nodes={} ({:.1}MB) images={} ({:.1}MB) stylesheets={}",
+            fp_before_load,
+            fp_after_load,
+            fp_after_resolve,
+            fp_after_paint,
+            pres_stats.nodes_count,
+            pres_stats.nodes_bytes as f64 / (1024.0 * 1024.0),
+            pres_stats.images_count,
+            pres_stats.images_bytes as f64 / (1024.0 * 1024.0),
+            pres_stats.stylesheets_count,
+        );
+    }
 
     let result = write_png(&buffer, device_width, device_height, output);
     net_provider.cookie_store().flush().await?;
