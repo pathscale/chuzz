@@ -1112,7 +1112,7 @@ impl Browser {
                 let owner = ui.inner();
                 owner
                     .subdoc(NodeId::from_u64(mount))
-                    .map(|page| page.inner().url().as_str().to_owned())
+                    .map(|page| page.inner().url().clone())
             };
             if let Some(live_url) = live_url {
                 let mut state = self.0.state.lock().unwrap();
