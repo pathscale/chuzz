@@ -1408,6 +1408,12 @@ impl Browser {
                 if bundle.navigation_loaded {
                     if let Some(url) = resolved_url {
                         if let Some(mut request) = tab.pending_navigation.take() {
+                            if request.url != url
+                                && !matches!(request.method.as_str(), "GET" | "HEAD")
+                            {
+                                request.method = blitz_traits::net::Method::GET;
+                                request.body = blitz_traits::net::Body::Empty;
+                            }
                             request.url = url;
                             tab.history.truncate(tab.current + 1);
                             tab.history.push(request);
@@ -1417,6 +1423,12 @@ impl Browser {
                                 tab.current -= 1;
                             }
                         } else {
+                            if tab.history[tab.current].url != url
+                                && !matches!(tab.history[tab.current].method.as_str(), "GET" | "HEAD")
+                            {
+                                tab.history[tab.current].method = blitz_traits::net::Method::GET;
+                                tab.history[tab.current].body = blitz_traits::net::Body::Empty;
+                            }
                             tab.history[tab.current].url = url;
                         }
                     } else {
@@ -2166,6 +2178,8 @@ pub fn go_back(browser: Arc<Browser>, id: u64) {
                 } else {
                     tab.current -= 1;
                     tab.title.clear();
+                    tab.life.phase = TabPhase::Active;
+                    tab.life.reason = "";
                     true
                 }
             })
@@ -2189,6 +2203,8 @@ pub fn go_forward(browser: Arc<Browser>, id: u64) {
                 } else {
                     tab.current += 1;
                     tab.title.clear();
+                    tab.life.phase = TabPhase::Active;
+                    tab.life.reason = "";
                     true
                 }
             })
