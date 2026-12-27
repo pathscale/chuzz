@@ -5,7 +5,8 @@
 //! persistent profiles. Disposable temp directories (`/tmp/`, `/var/folders/`)
 //! and environments where Keychain access fails use a fresh CSPRNG ephemeral key.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -25,6 +26,8 @@ const KEY_LEN: usize = 32;
 #[cfg(target_os = "macos")]
 const KEYCHAIN_SERVICE: &str = "ai.chuzz.browser.storage-key";
 
+static PRELOADED_CIPHER: OnceLock<(PathBuf, StorageCipher)> = OnceLock::new();
+
 /// Subkey-derived AEAD cipher suite for profile storage at rest.
 #[derive(Clone)]
 pub struct StorageCipher {
@@ -35,12 +38,36 @@ pub struct StorageCipher {
 }
 
 impl StorageCipher {
+    /// Preloads the Keychain-backed cipher for `profile_dir` before the process
+    /// sandbox locks down Keychain access. Disposable directories are skipped.
+    pub fn preload_for_profile(profile_dir: &Path) {
+        if is_disposable_dir(profile_dir) {
+            return;
+        }
+        let _ = PRELOADED_CIPHER.get_or_init(|| {
+            (
+                profile_dir.to_path_buf(),
+                Self::for_profile_uncached(profile_dir),
+            )
+        });
+    }
+
     /// Initializes a cipher for `profile_dir`.
     ///
-    /// Persistent profiles load or create a 32-byte master key in macOS
-    /// Keychain. Disposable temp directories (`/tmp/`, `/var/folders/`) and
-    /// any Keychain failure fall back to a fresh CSPRNG ephemeral key.
+    /// Persistent profiles reuse the preloaded Keychain-backed cipher (or load
+    /// / create a 32-byte master key in macOS Keychain). Disposable temp
+    /// directories (`/tmp/`, `/var/folders/`) and any Keychain failure fall
+    /// back to a fresh CSPRNG ephemeral key.
     pub fn for_profile(profile_dir: &Path) -> Self {
+        if let Some((preloaded_dir, cipher)) = PRELOADED_CIPHER.get()
+            && preloaded_dir == profile_dir
+        {
+            return cipher.clone();
+        }
+        Self::for_profile_uncached(profile_dir)
+    }
+
+    fn for_profile_uncached(profile_dir: &Path) -> Self {
         let master = if is_disposable_dir(profile_dir) {
             random_key()
         } else {
