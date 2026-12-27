@@ -61,7 +61,7 @@ reactor-witness = []
 # wgpu, so macOS gets Metal and Linux/Windows keep Vulkan and D3D12 later.
 default = [
   "gui",
-  "vello",
+  "tile-wgsl",
   "scrollbars",
   "javascript",
   "capture",
@@ -172,8 +172,8 @@ capture = [
 # with both keeps the system catalogue.
 headless-fonts = ["dep:headless-fonts", "dep:parley"]
 avif = ["image/avif"]
-vello = ["izumo?/runtime"]
-tile-wgsl = ["izumo?/runtime", "izumo?/tile-wgsl-renderer"]
+vello = ["izumo?/vello-renderer"]
+tile-wgsl = ["izumo?/tile-wgsl-renderer"]
 # `incremental` was a feature flag upstream; PR #599 made it a runtime setting on
 # DocumentConfig, so the forwarding feature no longer has anything to forward to.
 scrollbars = ["blitz-dom/scrollbars"]
