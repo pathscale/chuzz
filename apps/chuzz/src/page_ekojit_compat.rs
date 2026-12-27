@@ -2626,6 +2626,11 @@ const CRYPTO: &str = r#"(function (g) {
       }
     }
   }
+  if (typeof g.Storage === 'undefined') {
+    g.Storage = function Storage() {
+      throw new TypeError("Illegal constructor");
+    };
+  }
   if (typeof g.sessionStorage !== 'undefined' &&
       typeof g.sessionStorage.markSensitive === 'undefined' &&
       typeof __chuzzSessionMarkSensitive === 'function') {
