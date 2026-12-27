@@ -1570,6 +1570,7 @@ const COMPAT: &str = r#"(function (g) {
       for (var i = 0; i < stubs.length; i++) {
         var entry = stubs[i];
         if (entry[0][entry[1]] === entry[2]) {
+          entry[0][entry[1]] = undefined;
           try { delete entry[0][entry[1]]; } catch (_) {}
         }
       }
@@ -2459,8 +2460,21 @@ const SCHEDULING: &str = r#"(function (g) {
       }
       return cachedListing.slice();
     }
+    var originMs = Math.round(__chuzzTimeOrigin());
+    var timingObj = {
+      navigationStart: originMs, unloadEventStart: 0, unloadEventEnd: 0,
+      redirectStart: 0, redirectEnd: 0, fetchStart: originMs,
+      domainLookupStart: originMs, domainLookupEnd: originMs,
+      connectStart: originMs, connectEnd: originMs, secureConnectionStart: originMs,
+      requestStart: originMs, responseStart: originMs, responseEnd: originMs,
+      domLoading: originMs, domInteractive: originMs,
+      domContentLoadedEventStart: originMs, domContentLoadedEventEnd: originMs,
+      domComplete: originMs, loadEventStart: originMs, loadEventEnd: originMs
+    };
     g.performance = {
       timeOrigin: __chuzzTimeOrigin(), now: __chuzzMonotonicNow,
+      timing: timingObj,
+      navigation: { type: 0, redirectCount: 0 },
       mark: function (name, options) { return add({ name: String(name), entryType: 'mark', startTime: options && options.startTime !== undefined ? Number(options.startTime) : __chuzzMonotonicNow(), duration: 0, detail: options && options.detail !== undefined ? options.detail : null }); },
       measure: function (name, start, end) {
         var detail = null;
