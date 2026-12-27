@@ -267,6 +267,8 @@ fn is_disposable_dir(path: &Path) -> bool {
 #[cfg(target_os = "macos")]
 fn load_or_create_keychain_key(profile_dir: &Path) -> Option<Zeroizing<[u8; KEY_LEN]>> {
     use security_framework::passwords::{get_generic_password, set_generic_password};
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
 
     let mut hasher = Sha256::new();
     hasher.update(profile_dir.to_string_lossy().as_bytes());
@@ -277,16 +279,62 @@ fn load_or_create_keychain_key(profile_dir: &Path) -> Option<Zeroizing<[u8; KEY_
         let _ = write!(&mut account, "{byte:02x}");
     }
 
-    if let Ok(existing) = get_generic_password(KEYCHAIN_SERVICE, &account)
-        && existing.len() == KEY_LEN
-    {
-        let mut key = Zeroizing::new([0u8; KEY_LEN]);
-        key.copy_from_slice(&existing);
-        return Some(key);
+    if let Ok(existing) = get_generic_password(KEYCHAIN_SERVICE, &account) {
+        if existing.len() == KEY_LEN {
+            let mut key = Zeroizing::new([0u8; KEY_LEN]);
+            key.copy_from_slice(&existing);
+            return Some(key);
+        }
+        if existing.len() == KEY_LEN * 2
+            && let Ok(text) = std::str::from_utf8(&existing)
+        {
+            let mut key = Zeroizing::new([0u8; KEY_LEN]);
+            let mut valid = true;
+            for (i, slot) in key.iter_mut().enumerate() {
+                match u8::from_str_radix(&text[i * 2..i * 2 + 2], 16) {
+                    Ok(byte) => *slot = byte,
+                    Err(_) => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if valid {
+                return Some(key);
+            }
+        }
     }
 
     let key = random_key();
-    set_generic_password(KEYCHAIN_SERVICE, &account, &*key).ok()?;
+    let mut hex_key = Zeroizing::new(String::with_capacity(KEY_LEN * 2));
+    for byte in key.iter() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut *hex_key, "{byte:02x}");
+    }
+    // Use `security -i` (commands via stdin, never argv) with `-A` so ad-hoc
+    // signed rebuilds and `chuzz-gui` / `chuzz-headless` share the Keychain
+    // item without repeated macOS Keychain ACL prompts.
+    let stored_permissive = Command::new("/usr/bin/security")
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+        .and_then(|mut child| {
+            let mut stdin = child.stdin.take()?;
+            let line = Zeroizing::new(format!(
+                "add-generic-password -U -A -s {KEYCHAIN_SERVICE} -a {account} -w {}\n",
+                &*hex_key
+            ));
+            stdin.write_all(line.as_bytes()).ok()?;
+            drop(stdin);
+            child.wait().ok().filter(|s| s.success())
+        })
+        .is_some();
+    if !stored_permissive {
+        set_generic_password(KEYCHAIN_SERVICE, &account, &*key).ok()?;
+    }
     Some(key)
 }
 
