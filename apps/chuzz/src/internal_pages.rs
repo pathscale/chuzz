@@ -95,10 +95,16 @@ pub(crate) fn uncompressed_rejected_html(
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;");
+    let display_url = url
+        .as_str()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
     let origin = url.origin().ascii_serialization();
     let retry_href = format!("chuzz-uncompressed-allow:{origin}");
     let details = format!(
-        r#"<p>Requested host: <strong>{host}</strong></p><p>The site served an uncompressed document ({bytes_len} bytes) without HTTP compression.</p><p><a href="{retry_href}">Retry unoptimized</a></p>"#
+        r#"<p>Requested host: <strong>{host}</strong></p><p>URL: <code>{display_url}</code></p><p>The site served an uncompressed document ({bytes_len} bytes) without HTTP compression.</p><p><a href="{retry_href}">Retry unoptimized</a></p>"#
     );
     load_error_html("Uncompressed document", &details)
 }
