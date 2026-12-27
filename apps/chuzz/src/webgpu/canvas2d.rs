@@ -786,11 +786,11 @@ impl Canvas {
                     None,
                 );
                 for clip in &clips {
-                    painter.render_ctx.set_fill_rule(clip.rule);
+                    painter.set_fill_rule(clip.rule);
                     painter.push_clip_layer(offset, clip.path.as_ref());
                 }
                 if let Some(clip) = &extra_clip {
-                    painter.render_ctx.set_fill_rule(Fill::NonZero);
+                    painter.set_fill_rule(Fill::NonZero);
                     painter.push_clip_layer(offset, clip);
                 }
                 if stroke {
@@ -920,7 +920,7 @@ impl Canvas {
             .with_image_cache(Arc::clone(&self.image_cache));
         let offset = Affine::translate((-(f64::from(x0)), -(f64::from(y0))));
         if let Some(clip) = extra_clip {
-            painter.render_ctx.set_fill_rule(Fill::NonZero);
+            painter.set_fill_rule(Fill::NonZero);
             painter.push_clip_layer(offset, clip);
         }
         let shape = transform.inverse() * path.clone();
@@ -1003,7 +1003,7 @@ impl Canvas {
                 let bounds = Rect::new(0.0, 0.0, canvas_width, canvas_height);
                 painter.push_layer(blend, alpha, offset, &bounds, None, None);
                 for clip in &clips {
-                    painter.render_ctx.set_fill_rule(clip.rule);
+                    painter.set_fill_rule(clip.rule);
                     painter.push_clip_layer(offset, clip.path.as_ref());
                 }
                 painter.fill(
