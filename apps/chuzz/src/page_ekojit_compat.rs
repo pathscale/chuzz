@@ -1074,6 +1074,219 @@ const LAZY_COMPAT: &[(&str, &str)] = &[
 })(globalThis);"#,
     ),
     (
+        "compat-streams",
+        r#"(function (g) {
+  'use strict';
+  if (typeof g.ReadableStream === 'undefined') {
+    function ReadableStream(underlyingSource) {
+      var source = underlyingSource || {};
+      var queue = [];
+      var waitReads = [];
+      var state = 'readable';
+      var storedError = undefined;
+      var locked = false;
+      var pulling = false;
+      var closedResolve = null, closedReject = null;
+      var closedPromise = new Promise(function (res, rej) { closedResolve = res; closedReject = rej; });
+      function flushReads() {
+        while (waitReads.length > 0 && (queue.length > 0 || state !== 'readable')) {
+          var req = waitReads.shift();
+          if (queue.length > 0) {
+            req.resolve({ value: queue.shift(), done: false });
+          } else if (state === 'closed') {
+            req.resolve({ value: undefined, done: true });
+          } else {
+            req.reject(storedError);
+          }
+        }
+      }
+      var controller = {
+        get desiredSize() { return state === 'closed' ? 0 : (state === 'errored' ? null : Math.max(0, 1 - queue.length)); },
+        enqueue: function (chunk) {
+          if (state !== 'readable') { throw new TypeError('ReadableStream is not readable'); }
+          queue.push(chunk);
+          flushReads();
+        },
+        close: function () {
+          if (state !== 'readable') { return; }
+          state = 'closed';
+          flushReads();
+          if (closedResolve) { closedResolve(undefined); closedResolve = null; closedReject = null; }
+        },
+        error: function (err) {
+          if (state !== 'readable') { return; }
+          state = 'errored';
+          storedError = err;
+          queue.length = 0;
+          flushReads();
+          if (closedReject) { closedReject(err); closedResolve = null; closedReject = null; }
+        }
+      };
+      this._getReader = function () {
+        if (locked) { throw new TypeError('ReadableStream is locked'); }
+        locked = true;
+        return {
+          closed: closedPromise,
+          read: function () {
+            if (queue.length > 0) {
+              return Promise.resolve({ value: queue.shift(), done: false });
+            }
+            if (state === 'closed') {
+              return Promise.resolve({ value: undefined, done: true });
+            }
+            if (state === 'errored') {
+              return Promise.reject(storedError);
+            }
+            if (typeof source.pull === 'function' && !pulling) {
+              pulling = true;
+              Promise.resolve().then(function () { return source.pull(controller); }).then(
+                function () { pulling = false; flushReads(); },
+                function (e) { pulling = false; controller.error(e); }
+              );
+            }
+            return new Promise(function (resolve, reject) {
+              waitReads.push({ resolve: resolve, reject: reject });
+            });
+          },
+          cancel: function (reason) {
+            locked = false;
+            return stream.cancel(reason);
+          },
+          releaseLock: function () { locked = false; }
+        };
+      };
+      this.cancel = function (reason) {
+        if (state === 'closed') { return Promise.resolve(undefined); }
+        if (state === 'errored') { return Promise.reject(storedError); }
+        state = 'closed';
+        queue.length = 0;
+        flushReads();
+        if (closedResolve) { closedResolve(undefined); closedResolve = null; closedReject = null; }
+        if (typeof source.cancel === 'function') {
+          return Promise.resolve().then(function () { return source.cancel(reason); }).then(function () { return undefined; });
+        }
+        return Promise.resolve(undefined);
+      };
+      this.getReader = function () { return this._getReader(); };
+      this.pipeThrough = function (transform) {
+        this.pipeTo(transform.writable);
+        return transform.readable;
+      };
+      this.pipeTo = function (dest) {
+        var reader = this.getReader();
+        var writer = dest.getWriter();
+        function pump() {
+          return reader.read().then(function (res) {
+            if (res.done) { return writer.close(); }
+            return Promise.resolve(writer.write(res.value)).then(pump);
+          });
+        }
+        return pump().catch(function (err) {
+          if (typeof writer.abort === 'function') { writer.abort(err); }
+          throw err;
+        });
+      };
+      this.tee = function () {
+        var reader = this.getReader();
+        var c1, c2;
+        var s1 = new ReadableStream({ start: function (c) { c1 = c; } });
+        var s2 = new ReadableStream({ start: function (c) { c2 = c; } });
+        function pump() {
+          reader.read().then(function (res) {
+            if (res.done) { c1.close(); c2.close(); return; }
+            c1.enqueue(res.value);
+            c2.enqueue(res.value);
+            pump();
+          }, function (err) { c1.error(err); c2.error(err); });
+        }
+        pump();
+        return [s1, s2];
+      };
+      Object.defineProperty(this, 'locked', { get: function () { return locked; } });
+      var stream = this;
+      if (typeof source.start === 'function') {
+        try {
+          var startRes = source.start(controller);
+          if (startRes && typeof startRes.then === 'function') {
+            startRes.then(null, function (e) { controller.error(e); });
+          }
+        } catch (e) {
+          controller.error(e);
+        }
+      }
+    }
+    g.ReadableStream = ReadableStream;
+  }
+  if (typeof g.WritableStream === 'undefined') {
+    function WritableStream(underlyingSink) {
+      var sink = underlyingSink || {};
+      var locked = false;
+      var closed = false;
+      var controller = { error: function () { closed = true; } };
+      if (typeof sink.start === 'function') { sink.start(controller); }
+      Object.defineProperty(this, 'locked', { get: function () { return locked; } });
+      this.getWriter = function () {
+        if (locked) { throw new TypeError('WritableStream is locked'); }
+        locked = true;
+        return {
+          ready: Promise.resolve(undefined),
+          closed: Promise.resolve(undefined),
+          write: function (chunk) {
+            if (typeof sink.write === 'function') {
+              return Promise.resolve().then(function () { return sink.write(chunk, controller); });
+            }
+            return Promise.resolve(undefined);
+          },
+          close: function () {
+            closed = true;
+            locked = false;
+            if (typeof sink.close === 'function') {
+              return Promise.resolve().then(function () { return sink.close(); });
+            }
+            return Promise.resolve(undefined);
+          },
+          abort: function (reason) {
+            closed = true;
+            locked = false;
+            if (typeof sink.abort === 'function') {
+              return Promise.resolve().then(function () { return sink.abort(reason); });
+            }
+            return Promise.resolve(undefined);
+          },
+          releaseLock: function () { locked = false; }
+        };
+      };
+      this.abort = function (reason) { return this.getWriter().abort(reason); };
+      this.close = function () { return this.getWriter().close(); };
+    }
+    g.WritableStream = WritableStream;
+  }
+  if (typeof g.TransformStream === 'undefined') {
+    function TransformStream(transformer) {
+      var tf = transformer || {};
+      var rc = null;
+      this.readable = new g.ReadableStream({ start: function (c) { rc = c; } });
+      this.writable = new g.WritableStream({
+        write: function (chunk) {
+          if (typeof tf.transform === 'function') {
+            return tf.transform(chunk, rc);
+          }
+          rc.enqueue(chunk);
+        },
+        close: function () {
+          if (typeof tf.flush === 'function') {
+            return Promise.resolve(tf.flush(rc)).then(function () { rc.close(); });
+          }
+          rc.close();
+        },
+        abort: function (reason) { rc.error(reason); }
+      });
+    }
+    g.TransformStream = TransformStream;
+  }
+})(globalThis);"#,
+    ),
+    (
         "compat-intl",
         r#"(function (g) {
   'use strict';
@@ -2030,6 +2243,9 @@ const COMPAT: &str = r#"(function (g) {
   }
 
   lazyCtor('compat-path2d', 'Path2D');
+  lazyCtor('compat-streams', 'ReadableStream');
+  lazyCtor('compat-streams', 'WritableStream');
+  lazyCtor('compat-streams', 'TransformStream');
   lazyFn('compat-legacy-uri', 'escape');
   lazyFn('compat-legacy-uri', 'unescape');
 
