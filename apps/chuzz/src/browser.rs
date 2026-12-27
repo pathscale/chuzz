@@ -2178,7 +2178,7 @@ pub fn go_back(browser: Arc<Browser>, id: u64) {
                 } else {
                     tab.current -= 1;
                     tab.title.clear();
-                    tab.life.phase = TabPhase::Active;
+                    tab.life.phase = TabPhase::Live;
                     tab.life.reason = "";
                     true
                 }
@@ -2203,7 +2203,7 @@ pub fn go_forward(browser: Arc<Browser>, id: u64) {
                 } else {
                     tab.current += 1;
                     tab.title.clear();
-                    tab.life.phase = TabPhase::Active;
+                    tab.life.phase = TabPhase::Live;
                     tab.life.reason = "";
                     true
                 }
