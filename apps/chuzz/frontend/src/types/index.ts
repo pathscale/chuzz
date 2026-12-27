@@ -158,6 +158,9 @@ export interface StatusReadout {
   sleepingBytes?: number;
   sleepingWarning?: boolean;
   livePageCount?: number;
+  memoryDataBytes?: number;
+  memoryExecBytes?: number;
+  memoryPresBytes?: number;
   status: LoadStatus;
   url: string;
   tabCount: number;

@@ -87,6 +87,41 @@ pub struct StatusReadout {
     sleeping_bytes: usize,
     sleeping_warning: bool,
     live_page_count: usize,
+    memory_data_bytes: usize,
+    memory_exec_bytes: usize,
+    memory_pres_bytes: usize,
+}
+
+#[cfg(target_os = "macos")]
+fn process_phys_footprint_bytes() -> usize {
+    let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V4,
+            (&mut info as *mut libc::rusage_info_v4).cast(),
+        ) == 0
+    };
+    if ok {
+        info.ri_phys_footprint as usize
+    } else {
+        0
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn process_phys_footprint_bytes() -> usize {
+    0
+}
+
+fn page_memory_breakdown_bytes() -> (usize, usize, usize) {
+    #[cfg(all(feature = "javascript", feature = "ekojit"))]
+    let (data, exec) = blitz_script_ekojit::process_memory_breakdown();
+    #[cfg(not(all(feature = "javascript", feature = "ekojit")))]
+    let (data, exec) = (0usize, 0usize);
+    let total = process_phys_footprint_bytes();
+    let pres = total.saturating_sub(data.saturating_add(exec));
+    (data, exec, pres)
 }
 
 struct MountedPage {
@@ -728,6 +763,8 @@ impl Browser {
         let tabs: Vec<_> = state.tabs.iter().map(TabState::snapshot).collect();
         let active = state.active;
         let active_tab = state.tabs.iter().find(|tab| tab.id == active).unwrap();
+        let (memory_data_bytes, memory_exec_bytes, memory_pres_bytes) =
+            page_memory_breakdown_bytes();
         let status = StatusReadout {
             // The same vocabulary the tab dot uses. Two names for the same
             // state is how a strip and a dot end up disagreeing about the tab
@@ -751,6 +788,9 @@ impl Browser {
                             .is_some_and(|receipt| !receipt.complete())
                 })
                 .count(),
+            memory_data_bytes,
+            memory_exec_bytes,
+            memory_pres_bytes,
         };
         (tabs, active, state.panel.clone(), status)
     }
