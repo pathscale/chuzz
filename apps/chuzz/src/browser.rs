@@ -1097,6 +1097,34 @@ impl Browser {
         }
         let mut retained = VecDeque::new();
         let mut changed = self.poll_lifecycle(ui);
+        // Sync SPA history.pushState / replaceState URL updates from the active
+        // mounted subdocument into the tab's address bar state.
+        let active_mount = {
+            let state = self.0.state.lock().unwrap();
+            state
+                .tabs
+                .iter()
+                .find(|tab| tab.id == active_id)
+                .and_then(|tab| tab.mounted.as_ref().map(|m| m.mount_node_id))
+        };
+        if let Some(mount) = active_mount {
+            let live_url = {
+                let owner = ui.inner();
+                owner
+                    .subdoc(NodeId::from_u64(mount))
+                    .map(|page| page.inner().url().as_str().to_owned())
+            };
+            if let Some(live_url) = live_url {
+                let mut state = self.0.state.lock().unwrap();
+                if let Some(tab) = state.tabs.iter_mut().find(|tab| tab.id == active_id)
+                    && !tab.loading
+                    && tab.history[tab.current].url != live_url
+                {
+                    tab.history[tab.current].url = live_url;
+                    changed = true;
+                }
+            }
+        }
         let mut attached_this_tick = false;
 
         while let Some(bundle) = pending.pop_front() {

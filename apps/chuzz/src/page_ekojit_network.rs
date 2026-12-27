@@ -183,7 +183,51 @@ const SOURCE: &str = r#"(function (g) {
     if (value && blobBytes.has(value)) return filename === undefined && value instanceof File ? value : new File([value], filename === undefined ? 'blob' : filename, { type: value.type, lastModified: value.lastModified });
     return String(value);
   }
-  function FormData(form) { if (!(this instanceof FormData)) throw new TypeError("Failed to construct 'FormData': use new"); if (form !== undefined) throw new TypeError('HTML form extraction is unsupported'); formEntries.set(this, []); }
+  function FormData(form) {
+    if (!(this instanceof FormData)) throw new TypeError("Failed to construct 'FormData': use new");
+    var rows = [];
+    if (form !== undefined && form !== null) {
+      if (typeof form !== 'object' || typeof form.querySelectorAll !== 'function') {
+        throw new TypeError("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.");
+      }
+      var controls = form.querySelectorAll('input, textarea, select');
+      for (var i = 0; i < controls.length; i++) {
+        var el = controls[i];
+        if (!el || el.disabled || (typeof el.hasAttribute === 'function' && el.hasAttribute('disabled'))) continue;
+        var name = (typeof el.getAttribute === 'function' ? el.getAttribute('name') : null) || el.name || '';
+        if (!name) continue;
+        var tag = String(el.tagName || '').toLowerCase();
+        if (tag === 'input') {
+          var type = String((typeof el.getAttribute === 'function' ? el.getAttribute('type') : null) || el.type || 'text').toLowerCase();
+          if (type === 'button' || type === 'submit' || type === 'reset' || type === 'image' || type === 'file') continue;
+          if (type === 'checkbox' || type === 'radio') {
+            if (!el.checked) continue;
+            var cv = el.value != null && el.value !== '' ? String(el.value) : (typeof el.getAttribute === 'function' && el.getAttribute('value') !== null ? String(el.getAttribute('value')) : 'on');
+            rows.push([String(name), cv]);
+          } else {
+            var iv = el.value != null ? String(el.value) : (typeof el.getAttribute === 'function' && el.getAttribute('value') !== null ? String(el.getAttribute('value')) : '');
+            rows.push([String(name), iv]);
+          }
+        } else if (tag === 'textarea') {
+          rows.push([String(name), el.value != null ? String(el.value) : String(el.textContent || '')]);
+        } else if (tag === 'select') {
+          var opts = typeof el.querySelectorAll === 'function' ? el.querySelectorAll('option') : [];
+          var matched = false;
+          for (var j = 0; j < opts.length; j++) {
+            var opt = opts[j];
+            if (opt && opt.selected && !opt.disabled) {
+              rows.push([String(name), opt.value != null ? String(opt.value) : String(opt.textContent || '')]);
+              matched = true;
+            }
+          }
+          if (!matched && el.value != null && !el.multiple) {
+            rows.push([String(name), String(el.value)]);
+          }
+        }
+      }
+    }
+    formEntries.set(this, rows);
+  }
   FormData.prototype.append = function (name, value, filename) { var rows = formSnapshot(this); rows.push([String(name), formValue(value, filename)]); formEntries.set(this, rows); };
   FormData.prototype.set = function (name, value, filename) {
     name = String(name); var rows = formSnapshot(this), next = [], inserted = false, item = formValue(value, filename);

@@ -16,6 +16,7 @@ const LAZY_BOOTSTRAPS: &[(&str, &str)] = &[
         "environment",
         r#"(function (g) {
         var locks = g.navigator && g.navigator.locks;
+        var clipboard = g.navigator && g.navigator.clipboard;
         var nav = __chuzzBrowserEnvironment();
         var meta = nav.__chuzzUaHints;
         delete nav.__chuzzUaHints;
@@ -61,6 +62,20 @@ const LAZY_BOOTSTRAPS: &[(&str, &str)] = &[
           };
         }
         if (locks) nav.locks = locks;
+        if (clipboard) {
+          nav.clipboard = clipboard;
+        } else {
+          var clipboardText = '';
+          nav.clipboard = {
+            writeText: function (text) {
+              clipboardText = String(text == null ? '' : text);
+              return Promise.resolve(undefined);
+            },
+            readText: function () {
+              return Promise.resolve(clipboardText);
+            }
+          };
+        }
         g.navigator = nav;
         // A frame's parent and top are set by the channel install; a top-level
         // window is its own.
