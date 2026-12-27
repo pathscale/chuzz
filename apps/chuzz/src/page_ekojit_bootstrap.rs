@@ -1025,7 +1025,7 @@ const LAZY_BOOTSTRAPS: &[(&str, &str)] = &[
       if (typeof Object.getPrototypeOf !== "function") { return; }
       var canvas = g.document && g.document.createElement && g.document.createElement('canvas');
       var prototype = canvas && Object.getPrototypeOf(canvas);
-      if (!prototype || typeof prototype.getContext !== 'function' || prototype.__chuzzGpuPatched) { return; }
+      if (!prototype || typeof prototype.getContext !== 'function' || prototype.__chuzzGpuPatched || prototype.getContext.__chuzzCanvasLazy) { return; }
       var original = prototype.getContext;
       prototype.getContext = function (kind) { var context = original.apply(this, arguments); return String(kind).toLowerCase() === 'webgpu' ? installCanvasContext(context) : context; };
       prototype.__chuzzGpuPatched = true;
