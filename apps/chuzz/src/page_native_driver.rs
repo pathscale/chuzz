@@ -749,7 +749,11 @@ impl PageRuntimeDriver for PageNativeDriver {
                 }
             }
         }
-        TypedNativeGuest::execute_scripts(&mut self.document).map_err(|error| error.to_string())
+        crate::profile::block_on(
+            "rust.wait.execute_scripts",
+            self.document.execute_scripts_async(),
+        )
+        .map_err(|error| error.to_string())
     }
 
     fn eval(&mut self, source: &str) -> Result<(), String> {
